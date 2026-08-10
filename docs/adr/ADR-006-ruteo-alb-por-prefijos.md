@@ -6,7 +6,7 @@ veces —en prosa y como comentario dentro del HCL— pero sin número de ADR.
 
 ## Contexto
 
-Un solo ALB sirve cuatro cosas en producción: MLflow (default), la API FastAPI, la UI Streamlit y el
+Un solo ALB sirve cuatro cosas en producción: MLflow (default), la API FastAPI, la UI React y el
 nginx de reports. La forma obvia de rutear la API sería una regla `/api/*` → target group de la API.
 
 Eso rompe MLflow, y el motivo está documentado literalmente dos veces. En prosa:
@@ -28,15 +28,21 @@ Las listener rules enumeran **los prefijos reales de la API**, nunca un comodín
 | 88 | `/api/health*`, `/api/forecasts*`, `/api/varieties*`, `/api/history*` | API FastAPI |
 | 89 | `/docs`, `/openapi.json`, `/redoc` | API (Swagger público, showcase) |
 | 100 | `/reports/*`, `/artifacts/*` | nginx Fargate Spot |
-| — | `/app/*` | UI Streamlit |
+| — | `/app/*` | UI React (nginx) |
 | default | todo lo demás, incluido `/api/2.0/mlflow-artifacts/*` | **MLflow** |
 
 Regla de orden: *"el ALB evalúa de menor a mayor; `priority=100` corre antes del default action
 (siempre último)"*.
 
-Complemento: **la UI no llama a la API por el ALB.** Usa service discovery interno
-(`http://api.ml-training.local:8000`), así que el tráfico UI→API ni siquiera entra en este árbol de
-decisión.
+Complemento — **cambió con la UI React (2026-08-07)**: la UI Streamlit llamaba a la API desde el
+servidor por service discovery interno (`http://api.ml-training.local:8000`), así que su tráfico ni
+siquiera entraba en este árbol. La React llama desde el **navegador**, siempre a `/api/*` de su
+propio origen: en local lo reenvía el nginx del contenedor
+(`ui-react/nginx/default.conf.template`, `location /api/` → service discovery), pero **en producción
+ese origen es el ALB** y las llamadas caen en la regla 88. Los cuatro prefijos listados cubren toda
+la superficie que consume la UI (`client/endpoints.ts`: `/health*`, `/varieties*`, `/forecasts*`,
+`/history*`); agregar un router nuevo a la API ahora rompe la UI en prod, no solo a los clientes
+externos.
 
 ## Consecuencias
 
@@ -67,4 +73,5 @@ decisión.
 - `infra/modules/reports/` — priority 100
 - `infra/modules/ui/` — regla de `/app/*`
 - `infra/modules/mlflow/` — default action del listener
-- `ui/app/client/` — usa service discovery interno, no el ALB
+- `ui-react/nginx/default.conf.template` — el `location /api/` que proxea al service discovery
+  interno; el navegador nunca sale al ALB para hablar con la API

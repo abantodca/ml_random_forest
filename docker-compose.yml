@@ -105,7 +105,7 @@ services:
       MLFLOW_PRELOAD_MODELS: ${MLFLOW_PRELOAD_MODELS:-false}
       MLFLOW_HTTP_REQUEST_TIMEOUT: ${MLFLOW_HTTP_REQUEST_TIMEOUT:-900}
       EXPERIMENT_PREFIX: ${MODEL_REGISTRY_PREFIX:-rnd-forest-}
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8501}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       AWS_SHARED_CREDENTIALS_FILE: /aws/credentials
       AWS_CONFIG_FILE: /aws/config
@@ -123,31 +123,40 @@ services:
       start_period: 40s
     logging: *default-logging
 
-  ui:
+  # UI React (nginx sirve el bundle y proxya /api/* al FastAPI).
+  # Unica UI del stack desde 2026-08-07: reemplaza al dashboard Streamlit.
+  ui-react:
     build:
-      context: ui
+      context: ui-react
       dockerfile: Dockerfile
-    image: ml-training-ui:local
+    image: ml-training-ui-react:local
     restart: unless-stopped
     depends_on:
       api: { condition: service_healthy }
     environment:
       API_URL: ${UI_API_URL:-http://api:8000}
-      LOG_LEVEL: ${LOG_LEVEL:-info}
-    volumes:
-      - ./ui:/app:ro
     ports:
-      - "127.0.0.1:8501:8501"
+      # Default 127.0.0.1 (misma politica que el resto del stack). En WSL2 con
+      # networkingMode=mirrored, Windows NO alcanza el loopback de WSL: para
+      # abrirlo desde el navegador de Windows, UI_REACT_BIND=0.0.0.0 en .env.
+      - "${UI_REACT_BIND:-127.0.0.1}:3000:80"
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8501/_stcore/health"]
+      test: ["CMD", "curl", "-fsS", "http://localhost/healthz"]
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 25s
+      start_period: 10s
     logging: *default-logging
 
   trainer:
     build: .
+    # Escribe en bind-mounts del host (data/ logs/ artifacts/ reports/). Con el
+    # uid horneado en la imagen (1001) las escrituras fallan si el host usa otro
+    # (1000 en la mayoria de Linux/WSL). El Taskfile exporta HOST_UID/HOST_GID
+    # con `id -u`/`id -g`; el default 1001 conserva el usuario de la imagen para
+    # quien corra `docker compose` a pelo. En AWS Batch no aplica: alli no hay
+    # bind-mounts y la task definition manda.
+    user: "${HOST_UID:-1001}:${HOST_GID:-1001}"
     depends_on:
       mlflow: { condition: service_healthy }
     environment:

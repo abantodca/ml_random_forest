@@ -11,7 +11,7 @@ jornal-hour) per crop **variety**. Three deployables share one ML codebase (`src
 |---|---|---|
 | Trainer | `src/` + `main.py` | trains XGB + LGB per variety, picks a champion, registers `rnd-forest-<variety>` in MLflow |
 | API | `api/` (FastAPI) | serves the registered models + persists forecasts to Postgres |
-| UI | `ui/` (Streamlit) | management dashboard that consumes the API |
+| UI | `ui-react/` (React 19 + Vite) | management dashboard that consumes the API |
 
 The repo is historically named `ml_random_forest` but trains **XGBoost + LightGBM**, not Random Forest.
 (A third backend, GPBoost/mixed-effects, was evaluated and removed — see #N in README: the data
@@ -48,10 +48,10 @@ not even `task --list`, since go-task resolves `includes:` before dispatching.
 (`infra:`, `ecr:`, `batch:`, `ops:`, `local:`). Run `task` (no args) for the full menu,
 `task --list` for every task.
 
-### Local dev (docker compose: postgres + mlflow + reports + api + ui + trainer)
+### Local dev (docker compose: postgres + mlflow + reports + api + ui-react + trainer)
 
 ```bash
-task build                                  # build trainer+api+ui images + bring up the whole stack
+task build                                  # build trainer+api+ui-react images + bring up the whole stack
 task up                                     # bring up stack without rebuild
 task data:split                             # generate data/training/DB-HISTORICA.xlsx (runs in trainer container)
 task train VARIETIES=POP TUNING=smoke       # train (smoke ~1min); also dev/prod/prod_xl, VARIETIES=all, PARALLEL=N
@@ -60,13 +60,14 @@ task logs                                   # tail trainer + mlflow
 task down                                   # stop services (preserves the pg-data volume)
 ```
 
-Local URLs once up: UI `:8501`, API Swagger `:8000/docs`, MLflow `:5000`, reports/artifacts `:8080`.
+Local URLs once up: UI `:3000`, API Swagger `:8000/docs`, MLflow `:5000`, reports/artifacts `:8080`.
 There is **no `:80`** locally — that's the prod ALB.
 
 ### Lint
 
 ```bash
-task lint          # == ruff check src/ main.py scripts/ api/ ui/   (ruff config in pyproject.toml; py312, 100 col)
+task lint          # == ruff check src/ main.py scripts/ api/   (ruff config in pyproject.toml; py312, 100 col)
+                   # the React UI has its own: cd ui-react && npm run lint && npm run typecheck
 ```
 
 `ruff` is the only formatter/linter (replaces black+isort+flake8+pyupgrade). Install dev deps with
@@ -80,7 +81,8 @@ con `pytest` de `pyproject.toml`/`requirements-dev.txt`: las pruebas se pegan de
 cuando se necesitan, no viven en el repo.
 
 La validación es lint + stack local: `task build` → `task train VARIETIES=POP TUNING=smoke` →
-revisar UI/MLflow.
+revisar UI/MLflow. En `ui-react/` la validación es `npm run typecheck && npm run lint && npm run build`
+(el build de Docker corre `tsc -b && vite build`, así que un error de tipos rompe la imagen).
 
 El **CD** (GHA OIDC → ECR/ECS deploy) es deliberadamente Terraform pegable en
 `docs/02-produccion-aws.md` #3.11 (`infra/modules/cicd/`), no un workflow committeado.
@@ -89,7 +91,7 @@ El **CD** (GHA OIDC → ECR/ECS deploy) es deliberadamente Terraform pegable en
 
 ```bash
 uvicorn app.main:app --host 0.0.0.0 --port 8000   # from api/  (or: fastapi dev app/main.py)
-streamlit run app/app.py                           # from ui/
+npm run dev                                        # from ui-react/ (Vite :5173, proxies /api -> :8000)
 python main.py --tuning dev --varieties POP        # trainer CLI (needs a venv + a reachable MLflow server)
 ```
 
@@ -129,15 +131,20 @@ holding models and reports) and **not** `sleep` (the ~6-day pause brushes agains
 4. **`step_XX_verbo/` module names encode pipeline order and must not be renamed.** Renaming breaks
    every `from src.step_X import …` *and* the paths baked into already-serialized `.joblib` pipelines.
 
-5. **`ui/app/app.py` shadows the `app/` package under `streamlit run`.** The `sys.path.insert` shim at
-   the top of that file fixes "`'app' is not a package'" — do not remove it. (`AppTest` masks the bug
-   because it already runs with the project root on the path.) In the UI, **`views/` are the real pages**
-   (registered via `st.navigation`); there is no `pages/` directory.
+5. **The React UI never talks to the API cross-origin.** The browser always hits `/api/*` on its own
+   origin; nginx (container, `ui-react/nginx/default.conf.template`) and the Vite dev proxy forward it
+   to the FastAPI. That is why `CORS_ORIGINS` does not need to list the UI, and why `apiBasePath` is a
+   relative path. Do not replace it with an absolute API URL. Pages live in `src/pages/` and are
+   registered in `src/components/layout/navigation.ts`, which keeps the `url_path`s the Streamlit UI
+   used (`/pronosticar`, `/seguimiento`, `/modelos`, `/dashboard`, `/sistema`).
 
 6. **In production the API is routed by specific path prefixes** (`/api/health*`, `/api/forecasts*`,
    `/api/varieties*`, `/api/history*`, `/docs`, …), **never a generic `/api/*`** — MLflow with
-   `--serve-artifacts` owns `/api/2.0/mlflow-artifacts/*` and a wildcard would steal it. The UI calls the
-   API by internal service discovery (`http://api.ml-training.local:8000`), not via the ALB.
+   `--serve-artifacts` owns `/api/2.0/mlflow-artifacts/*` and a wildcard would steal it. Since the UI is
+   React (2026-08-07) the **browser** calls those prefixes on the ALB origin — the container's nginx
+   proxy (`http://api.ml-training.local:8000`) only serves requests that reach the container directly
+   (i.e. locally). A new API router therefore needs its prefix added to the listener rule or the UI
+   breaks in prod.
 
 7. **The `forecasts` Postgres DB is separate from the MLflow DB.** Locally both live in one Postgres
    (initdb creates `forecasts`). In prod the API reuses MLflow's RDS and auto-creates `forecasts` on first
@@ -153,5 +160,8 @@ holding models and reports) and **not** `sleep` (the ~6-day pause brushes agains
    The transformer bakes its feature flags into `flags_` at fit time (self-contained serialization);
    never read env flags at transform time.
 
-10. Both API and UI apps follow a layered structure under `app/` (`core/`, `services/`, `routers|views/`,
-    `schemas/`, `client/` in the UI). The UI's `client/` layer mirrors the API's surface; keep them in sync.
+10. Both API and UI follow the same layered structure (`core/`, `services/`, `schemas/`, `client/`,
+    plus `routers/` in the API and `presenters/ hooks/ store/ pages/ components/` in the UI). The UI's
+    `src/client/endpoints.ts` mirrors the API's surface; keep them in sync. Server state lives in
+    TanStack Query (it replaced `@st.cache_data`, same TTLs) and client state in Zustand (it replaced
+    `st.session_state`) — never duplicate server data into a Zustand store.

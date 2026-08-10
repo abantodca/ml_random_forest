@@ -72,7 +72,7 @@ graph TB
     subgraph deployables["Deployables"]
         trainer["🐍 Trainer<br/>main.py + src/<br/>(Batch / docker run)"]
         api["⚡ API · FastAPI<br/>api/app + src/"]
-        ui["📊 UI · Streamlit<br/>ui/app"]
+        ui["📊 UI · React 19<br/>ui-react/src"]
     end
 
     subgraph estado["Estado / infra"]
@@ -101,7 +101,7 @@ graph TB
 |---|---|---|---|
 | Trainer | — (job) | entrena XGB+LGB, elige champion, registra | README #264 |
 | API (FastAPI) | `:8000/docs` | sirve modelos + persiste forecasts a Postgres | — |
-| UI (Streamlit) | `:8501` | dashboard de gestión | — |
+| UI (React) | `:3000` | dashboard de gestión (nginx + proxy `/api/*`) | — |
 | MLflow | `:5000` | tracking + registry (backend **siempre** PG+S3, ADR-001/003) | [ADR-001](adr/ADR-001-mlflow-backend-postgres-s3.md) |
 | Postgres | interno | DB de MLflow **+** DB `forecasts` (separadas, invariante #7) | — |
 | nginx reports | `:8080` | HTML/Excel estáticos del dashboard | — |
@@ -153,16 +153,26 @@ graph TB
     services -.usa.-> srcpkg["📦 src/ (mismo pipeline)"]
 ```
 
-### 3.3 UI — capas (`ui/app/`)
+### 3.3 UI — capas (`ui-react/src/`)
 
-`views/` son las páginas reales (registradas vía `st.navigation`); **no** hay
-`pages/`. El `client/` espeja la superficie de la API (mantener en sync, inv. #10).
+`pages/` son las páginas reales (registradas en `components/layout/navigation.ts`,
+conservando los `url_path` de la UI anterior). El `client/` espeja la superficie
+de la API (mantener en sync, inv. #10). El estado se parte en dos: **TanStack
+Query** para lo que vive en el servidor (reemplazó a `@st.cache_data`, mismos
+TTL) y **Zustand** para lo del cliente (reemplazó a `st.session_state`).
 
 ```mermaid
 graph LR
-    views["views/<br/>home · forecast · models<br/>model_report · tracking · system"]
-    client["client/<br/>api_client · endpoints · mappers"]
-    views --> client -->|REST| apiext["API"]
+    pages["pages/<br/>Dashboard · Forecast · Models<br/>ModelReport · Tracking · System"]
+    pres["presenters/<br/>view-models puros"]
+    hooks["hooks/ (TanStack Query)<br/>queries · mutations"]
+    store["store/ (Zustand)<br/>grid · filtros · toasts"]
+    svc["services/<br/>casos de uso + validación"]
+    client["client/<br/>endpoints · httpClient"]
+    pages --> pres
+    pages --> hooks
+    pages --> store
+    hooks --> svc --> client -->|REST vía nginx| apiext["API"]
 ```
 
 ---
@@ -208,7 +218,7 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     actor U as Usuario
-    participant UI as Streamlit
+    participant UI as React
     participant API as FastAPI
     participant ML as MLflow
     participant PG as Postgres (forecasts)
@@ -235,11 +245,11 @@ graph TB
         mlflow --- api --- ui
         trainer
     end
-    dev["👤 dev"] -->|:8501 :8000 :5000 :8080| compose
+    dev["👤 dev"] -->|:3000 :8000 :5000 :8080| compose
 ```
 
-`postgres + mlflow + reports + api + ui` levantan como bloque; el trainer corre
-on-demand. URLs: UI `:8501`, API `:8000/docs`, MLflow `:5000`, reports `:8080`.
+`postgres + mlflow + reports + api + ui-react` levantan como bloque; el trainer corre
+on-demand. URLs: UI `:3000`, API `:8000/docs`, MLflow `:5000`, reports `:8080`.
 **No hay `:80` local** (eso es el ALB de prod).
 
 ### AWS (Terraform · `infra/modules/`)

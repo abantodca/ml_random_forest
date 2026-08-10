@@ -1,0 +1,74 @@
+# ============================================================================
+# nginx de la UI React.
+#
+# Tres responsabilidades:
+#   1. servir el SPA bajo ${UI_BASE_PATH} (cualquier ruta desconocida de ese
+#      prefijo cae en su index.html, para que funcione el router del cliente),
+#   2. reenviar /api/* al FastAPI (`API_URL`, envsubst en el entrypoint),
+#   3. exponer /healthz para el healthcheck del contenedor / target group.
+#
+# El proxy del punto 2 es lo que permite que el navegador nunca cruce de
+# origen en local: la API sigue con su `CORS_ORIGINS` y no hay que tocar el
+# backend. En produccion el mismo efecto lo da el ALB, que rutea /api/* al
+# servicio de la API y ${UI_BASE_PATH} a este contenedor.
+#
+# UI_BASE_PATH es '/' en local y '/app/' detras del ALB. Va horneado en el
+# bundle (base de Vite) Y aca, por eso ambos se pasan como build-arg.
+# ============================================================================
+
+server {
+    listen       80;
+    listen  [::]:80;
+    server_name  _;
+
+    root   /usr/share/nginx/html;
+
+    gzip              on;
+    gzip_vary         on;
+    gzip_min_length   1024;
+    gzip_proxied      any;
+    gzip_types        text/plain text/css application/json application/javascript
+                      application/wasm text/xml application/xml image/svg+xml;
+
+    # Los assets llevan hash en el nombre: cache agresivo y seguro.
+    location ${UI_BASE_PATH}assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+        try_files $uri =404;
+    }
+
+    # index.html y config.js NUNCA se cachean: son el punto de entrada y la
+    # config de runtime (cambiar API_URL no debe requerir limpiar cache).
+    location = ${UI_BASE_PATH}index.html {
+        add_header Cache-Control "no-store";
+    }
+    location = ${UI_BASE_PATH}config.js {
+        add_header Cache-Control "no-store";
+    }
+
+    # Health check en la raiz: el target group lo consulta sin el base-path.
+    location = /healthz {
+        access_log off;
+        add_header Content-Type text/plain;
+        return 200 "ok\n";
+    }
+
+    location /api/ {
+        proxy_pass         ${API_URL};
+        proxy_http_version 1.1;
+        proxy_set_header   Host              $host;
+        proxy_set_header   X-Real-IP         $remote_addr;
+        proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header   X-Forwarded-Proto $scheme;
+
+        # Los lotes de prediccion y las cargas de Excel pueden tardar.
+        proxy_connect_timeout 15s;
+        proxy_read_timeout    ${API_PROXY_READ_TIMEOUT};
+        proxy_send_timeout    ${API_PROXY_READ_TIMEOUT};
+        client_max_body_size  ${MAX_UPLOAD_SIZE};
+    }
+
+    location ${UI_BASE_PATH} {
+        try_files $uri $uri/ ${UI_BASE_PATH}index.html;
+    }
+}

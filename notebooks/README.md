@@ -33,4 +33,4 @@ jupyter nbconvert --to notebook --execute --inplace experiment_variety_anchor_ro
 ```
 
 El mapping generado se enchufa al pipeline real; el notebook **no** toca
-`src/`, `api/` ni `ui/`.
+`src/`, `api/` ni `ui-react/`.

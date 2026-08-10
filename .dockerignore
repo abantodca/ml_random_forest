@@ -25,10 +25,12 @@ mlruns/
 notebooks/
 
 # ── Subproyectos que NO entran al contexto raiz (trainer/api) ─────────────
-# La UI buildea con su propio contexto (ui/). La API SI necesita api/ + src/
-# (no excluir), pero no ui/. La infra Terraform vive solo en GUIA_MLOPS_AWS_V2.md
-# (single source of truth, no hay carpeta `infra/` en este repo).
-ui/
+# La UI buildea con su propio contexto (ui-react/). La API SI necesita api/ +
+# src/ (no excluir), pero no ui-react/. Excluirla importa: node_modules/ + dist/
+# son ~190 MB que se enviarian al daemon en cada build de trainer/api.
+# La infra Terraform vive solo en docs/02-produccion-aws.md (single source of
+# truth, no hay carpeta `infra/` en este repo).
+ui-react/
 
 # ── Cache Python ─────────────────────────────────────────────────────────
 __pycache__/

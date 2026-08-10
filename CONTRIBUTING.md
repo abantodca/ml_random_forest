@@ -13,13 +13,13 @@ el **cómo trabajar** en el repo.
 pip install -r requirements.txt -r requirements-dev.txt
 pre-commit install                 # instala los git hooks (ruff + higiene)
 
-# Stack completo (postgres + mlflow + reports + api + ui + trainer)
+# Stack completo (postgres + mlflow + reports + api + ui-react + trainer)
 task build                         # build de imágenes + levanta todo
 task data:split                    # genera data/training/DB-HISTORICA.xlsx
 task train VARIETIES=POP TUNING=smoke   # sanity ~1 min
 ```
 
-URLs: UI `:8501` · API `:8000/docs` · MLflow `:5000` · reports `:8080`.
+URLs: UI `:3000` · API `:8000/docs` · MLflow `:5000` · reports `:8080`.
 `task` (sin args) lista el menú; `task --list` muestra todo.
 
 ## 2. Ciclo de trabajo
@@ -67,9 +67,11 @@ Romper uno de estos invalida modelos en producción o despliegues. Detalle en
       trainer **y** API (#8).
 - [ ] **API ruteada por prefijos específicos**, nunca `/api/*` genérico — colisiona
       con `--serve-artifacts` de MLflow (#6).
-- [ ] **UI: no removí el shim `sys.path.insert` de `ui/app/app.py`** (#5); las
-      páginas viven en `views/`, no en `pages/`.
-- [ ] **Si toqué la superficie de la API, sincronicé `ui/app/client/`** (#10).
+- [ ] **UI: el front pega a `/api/*` del mismo origen** (nginx / proxy de Vite);
+      no metí una URL absoluta de la API ni toqué `CORS_ORIGINS` por eso (#5).
+- [ ] **Si toqué la superficie de la API, sincronicé `ui-react/src/client/endpoints.ts`** (#10).
+- [ ] **UI: `npm run typecheck && npm run lint` en verde** (el build de Docker
+      corre `tsc -b`, así que un error de tipos rompe la imagen).
 - [ ] **¿Nuevo backend de modelo?** Un archivo en `src/step_04_train/` + entrada
       en `registry.py` y `search_spaces.py`. `tuning.py` queda intacto (#2).
 
@@ -79,7 +81,7 @@ Romper uno de estos invalida modelos en producción o despliegues. Detalle en
 |---|---|
 | `src/` | pipeline ML (única fuente de verdad) — `step_01..06`, `orchestration/`, `pipeline/`, `diagnostics/` |
 | `api/app/` | FastAPI en capas (`routers/ services/ models/ crud/ schemas/`) |
-| `ui/app/` | Streamlit en capas (`views/ client/`) |
+| `ui-react/src/` | React 19 + TS en capas (`core/ client/ schemas/ services/ presenters/ hooks/ store/ components/ pages/`) |
 | `infra/` | Terraform por módulo (`network storage mlflow api ui reports batch …`) |
 | `scripts/` | módulos importables desde `main.py` + tasks (`prepare_data`, `s3_sync`) |
 | `tasks/` | taskfiles namespaced incluidos por `Taskfile.yml` |

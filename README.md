@@ -13,8 +13,8 @@ ejecutivo** autocontenido por variedad.
 
 Es un **proyecto único** que cubre el ciclo completo de MLOps: **entrenamiento**
 (este pipeline), **API** de inferencia (`api/` — FastAPI que sirve los modelos
-`rnd-forest-*` y persiste pronósticos) y **UI** gerencial (`ui/` — Streamlit que
-consume la API). Mismo `docker-compose` en local y misma infra Terraform en
+`rnd-forest-*` y persiste pronósticos) y **UI** gerencial (`ui-react/` — React 19
++ Vite que consume la API). Mismo `docker-compose` en local y misma infra Terraform en
 producción (ECS Fargate + ALB).
 
 **Entorno:** Docker (Windows / Linux / Mac). El stack local levanta MLflow
@@ -39,29 +39,29 @@ aws s3 cp s3://<tu-bucket>/data/BD_HISTORICO_ACUMULADO.xlsx data/
 
 # 1. Día a día
 task data:split                                       # genera DB-HISTORICA.xlsx (corre en container)
-task build                                            # build (trainer+api+ui) + arranca TODO el stack
+task build                                            # build (trainer+api+ui-react) + arranca TODO el stack
 task train VARIETIES=POP TUNING=smoke                 # smoke (~1-2 min, XGB+LGB, elige campeón)
 task train VARIETIES=POP,JUPITER TUNING=dev           # multi-variety
 task train VARIETIES=all TUNING=prod PARALLEL=4       # todas en paralelo (~2h cada una)
-task up                                               # levanta db+mlflow+reports+api+ui (sin rebuild)
+task up                                               # levanta db+mlflow+reports+api+ui-react (sin rebuild)
 task logs                                             # tail trainer + mlflow
 task down                                             # detiene servicios (preserva data)
 ```
 
 URLs locales (con servicios `up`):
 
-- **UI (Streamlit)**: <http://localhost:8501>
+- **UI (React)**: <http://localhost:3000>
 - **API (Swagger)**: <http://localhost:8000/docs>
 - MLflow UI: <http://localhost:5000>
 - Reports HTML: <http://localhost:8080/reports/>
 - Artifacts: <http://localhost:8080/artifacts/>
 
 > Flujo típico: `task build` (levanta todo) → `task train VARIETIES=POP TUNING=smoke`
-> (registra el modelo `rnd-forest-POP`) → abrir la UI en :8501 (la variedad
+> (registra el modelo `rnd-forest-POP`) → abrir la UI en :3000 (la variedad
 > aparece disponible y se pueden pedir pronósticos). La API carga modelos
 > **lazy** (`MLFLOW_PRELOAD_MODELS=false`): el primero se carga al primer pedido.
 
-## Stack full: API (FastAPI) + UI (Streamlit)
+## Stack full: API (FastAPI) + UI (React)
 
 Un solo proyecto, una sola fuente de verdad de código ML: el `src/` raíz lo usan
 tanto el **trainer** (`main.py`) como la imagen de la **API** (se copia en build
@@ -71,7 +71,7 @@ con contexto = raíz del repo). Sin copias vendidas que se desincronicen.
 |---|---|---|---|
 | Trainer | `src/`, `main.py` | entrena y registra modelos `rnd-forest-*` | — |
 | **API** | `api/` | FastAPI: sirve modelos de MLflow + persiste pronósticos | 8000 |
-| **UI** | `ui/` | Streamlit: dashboard gerencial que consume la API | 8501 |
+| **UI** | `ui-react/` | React 19 + Vite: dashboard gerencial que consume la API (nginx sirve el bundle y proxya `/api/*`) | 3000 |
 
 **Base de datos de pronósticos.** La API usa una base `forecasts` separada de la
 de MLflow. En local viven ambas en el mismo Postgres (initdb crea `forecasts`).
@@ -82,7 +82,7 @@ en su primer arranque (`api/app/models/database.ensure_database`, idempotente).
 
 | Path | Servicio |
 |---|---|
-| `/app/*` | UI (Streamlit, `STREAMLIT_SERVER_BASE_URL_PATH=app`) |
+| `/app/*` | UI (React; requiere `base` de Vite + `basename` del router — ver nota abajo) |
 | `/api/health*`, `/api/forecasts*`, `/api/varieties*`, `/api/history*` | API |
 | `/docs`, `/openapi.json`, `/redoc` | API (Swagger) |
 | `/reports/*`, `/artifacts/*` | Reports (nginx) |
@@ -103,7 +103,7 @@ tfvars** sin tocar código (`api_cpu`, `api_memory`, `ui_cpu`, `ui_memory`,
 | Servicio | vCPU / RAM | Por qué |
 |---|---|---|
 | API | 1 vCPU / 2 GB | Carga modelos en RAM. Con lazy-load (`preload=false`) y ~6 variedades sobra. Subir `api_memory` a 4096 si se activa preload de muchas variedades; `api_cpu` a 2048 para más concurrencia. |
-| UI | 0.5 vCPU / 1 GB | Streamlit es liviano (render server-side). |
+| UI | 0.25 vCPU / 0.5 GB | nginx sirviendo estáticos; el render es client-side. |
 
 Costo Fargate incremental de añadir API + UI (us-east-1, ~$0.0405/vCPU-h +
 ~$0.00445/GB-h):

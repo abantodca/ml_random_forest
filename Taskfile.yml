@@ -3,6 +3,17 @@ version: "3"
 # `.env` es opcional. Si no existe, los defaults de config.py aplican.
 dotenv: [ ".env" ]
 
+# uid:gid del host, expuestos a `docker compose` para el servicio trainer. Ese
+# contenedor escribe en bind-mounts del host (data/ logs/ artifacts/ reports/):
+# si corre con el uid horneado en la imagen (1001) y el host es otro (1000 en la
+# mayoria de Linux/WSL), todo escritura falla con PermissionError. `.env` los
+# pisa si alguien necesita fijarlos a mano.
+env:
+  HOST_UID:
+    sh: id -u
+  HOST_GID:
+    sh: id -g
+
 # Includes namespaced por etapa. Cada tasks/X.yml documenta su uso en el header.
 includes:
   infra:
@@ -78,7 +89,7 @@ tasks:
           Entrena XGBoost + LightGBM por variedad, elige campeon y registra en MLflow.
 
           ╔═══════════════════════════════════════════════════════════════════════════╗
-          ║  LOCAL · docker compose (postgres · mlflow · reports · api · ui)          ║
+          ║  LOCAL · docker compose (postgres · mlflow · reports · api · ui-react)   ║
           ╠═══════════════════════════════════════════════════════════════════════════╣
           ║  task build             rebuild de imagenes + levanta todo el stack       ║
           ║  task up                levanta el stack sin rebuild                      ║
@@ -88,7 +99,7 @@ tasks:
           ║  task lint              ruff check de todo el monorepo                    ║
           ╚═══════════════════════════════════════════════════════════════════════════╝
             Setup 1ª vez:  task local:ensure-buckets  +  completar buckets en .env
-            URLs:  UI :8501 · API :8000/docs · MLflow :5000 · Reports/Artifacts :8080
+            URLs:  UI :3000 · API :8000/docs · MLflow :5000 · Reports/Artifacts :8080
 
           ╔═══════════════════════════════════════════════════════════════════════════╗
           ║  AWS · PRIMERA VEZ de cero  ·  corré los pasos EN ESTE ORDEN              ║
@@ -181,18 +192,18 @@ tasks:
         EOF
 
   build:
-    desc: "1ª vez o al cambiar codigo/Dockerfile: rebuild imagenes (trainer+api+ui) + levanta TODO el stack"
+    desc: "1ª vez o al cambiar codigo/Dockerfile: rebuild imagenes (trainer+api+ui-react) + levanta TODO el stack"
     cmds:
       - task: _ensure_dirs
-      - docker compose build trainer api ui
-      - docker compose up -d postgres mlflow reports api ui
+      - docker compose build trainer api ui-react
+      - docker compose up -d postgres mlflow reports api ui-react
       - task: _print_urls
 
   up:
-    desc: "Levanta el stack local completo (db + mlflow + reports + api + ui) sin rebuild"
+    desc: "Levanta el stack local completo (db + mlflow + reports + api + ui-react) sin rebuild"
     cmds:
       - task: _ensure_dirs
-      - docker compose up -d postgres mlflow reports api ui
+      - docker compose up -d postgres mlflow reports api ui-react
       - task: _print_urls
 
   mlflow:reconcile:
@@ -302,7 +313,7 @@ tasks:
 
         ════════════════════════════════════════════════════════════════════
          Servicios LOCAL listos:
-           UI (dashboard gerencial)   http://localhost:8501
+           UI (dashboard gerencial)   http://localhost:3000
            API (Swagger)              http://localhost:8000/docs
            MLflow runs                http://localhost:5000
            MLflow Model Registry      http://localhost:5000/#/models
@@ -316,9 +327,9 @@ tasks:
         EOF
 
   lint:
-    desc: "ruff check src/ main.py scripts/ api/ ui/ (config en pyproject.toml)"
+    desc: "ruff check src/ main.py scripts/ api/ (config en pyproject.toml)"
     cmds:
-      - ruff check src/ main.py scripts/ api/ ui/
+      - ruff check src/ main.py scripts/ api/
 
   # ═══ Atajos high-level del stack AWS ════════════════════════════════════════
 

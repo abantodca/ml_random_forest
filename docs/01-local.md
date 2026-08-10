@@ -97,7 +97,7 @@ sistema entrena **XGBoost** y **LightGBM** con Optuna, evalúa con
 
 ```
 http://<ALB-DNS>/             MLflow UI (tracking + Model Registry)
-http://<ALB-DNS>/app/         UI Streamlit (dashboard gerencial de pronosticos)
+http://<ALB-DNS>/app/         UI React (dashboard gerencial de pronosticos)
 http://<ALB-DNS>/docs         API FastAPI — Swagger (POST /api/forecasts, GET /api/varieties/history)
 http://<ALB-DNS>/reports/     Dashboards HTML por variedad
 http://<ALB-DNS>/artifacts/   Artifacts crudos por run
@@ -568,9 +568,11 @@ mlruns/
 notebooks/
 
 # ── Subproyectos que NO entran al contexto raiz (trainer/api) ─────────────
-# La UI buildea con su propio contexto (ui/), e infra/ es solo Terraform.
-# La API SI necesita api/ + src/ (no excluir), pero no ui/ ni infra/.
-ui/
+# La UI buildea con su propio contexto (ui-react/), e infra/ es solo Terraform.
+# La API SI necesita api/ + src/ (no excluir), pero no ui-react/ ni infra/.
+# Excluir la UI importa: node_modules/ + dist/ son ~190 MB que se enviarian al
+# daemon en cada build de trainer/api.
+ui-react/
 infra/
 
 # ── Cache Python ─────────────────────────────────────────────────────────
@@ -772,8 +774,8 @@ docker images ml-training:local
 El stack local se compone de **seis servicios**: `postgres` y `mlflow` corren
 en background como tracking backend; `reports` es un nginx estático que expone
 los HTML y joblibs; `api` (FastAPI) sirve los modelos y persiste pronósticos, y
-`ui` (Streamlit) los consume; `trainer` es one-shot — vive lo que dura un
-entrenamiento, invocado por `task train`. La tabla es el mapa rápido; las
+`ui-react` (React servido por nginx) los consume; `trainer` es one-shot — vive
+lo que dura un entrenamiento, invocado por `task train`. La tabla es el mapa rápido; las
 subsecciones siguientes entran al detalle de cada componente `docker/`.
 
 | Servicio | Imagen | Rol | Puerto host |
@@ -782,7 +784,7 @@ subsecciones siguientes entran al detalle de cada componente `docker/`.
 | `mlflow` | Build de `docker/mlflow/Dockerfile` | Tracking server v3.12 + UI | `127.0.0.1:5000` |
 | `reports` | `nginx:1.27-alpine` | Sirve `./reports/` y `./artifacts/` del host | `127.0.0.1:8080` |
 | `api` | Build de `api/Dockerfile` (contexto raíz) | FastAPI: sirve modelos + persiste pronósticos | `127.0.0.1:8000` |
-| `ui` | Build de `ui/Dockerfile` | Streamlit: dashboard que consume la API | `127.0.0.1:8501` |
+| `ui-react` | Build de `ui-react/Dockerfile` | React 19 + Vite servido por nginx, que además proxya `/api/*` a la API | `127.0.0.1:3000` |
 | `trainer` | Build del `Dockerfile` raíz | One-shot `main.py` con args | — |
 
 #### 4.5.1 `docker/mlflow/Dockerfile`
@@ -926,7 +928,7 @@ services:
       MLFLOW_TRACKING_URI: http://mlflow:5000
       MLFLOW_PRELOAD_MODELS: ${MLFLOW_PRELOAD_MODELS:-false}
       EXPERIMENT_PREFIX: ${MODEL_REGISTRY_PREFIX:-rnd-forest-}
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8501}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     ports:
       - "127.0.0.1:8000:8000"
@@ -938,27 +940,29 @@ services:
       start_period: 40s
     logging: *default-logging
 
-  ui:
+  # UI React (nginx sirve el bundle y proxya /api/* al FastAPI).
+  # Unica UI del stack desde 2026-08-07: reemplaza al dashboard Streamlit.
+  ui-react:
     build:
-      context: ui
+      context: ui-react
       dockerfile: Dockerfile
-    image: ml-training-ui:local
+    image: ml-training-ui-react:local
     restart: unless-stopped
     depends_on:
       api: { condition: service_healthy }
     environment:
       API_URL: ${UI_API_URL:-http://api:8000}
-      LOG_LEVEL: ${LOG_LEVEL:-info}
-    volumes:
-      - ./ui:/app:ro
     ports:
-      - "127.0.0.1:8501:8501"
+      # Default 127.0.0.1 (misma politica que el resto del stack). En WSL2 con
+      # networkingMode=mirrored, Windows NO alcanza el loopback de WSL: para
+      # abrirlo desde el navegador de Windows, UI_REACT_BIND=0.0.0.0 en .env.
+      - "${UI_REACT_BIND:-127.0.0.1}:3000:80"
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8501/_stcore/health"]
+      test: ["CMD", "curl", "-fsS", "http://localhost/healthz"]
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 25s
+      start_period: 10s
     logging: *default-logging
 
   trainer:
@@ -1074,7 +1078,7 @@ tasks:
 
         Pipeline (correr en orden):
           task build              1ª vez o tras cambiar codigo/Dockerfile (stack completo)
-          task up                 levanta db + mlflow + reports + api + ui (sin rebuild)
+          task up                 levanta db + mlflow + reports + api + ui-react (sin rebuild)
           task data:split         genera data/training/DB-HISTORICA.xlsx
           task data:upload        (opcional) sube el Excel acumulado a S3 (hydrate paritario con Batch)
           task eda VARIETIES=POP  (opcional) analisis exploratorio
@@ -1096,7 +1100,7 @@ tasks:
           SEED        42 (default) | reproducibilidad
 
         URLs (servicios up):
-          http://localhost:8501             UI Streamlit (dashboard gerencial)
+          http://localhost:3000             UI React (dashboard gerencial)
           http://localhost:8000/docs        API FastAPI (Swagger)
           http://localhost:5000             MLflow UI (tracking + runs)
           http://localhost:8080/reports/    dashboards HTML por variedad
@@ -1106,18 +1110,18 @@ tasks:
         EOF
 
   build:
-    desc: "1ª vez o al cambiar codigo/Dockerfile: rebuild imagenes (trainer+api+ui) + levanta TODO el stack"
+    desc: "1ª vez o al cambiar codigo/Dockerfile: rebuild imagenes (trainer+api+ui-react) + levanta TODO el stack"
     cmds:
       - task: _ensure_dirs
-      - docker compose build trainer api ui
-      - docker compose up -d postgres mlflow reports api ui
+      - docker compose build trainer api ui-react
+      - docker compose up -d postgres mlflow reports api ui-react
       - task: _print_urls
 
   up:
-    desc: "Levanta el stack local completo (db + mlflow + reports + api + ui) sin rebuild"
+    desc: "Levanta el stack local completo (db + mlflow + reports + api + ui-react) sin rebuild"
     cmds:
       - task: _ensure_dirs
-      - docker compose up -d postgres mlflow reports api ui
+      - docker compose up -d postgres mlflow reports api ui-react
       - task: _print_urls
 
   data:split:
@@ -1201,7 +1205,7 @@ tasks:
 
         ════════════════════════════════════════════════════════════════════
          Servicios LOCAL listos:
-           UI (dashboard gerencial)   http://localhost:8501
+           UI (dashboard gerencial)   http://localhost:3000
            API (Swagger)              http://localhost:8000/docs
            MLflow runs                http://localhost:5000
            MLflow Model Registry      http://localhost:5000/

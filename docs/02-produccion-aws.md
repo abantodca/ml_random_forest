@@ -37,7 +37,7 @@
 > La arquitectura, en un solo camino: el **entrenamiento** corre en **AWS Batch** (colas Spot +
 > On-Demand, `c6i.2xlarge`, escala a cero entre corridas); **MLflow** vive en **ECS Fargate** detrás
 > de un ALB con **RDS Postgres** + S3 como backend
-> ([ADR-001](adr/ADR-001-mlflow-backend-postgres-s3.md)); la **API FastAPI** y la **UI Streamlit**
+> ([ADR-001](adr/ADR-001-mlflow-backend-postgres-s3.md)); la **API FastAPI** y la **UI React**
 > corren como servicios ECS en ese mismo cluster y ALB; los **reports** los sirve un nginx Fargate
 > Spot. Alrededor: **Lambdas** para disparar jobs y notificar, un **scheduler** que prende y apaga
 > RDS + Fargate por cron, **CloudWatch + SNS** para alarmas, y **GitHub Actions con OIDC** (sin
@@ -531,7 +531,7 @@ ml_training/
 │   │   ├── mlflow/                         # 3.5 (split: main.tf + alb.tf + ecs.tf + iam.tf + rds.tf)
 │   │   ├── reports/                        # 3.6
 │   │   ├── api/                            # 3.12 (Capa 4.5 — FastAPI)
-│   │   ├── ui/                             # 3.12 (Capa 4.5 — Streamlit)
+│   │   ├── ui/                             # 3.12 (Capa 4.5 — React + nginx)
 │   │   ├── batch/                          # 3.7 (split: main.tf + iam.tf)
 │   │   ├── monitoring/                     # 3.8
 │   │   ├── lambdas/                        # 3.9 (split: dispatcher.tf + notifier.tf, sin main.tf)
@@ -994,12 +994,12 @@ output "ecr_api_url" {
 }
 
 output "ecr_ui_url" {
-  description = "URL del repo ECR de la UI (Streamlit)."
+  description = "URL del repo ECR de la UI (React + nginx)."
   value       = module.storage.ecr_ui_url
 }
 
 output "ui_url" {
-  description = "URL publica de la UI (Streamlit) detras del ALB."
+  description = "URL publica de la UI (React) detras del ALB."
   value       = "http://${module.mlflow.alb_dns}${module.ui.app_path}"
 }
 
@@ -1255,8 +1255,10 @@ defense-in-depth):
 - `sg-rds`: 5432 desde sg-mlflow **+ sg-api** (la API persiste
   pronosticos en la base `forecasts`, que vive en el MISMO RDS de MLflow).
 - `sg-api` (App stack, Capa 4.5): :8000 desde sg-alb (`/api/*` y `/docs`)
-  **+ desde sg-ui** (la UI llama a la API server-side por service discovery).
-- `sg-ui` (App stack, Capa 4.5): :8501 desde sg-alb (`/app/*`). La UI no
+  **+ desde sg-ui** (el nginx de la UI reenvia `/api/*` por service discovery;
+  en prod el ALB ya rutea esos prefijos antes, pero la regla mantiene vivo el
+  proxy del contenedor).
+- `sg-ui` (App stack, Capa 4.5): :80 desde sg-alb (`/app/*`). La UI no
   recibe trafico de nadie mas.
 
 > **Equivalente en AWS Console**:
@@ -1396,13 +1398,13 @@ resource "aws_security_group" "api" {
 
 resource "aws_security_group" "ui" {
   name        = "${var.project}-sg-ui"
-  description = "UI Streamlit: 8501 desde ALB"
+  description = "UI React (nginx): 80 desde ALB"
   vpc_id      = aws_vpc.main.id
 
   ingress {
     description     = "UI desde ALB (/app/*)"
-    from_port       = 8501
-    to_port         = 8501
+    from_port       = 80
+    to_port         = 80
     protocol        = "tcp"
     security_groups = [aws_security_group.alb.id]
   }
@@ -1449,7 +1451,7 @@ output "sg_ui_id" { value = aws_security_group.ui.id }
 >   desde sg-alb + 5000 desde sg-api y sg-batch), `sg-batch` (egress all),
 >   `sg-rds` (ingress 5432 desde sg-mlflow + sg-api),
 >   `sg-api` (ingress 8000 desde sg-alb + sg-ui), `sg-ui` (ingress
->   8501 desde sg-alb).
+>   80 desde sg-alb).
 
 #### 3.3.4 Apendear `module "network"` en `infra/envs/prod/main.tf`
 
@@ -4804,11 +4806,12 @@ module "consumer_iam" {
 
 ---
 
-### 3.12 App stack — `modules/api` (FastAPI) + `modules/ui` (Streamlit) — Capa 4.5
+### 3.12 App stack — `modules/api` (FastAPI) + `modules/ui` (React) — Capa 4.5
 
 Esta capa levanta los **dos servicios de producto** que viven en el monorepo
 `ml_training`: la **API** (FastAPI, sirve los modelos `rnd-forest-*` y persiste
-pronosticos) y la **UI** (Streamlit, dashboard gerencial que consume la API).
+pronosticos) y la **UI** (React 19 + Vite, bundle estatico servido por nginx,
+dashboard gerencial que consume la API).
 Ambos corren en el **mismo cluster ECS + ALB que MLflow** (no se crea infra
 nueva de red ni balanceador), siguiendo el mismo patron que `reports` (#3.6):
 Fargate + target group + listener rule por path.
@@ -4826,10 +4829,16 @@ Fargate + target group + listener rule por path.
 > - **La API reusa el RDS de MLflow** (base `forecasts`, auto-creada al boot) en
 >   vez de un RDS dedicado. A bajo trafico (showcase) una instancia hostea ambas
 >   bases sin problema; ver #9.1 para el dimensionamiento (db.t4g.small).
-> - **La UI NO toca AWS** (sin task role): solo hace HTTP a la API por service
->   discovery interno (`api.<project>.local:8000`). La API SI tiene task role
->   (lee artifacts de S3 al cargar modelos).
-> - **App code ya existe** (`api/app/`, `ui/app/`, `src/`) del Tramo I local —
+> - **La UI NO toca AWS** (sin task role): su contenedor solo sirve estaticos y,
+>   si le llega un `/api/*`, lo proxea a la API por service discovery interno
+>   (`api.<project>.local:8000`). La API SI tiene task role (lee artifacts de S3
+>   al cargar modelos).
+> - **La UI React llama a la API desde el navegador**, contra su propio origen
+>   (`/api/*` relativo, ver invariante #5 de `CLAUDE.md`). Detras del ALB ese
+>   origen es el ALB, asi que **las llamadas caen en la listener rule 88** — no
+>   en el proxy del contenedor. Endpoint nuevo en la API = prefijo nuevo en esa
+>   regla, o la UI se rompe en prod ([ADR-006](adr/ADR-006-ruteo-alb-por-prefijos.md)).
+> - **App code ya existe** (`api/app/`, `ui-react/src/`, `src/`) del Tramo I local —
 >   igual que `src/` del trainer, no se re-pega aca. Esta seccion paga **solo la
 >   infra (Terraform) + los Dockerfiles** que faltaban para el deploy AWS.
 
@@ -4874,7 +4883,10 @@ variable "artifacts_bucket_arn" { type = string }
 variable "cors_origins" {
   description = "Origenes CORS permitidos (coma-separados)."
   type        = string
-  default     = "http://localhost:8501"
+  # La UI React nunca cruza de origen (pide /api/* a su propio host: el ALB en
+  # prod, nginx en local), asi que esto solo cubre clientes directos: el
+  # contenedor local :3000 y el dev server de Vite :5173.
+  default     = "http://localhost:3000,http://localhost:5173"
 }
 
 variable "cpu" {
@@ -5209,7 +5221,11 @@ variable "api_internal_url" {
 }
 
 variable "base_url_path" {
-  description = "Sub-path del ALB donde sirve Streamlit (STREAMLIT_SERVER_BASE_URL_PATH)."
+  description = <<-EOT
+    Sub-path del ALB donde vive la UI (sin barras). Tiene que coincidir con el
+    build-arg UI_BASE_PATH con el que se construyo la imagen (#4.4): el prefijo
+    va horneado en el bundle de Vite, no se puede cambiar solo por env.
+  EOT
   type        = string
   default     = "app"
 }
@@ -5233,9 +5249,16 @@ variable "log_retention_days" { type = number }
 #### 3.12.6 `modules/ui/main.tf`
 
 La UI es el patron mas simple del stack: Fargate + target group + una listener
-rule en `/app/*`. **No tiene task role** (no toca AWS; solo HTTP a la API por
-service discovery). El sub-path `/app` se setea via env nativa de Streamlit
-(`STREAMLIT_SERVER_BASE_URL_PATH`), sin rebuild.
+rule en `/app/*`. **No tiene task role** (no toca AWS; a lo sumo proxea HTTP a
+la API por service discovery).
+
+> **El sub-path `/app` NO es solo runtime.** Vite hornea la `base` en el bundle
+> (los `<script src>` y el `basename` del router salen del build), asi que la
+> imagen se construye con `--build-arg UI_BASE_PATH=/app/` y el entrypoint del
+> contenedor usa el `UI_BASE_PATH` homonimo solo para que nginx sirva bajo el
+> mismo prefijo. Cambiar de prefijo = **rebuild**, no un `terraform apply`.
+> Es la diferencia con Streamlit, que lo resolvia con
+> `STREAMLIT_SERVER_BASE_URL_PATH` en caliente.
 
 > **Equivalente en AWS Console**:
 >
@@ -5243,15 +5266,16 @@ service discovery). El sub-path `/app` se setea via env nativa de Streamlit
 > |---|---|---|
 > | `aws_cloudwatch_log_group.ui` | **CloudWatch** | `Log groups > Create`. **Name**: `/ecs/ml-training/ui`. Retention 14 dias. |
 > | `aws_iam_role.ui_exec` | **IAM** | Un solo rol (exec) con trust `ecs-tasks` + `AmazonECSTaskExecutionRolePolicy`. **Sin task role** (la UI no accede a AWS). |
-> | `aws_lb_target_group.ui` | **EC2 → Target Groups** | target type IP, HTTP :8501. Health check path `/app/_stcore/health` (con el base-path), matcher 200. |
+> | `aws_lb_target_group.ui` | **EC2 → Target Groups** | target type IP, HTTP :80. Health check path `/healthz`, matcher 200. |
 > | `aws_lb_listener_rule.ui` | **EC2 → Listener :80 → Rules** | prioridad 70, forward al TG ui, paths `/app` y `/app/*`. |
-> | `aws_ecs_task_definition.ui` | **ECS → Task definitions** | Fargate, cpu 512 / mem 1024. Container `ui` (imagen ECR), port 8501, env `API_URL` (= service discovery de la API) + `STREAMLIT_SERVER_BASE_URL_PATH=app`. |
+> | `aws_ecs_task_definition.ui` | **ECS → Task definitions** | Fargate, cpu 512 / mem 1024. Container `ui` (imagen ECR), port 80, env `API_URL` (= service discovery de la API) + `UI_BASE_PATH=/app/`. |
 > | `aws_ecs_service.ui` | **ECS → Services** | cluster `ml-training-cluster`, FARGATE, desired 1, subnets privadas, SG `sg-ui`, sin IP publica, asociado al TG ui. |
 >
-> **Por que health check en `/app/_stcore/health`**: con base-path activo,
-> Streamlit expone TODO (incluido su endpoint de salud) bajo el prefijo. Si
-> apuntaras el health check a `/_stcore/health` (sin `/app`), el TG marcaria
-> la task unhealthy para siempre y ECS la reciclaria en loop.
+> **Por que health check en `/healthz` y no bajo `/app/`**: el
+> `location = /healthz` del nginx (`ui-react/nginx/default.conf.template`) vive
+> **fuera** del base-path a proposito, para que el target group no dependa del
+> prefijo con el que se compilo el bundle. Streamlit obligaba a lo contrario
+> (`/app/_stcore/health`) porque exponia todo bajo el prefijo.
 
 ```hcl
 data "aws_region" "current" {}
@@ -5273,13 +5297,14 @@ resource "aws_iam_role_policy_attachment" "ui_exec" {
 
 resource "aws_lb_target_group" "ui" {
   name        = "${var.project}-tg-ui"
-  port        = 8501
+  port        = 80
   protocol    = "HTTP"
   target_type = "ip"
   vpc_id      = var.vpc_id
 
   health_check {
-    path                = "/${var.base_url_path}/_stcore/health"
+    # Fuera del base-path: no depende del prefijo horneado en el bundle.
+    path                = "/healthz"
     interval            = 30
     timeout             = 5
     healthy_threshold   = 2
@@ -5315,10 +5340,11 @@ resource "aws_ecs_task_definition" "ui" {
       name         = "ui"
       image        = var.ui_image
       essential    = true
-      portMappings = [{ containerPort = 8501, protocol = "tcp" }]
+      portMappings = [{ containerPort = 80, protocol = "tcp" }]
       environment = [
         { name = "API_URL", value = var.api_internal_url },
-        { name = "STREAMLIT_SERVER_BASE_URL_PATH", value = var.base_url_path },
+        # Prefijo que sirve nginx. Debe coincidir con el UI_BASE_PATH del build.
+        { name = "UI_BASE_PATH", value = "/${var.base_url_path}/" },
         { name = "LOG_LEVEL", value = "info" }
       ]
       logConfiguration = {
@@ -5330,7 +5356,7 @@ resource "aws_ecs_task_definition" "ui" {
         }
       }
       healthCheck = {
-        command     = ["CMD-SHELL", "curl -fsS http://localhost:8501/${var.base_url_path}/_stcore/health || exit 1"]
+        command     = ["CMD-SHELL", "curl -fsS http://localhost/healthz || exit 1"]
         interval    = 30
         timeout     = 5
         retries     = 3
@@ -5357,7 +5383,7 @@ resource "aws_ecs_service" "ui" {
   load_balancer {
     target_group_arn = aws_lb_target_group.ui.arn
     container_name   = "ui"
-    container_port   = 8501
+    container_port   = 80
   }
 
   lifecycle {
@@ -5380,66 +5406,80 @@ output "app_path" {
 }
 ```
 
-#### 3.12.8 `ui/Dockerfile` (contexto de build = `ui/`)
+#### 3.12.8 `ui-react/Dockerfile` (contexto de build = `ui-react/`)
 
-A diferencia de la API, la UI **no** necesita `src/` ni nada de la raiz: su
-contexto de build es la carpeta `ui/` (`-f ui/Dockerfile ui`). Si ya hiciste el
-Tramo I local, este archivo ya existe.
+Igual que la API, este Dockerfile **ya existe en el repo** (Tramo I local); se
+transcribe para que la guia sea auto-contenida. A diferencia de la API, la UI
+**no** necesita `src/` ni nada de la raiz: su contexto es la carpeta `ui-react/`
+(`-f ui-react/Dockerfile ui-react`).
+
+Dos etapas: `node:22-alpine` compila el bundle (`tsc -b && vite build`) y
+`nginx:1.27-alpine` lo sirve. El build-arg **`UI_BASE_PATH`** entra dos veces —
+en el builder (es la `base` de Vite, se hornea en el HTML y en el `basename` del
+router) y en el runtime (decide en que subcarpeta de `html/` se copia el bundle
+y bajo que prefijo sirve nginx). Para el ALB de prod: `UI_BASE_PATH=/app/`.
 
 ```dockerfile
-FROM python:3.12-slim AS builder
+# syntax=docker/dockerfile:1.7
+FROM node:22-alpine AS builder
 
-ENV PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PYTHONDONTWRITEBYTECODE=1
+ENV npm_config_audit=false \
+    npm_config_fund=false
 
 WORKDIR /build
-RUN python -m venv /opt/venv
-ENV PATH="/opt/venv/bin:$PATH"
 
-COPY requirements.txt .
-RUN pip install --upgrade pip && pip install -r requirements.txt
+COPY package.json package-lock.json* ./
+RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
 
-FROM python:3.12-slim AS runtime
+# Prefijo publico donde se sirve la UI. '/' en local; '/app/' detras del ALB.
+ARG UI_BASE_PATH=/
+ENV BASE_PATH=$UI_BASE_PATH
+
+COPY . .
+RUN npm run build
+
+FROM nginx:1.27-alpine AS runtime
 
 ARG GIT_SHA=unknown
 ARG VERSION=dev
-LABEL org.opencontainers.image.title="ml-training-ui" \
-      org.opencontainers.image.description="Streamlit dashboard de pronosticos (consume la API)" \
+LABEL org.opencontainers.image.title="ml-training-ui-react" \
+      org.opencontainers.image.description="Dashboard React de pronosticos (consume la API)" \
       org.opencontainers.image.source="https://github.com/abantodca/ml_training" \
       org.opencontainers.image.revision="${GIT_SHA}" \
       org.opencontainers.image.version="${VERSION}"
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/app \
-    PATH="/opt/venv/bin:$PATH"
+RUN apk add --no-cache curl gettext tini
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl tini \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system --gid 1001 appuser \
-    && useradd  --system --uid 1001 --gid appuser --create-home appuser
+# Con UI_BASE_PATH=/app/ los assets se generaron como /app/assets/..., asi que
+# en disco tienen que vivir en html/app/.
+ARG UI_BASE_PATH=/
+ENV UI_BASE_PATH=$UI_BASE_PATH
 
-WORKDIR /app
-COPY --from=builder /opt/venv /opt/venv
-COPY --chown=appuser:appuser . .
+COPY --from=builder /build/dist /tmp/dist
+RUN target="/usr/share/nginx/html/${UI_BASE_PATH#/}" \
+    && mkdir -p "$target" \
+    && cp -a /tmp/dist/. "$target/" \
+    && rm -rf /tmp/dist
 
-USER appuser
-STOPSIGNAL SIGTERM
+COPY nginx/default.conf.template /etc/nginx/templates/default.conf.template
+COPY docker-entrypoint.sh /docker-entrypoint-rnd.sh
+RUN chmod +x /docker-entrypoint-rnd.sh
 
-EXPOSE 8501
+EXPOSE 80
+STOPSIGNAL SIGQUIT
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
-    CMD curl -fsS "http://localhost:8501/${STREAMLIT_SERVER_BASE_URL_PATH:+${STREAMLIT_SERVER_BASE_URL_PATH}/}_stcore/health" || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://localhost/healthz || exit 1
 
-ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["streamlit", "run", "app/app.py", \
-     "--server.port=8501", \
-     "--server.address=0.0.0.0", \
-     "--server.headless=true", \
-     "--browser.gatherUsageStats=false"]
+ENTRYPOINT ["/sbin/tini", "--", "/docker-entrypoint-rnd.sh"]
+CMD ["nginx", "-g", "daemon off;"]
 ```
+
+> **Que hace el entrypoint** (`ui-react/docker-entrypoint.sh`): corre `envsubst`
+> sobre el template de nginx (inyecta `API_URL`, timeouts, `UI_BASE_PATH`) y
+> escribe `config.js` junto al `index.html`. Por eso cambiar `API_URL` o los
+> timeouts **no** requiere rebuild — solo cambiar el prefijo lo requiere.
+
 
 #### 3.12.9 Apendear `module "api"` + `module "ui"` en `infra/envs/prod/main.tf`
 
@@ -5508,7 +5548,7 @@ module "ui" {
 > Estado actual: el repo tiene escritos `infra/envs/prod/` (6 archivos),
 > 12 módulos en `infra/modules/` (incluye `api` + `ui` de la Capa 4.5),
 > 3 archivos Python en `infra/lambdas/`, 3 archivos en `docker/reports/`
-> y los 2 Dockerfiles de app (`api/Dockerfile`, `ui/Dockerfile`). Todo
+> y los 2 Dockerfiles de app (`api/Dockerfile`, `ui-react/Dockerfile`). Todo
 > lockeado al contrato real del trainer (env vars S3, command `--varieties X --tuning Y`, variedades
 > válidas, custom metric MAPE con dimension `variety`). La verificación
 > sintáctica (`fmt -check` + `validate`) se ejecuta en #4.2, justo antes
@@ -5895,14 +5935,18 @@ tasks:
       BUILD_DATE:
         sh: date -u +%Y-%m-%dT%H:%M:%SZ
       IMAGE_NAME: '{{if eq .IMG "trainer"}}{{.PROJECT}}{{else}}{{.PROJECT}}-{{.IMG}}{{end}}'
-      DOCKERFILE: '{{if eq .IMG "trainer"}}Dockerfile{{else if or (eq .IMG "mlflow") (eq .IMG "reports")}}docker/{{.IMG}}/Dockerfile{{else}}{{.IMG}}/Dockerfile{{end}}'
-      CONTEXT: '{{if eq .IMG "ui"}}ui{{else}}.{{end}}'
+      DOCKERFILE: '{{if eq .IMG "trainer"}}Dockerfile{{else if or (eq .IMG "mlflow") (eq .IMG "reports")}}docker/{{.IMG}}/Dockerfile{{else if eq .IMG "ui"}}ui-react/Dockerfile{{else}}{{.IMG}}/Dockerfile{{end}}'
+      CONTEXT: '{{if eq .IMG "ui"}}ui-react{{else}}.{{end}}'
+      # La UI React hornea el sub-path del ALB en el bundle (base de Vite):
+      # sin este build-arg los assets salen apuntando a la raiz y /app/ da 404.
+      EXTRA_BUILD_ARGS: '{{if eq .IMG "ui"}}--build-arg UI_BASE_PATH={{.UI_BASE_PATH | default "/app/"}}{{end}}'
       RESOLVED_TAG: '{{if eq .IMG "trainer"}}{{.TAG | default .TAG_TRAINER}}{{else if eq .IMG "mlflow"}}{{.TAG | default .TAG_MLFLOW}}{{else if eq .IMG "reports"}}{{.TAG | default .TAG_REPORTS}}{{else if eq .IMG "api"}}{{.TAG | default .TAG_API}}{{else}}{{.TAG | default .TAG_UI}}{{end}}'
     cmds:
       - 'echo ">>> Build {{.IMAGE_NAME}}:{{.RESOLVED_TAG}}  (sha-{{.GIT_SHA}})"'
       - docker build
         --build-arg GIT_SHA={{.GIT_SHA}}
         --build-arg VERSION={{.RESOLVED_TAG}}
+        {{.EXTRA_BUILD_ARGS}}
         --label org.opencontainers.image.created={{.BUILD_DATE}}
         -t {{.REGISTRY}}/{{.IMAGE_NAME}}:{{.RESOLVED_TAG}}
         -t {{.REGISTRY}}/{{.IMAGE_NAME}}:sha-{{.GIT_SHA}}
@@ -6851,9 +6895,9 @@ El `default` de Tramo I sección 4.6 lista solo el pipeline local. En Tramo II s
         ml_training — predice productividad de cosecha (KG/JR_H)
         ═════════════════════════════════════════════════════════
 
-        ▸ LOCAL  (docker compose: postgres[mlflow+forecasts] + mlflow + reports + api + ui + trainer)
+        ▸ LOCAL  (docker compose: postgres[mlflow+forecasts] + mlflow + reports + api + ui-react + trainer)
             task build              1a vez o tras cambiar codigo/Dockerfile (build + up stack completo)
-            task up                 levanta db + mlflow + reports + api + ui (sin rebuild)
+            task up                 levanta db + mlflow + reports + api + ui-react (sin rebuild)
             task data:split         genera data/training/DB-HISTORICA.xlsx
             task data:upload        (opcional) sube el Excel acumulado a S3 (hydrate paritario con Batch)
             task eda                (opcional) EDA estadistico standalone
@@ -6907,7 +6951,7 @@ El `default` de Tramo I sección 4.6 lista solo el pipeline local. En Tramo II s
             SEED        42 (default)
 
         ▸ URLs locales  (con servicios up)
-            http://localhost:8501             UI Streamlit (dashboard gerencial)
+            http://localhost:3000             UI React (dashboard gerencial)
             http://localhost:8000/docs        API FastAPI (Swagger)
             http://localhost:5000             MLflow UI (tracking + runs)
             http://localhost:8080/reports/    dashboards HTML por variedad
@@ -7054,7 +7098,7 @@ Las 5 imagenes son:
 | `ml-training-mlflow` | `./docker/mlflow/Dockerfile` (ya existe en local) | raiz | `v3.12.0` | MLflow server en Fargate |
 | `ml-training-reports` | `./docker/reports/Dockerfile` (creado en 3.6.4) | raiz | `stable` | Nginx que sirve S3 |
 | `ml-training-api` | `./api/Dockerfile` (#3.12.4) | **raiz** (necesita `src/`) | `latest` + `sha-<git-sha>` | API FastAPI en Fargate |
-| `ml-training-ui` | `./ui/Dockerfile` (#3.12.8) | **`ui/`** | `latest` + `sha-<git-sha>` | UI Streamlit en Fargate |
+| `ml-training-ui` | `./ui-react/Dockerfile` (#3.12.8) | **`ui-react/`** | `latest` + `sha-<git-sha>` | UI React en Fargate (build-arg `UI_BASE_PATH=/app/`) |
 
 #### 4.4.1 Como funciona
 
@@ -7063,7 +7107,10 @@ La task `ecr:build-all` (definida en sección 4.1.4) encadena 5 invocaciones de
 `docker build` con build args (`GIT_SHA`, `BUILD_DATE`, `VERSION`) y
 pushea 2 tags: el solicitado (`latest`/`v3.12.0`/`stable`) y
 `sha-<git-sha-corto>` para rollback determinista. El **contexto** de build lo
-resuelve la task: `api` usa la raiz (para incluir `src/`), `ui` usa `ui/`.
+resuelve la task: `api` usa la raiz (para incluir `src/`), `ui` usa `ui-react/`.
+Solo la UI recibe un build-arg extra, `UI_BASE_PATH=/app/` (override con
+`task ecr:build IMG=ui UI_BASE_PATH=/`), porque el prefijo del ALB va horneado
+en el bundle — ver #3.12.6 y #3.12.8.
 
 #### 4.4.2 Overrides via variables CLI
 
@@ -9886,7 +9933,7 @@ Asume además: 10 trainings/mes (1h cada uno), 5 GB de S3, ~3.5 GB de ECR (5 rep
 >   PutMetricData superara 1M calls/mes, sumar $0.01/1000 calls
 >   (despreciable aca).
 > - **Data transfer ALB out 5 GB**: trafico de la UI MLflow + reports + el
->   dashboard Streamlit (`/app/`) + el Swagger de la API (`/docs`) hacia tu
+>   dashboard React (`/app/`) + el Swagger de la API (`/docs`) hacia tu
 >   browser desde Internet. NO se cuenta el egress AWS→AWS (Batch→S3, ECS→RDS,
 >   UI→API por service discovery) porque va por la VPC interna sin costo. El
 >   item "NAT egress 10 GB" de arriba ya cubre lo que SALE de la VPC.
@@ -10581,7 +10628,7 @@ ml_training/
 ├── docker-compose.yml                           # Parte 4.5.3 (con override-friendly MLFLOW_TRACKING_URI — Patch 13.8)
 ├── docker-compose.override.yml.example          # Patch 13.8 — template para apuntar trainer local a MLflow prod
 ├── api/                                         # App stack Capa 4.5: FastAPI (api/app/ + api/Dockerfile #3.12.4 + requirements) — del Tramo I/monorepo
-├── ui/                                          # App stack Capa 4.5: Streamlit (ui/app/ + ui/Dockerfile #3.12.8 + requirements) — del Tramo I/monorepo
+├── ui-react/                                    # App stack Capa 4.5: React 19 + Vite (ui-react/src/ + ui-react/Dockerfile #3.12.8 + nginx/) — del Tramo I/monorepo
 ├── .github/workflows/                           # PENDIENTE — no existe aun (ver STATUS en Parte 6)
 │   ├── deploy.yml                               # Parte 6.3 — por crear
 │   ├── training.yml                             # Parte 6.4 — por crear
