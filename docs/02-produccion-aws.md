@@ -6733,7 +6733,7 @@ delete_oidc() {
 
 Editar la raiz para:
 
-1. Sumar los 4 namespaces AWS (`infra`, `ecr`, `batch`, `ops`) al `local:` que ya existia en `includes:`; reemplazar el comentario "Tramo I: solo importamos…" por uno generico.
+1. Declarar el bloque `includes:` con los 4 namespaces AWS (`infra`, `ecr`, `batch`, `ops`) **mas** `local:`. OJO: el Taskfile raiz del Tramo I (#4.6.1) NO trae `includes:` — corre sin pegar nada; si ya pegaste `tasks/local.yml` (#4.6.2) tendras solo el `local:` y aca le sumas los otros cuatro. El bloque va entre `dotenv:` y `env:`, y **todos** los `tasks/*.yml` que declares tienen que existir en disco antes (go-task los resuelve antes de despachar).
 2. Mantener las vars compartidas (`PROJECT`, `REGION`) — **quitar** `SUFFIX` del top-level (se vuelve lazy, ver callout).
 3. Definir los atajos high-level (`deploy`, `smoke`, `wake`, `sleep`, `status`, `teardown`, `rebuild`, `destroy`, `nuke`) — encadenan tasks de los namespaces.
 4. Expandir el `default` de Tramo I sección 4.6 con las secciones AWS (Bootstrap / Primer stand-up EN ORDEN / Operacion dia-2 / Teardown-Recovery-Destroy) — para que `task` (sin args) sea el menu unico de entrada local + AWS, mostrando la secuencia numerada 0→7 del stand-up (mapa del camino 4.1.10).
@@ -6768,6 +6768,13 @@ includes:
     taskfile: ./tasks/local.yml
     vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}' }
 
+# Se CONSERVA del Tramo I (#4.6.1): sin este bloque, `docker compose` no puede
+# interpolar el `user:` del servicio trainer y vuelve el PermissionError sobre
+# los bind-mounts (data/ logs/ artifacts/ reports/).
+env:
+  HOST_UID: '{{.HOST_UID}}'
+  HOST_GID: '{{.HOST_GID}}'
+
 vars:
   VARIETIES: '{{.VARIETIES | default "POP"}}'
   PARALLEL:  '{{.PARALLEL  | default "1"}}'
@@ -6777,12 +6784,10 @@ vars:
   HOST_GID:  { sh: id -g }
   DC_PY: docker compose run --rm --no-deps --user "{{.HOST_UID}}:{{.HOST_GID}}" -e MPLCONFIGDIR=/tmp --entrypoint python trainer
 
+# NOTA: abajo van SOLO las tasks que agrega el Tramo II. Las locales de #4.6.1
+# (build, up, data:split, data:upload, eda, train, down, lint, mlflow:reconcile,
+# default y las internas _up/_ensure_dirs/_print_urls) se mantienen tal cual.
 tasks:
-
-  lint:
-    desc: "ruff check src/ main.py scripts/ (config en pyproject.toml)"
-    cmds:
-      - ruff check src/ main.py scripts/
 
   deploy:
     desc: "AWS: stand-up completo (storage -> 5 imagenes -> resto) + imprime URLs"

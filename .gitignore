@@ -44,7 +44,7 @@ data/processed/
 # Bind-mounted al container; los dirs vacios se recrean con Taskfile
 # `_ensure_dirs` o init_dirs() en config.py al arrancar.
 # Anclados a la raiz con `/` por costumbre (no hay carpeta `infra/` en el
-# repo; el Terraform vive como codigo pegable en GUIA_MLOPS_AWS_V2.md).
+# repo; el Terraform vive como codigo pegable en docs/02-produccion-aws.md).
 /artifacts/
 /reports/
 /logs/
@@ -75,7 +75,7 @@ Desktop.ini
 .claude/
 
 # Terraform — defensivos: no hay carpeta `infra/` en este repo (todo el codigo
-# pegable vive en GUIA_MLOPS_AWS_V2.md). Estas reglas cubren el caso de que
+# pegable vive en docs/02-produccion-aws.md). Estas reglas cubren el caso de que
 # alguien siga la guia y materialice la infra localmente para `terraform apply`
 # (los artefactos generados por terraform nunca deben commitearse).
 **/terraform.tfvars

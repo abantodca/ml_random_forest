@@ -3,59 +3,34 @@ version: "3"
 # `.env` es opcional. Si no existe, los defaults de config.py aplican.
 dotenv: [ ".env" ]
 
-# uid:gid del host, expuestos a `docker compose` para el servicio trainer. Ese
-# contenedor escribe en bind-mounts del host (data/ logs/ artifacts/ reports/):
-# si corre con el uid horneado en la imagen (1001) y el host es otro (1000 en la
-# mayoria de Linux/WSL), todo escritura falla con PermissionError. `.env` los
-# pisa si alguien necesita fijarlos a mano.
-env:
-  HOST_UID:
-    sh: id -u
-  HOST_GID:
-    sh: id -g
+# Este Taskfile cubre SOLO el Tramo I (local). El Tramo II (AWS) es codigo
+# pegable de docs/02-produccion-aws.md — sus taskfiles namespaced (tasks/
+# infra.yml · ecr.yml · batch.yml · ops.yml · local.yml, mas tasks/lib/*.sh) se
+# pegan desde la guia cuando se levanta produccion, y ahi se re-declara el
+# `includes:` que los engancha. Sin esos archivos en disco, declarar el include
+# aqui romperia TODO `task` (go-task resuelve `includes:` antes de despachar,
+# asi que ni `task --list` corre).
 
-# Includes namespaced por etapa. Cada tasks/X.yml documenta su uso en el header.
-includes:
-  infra:
-    taskfile: ./tasks/infra.yml
-    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}', TF_DIR: '{{.TF_DIR}}', RDS_ID: '{{.RDS_ID}}' }
-  ecr:
-    taskfile: ./tasks/ecr.yml
-    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}' }
-  batch:
-    taskfile: ./tasks/batch.yml
-    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}', QUEUE_SPOT: '{{.QUEUE_SPOT}}', QUEUE_OD: '{{.QUEUE_OD}}' }
-  ops:
-    taskfile: ./tasks/ops.yml
-    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}', QUEUE_SPOT: '{{.QUEUE_SPOT}}', QUEUE_OD: '{{.QUEUE_OD}}',
-            TF_DIR: '{{.TF_DIR}}', RDS_ID: '{{.RDS_ID}}', BACKUP_MAX_AGE_MIN: '{{.BACKUP_MAX_AGE_MIN}}' }
-  local:
-    taskfile: ./tasks/local.yml
-    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}' }
+# uid:gid del host, exportados como env para que `docker compose` los interpole
+# en el `user:` del servicio trainer. Ese contenedor escribe en bind-mounts del
+# host (data/ logs/ artifacts/ reports/): si corre con el uid horneado en la
+# imagen (1001) y el host es otro (1000 en la mayoria de Linux/WSL), toda
+# escritura falla con PermissionError. Se derivan de los vars de abajo para no
+# invocar `id` dos veces; `.env` los pisa si hace falta fijarlos a mano.
+env:
+  HOST_UID: '{{.HOST_UID}}'
+  HOST_GID: '{{.HOST_GID}}'
 
 vars:
-  # TUNING se define a nivel-tarea en `train` (default prod_xl), NO aqui: los
-  # vars globales se COMPARTEN con los includes (tasks/batch.yml) y un default
-  # global de un lado pisaria al del otro (batch usa default "prod").
+  # TUNING se define a nivel-tarea en `train` (default prod_xl), NO aqui: un
+  # default global se compartiria con los includes del Tramo II al pegarlos
+  # (tasks/batch.yml usa default "prod") y uno pisaria al otro.
   VARIETIES: '{{.VARIETIES | default "POP"}}'
   PARALLEL:  '{{.PARALLEL  | default "1"}}'
   PROJECT:   '{{.PROJECT   | default "ml-training"}}'
+  # Region del bucket S3 que usa `data:upload` (el backend de artifacts de
+  # MLflow es S3 real tambien en local — ADR-003, no hay LocalStack).
   REGION:    '{{.AWS_DEFAULT_REGION | default "us-east-1"}}'
-  # Nombres de las colas Batch: fuente unica de la convencion, inyectada a los
-  # includes ops: y batch: (antes se definia el mismo printf en ambos archivos).
-  QUEUE_SPOT: '{{.QUEUE_SPOT | default (printf "%s-job-queue-spot"     .PROJECT)}}'
-  QUEUE_OD:   '{{.QUEUE_OD   | default (printf "%s-job-queue-ondemand" .PROJECT)}}'
-  # Directorio del env Terraform e identificador de la instancia RDS: fuente
-  # UNICA, inyectada a los includes infra: y ops: (antes cada archivo declaraba
-  # su propio default y podian divergir en silencio).
-  # OJO: RDS_ID es la INSTANCIA de base de datos. El repo ECR de la imagen de
-  # MLflow se llama igual ({{.PROJECT}}-mlflow) y NO es esto -> en ecr: y en
-  # `destroy` (purge_ecr) se sigue construyendo el nombre a mano a proposito.
-  TF_DIR:     '{{.TF_DIR     | default "infra/envs/prod"}}'
-  RDS_ID:     '{{.RDS_ID     | default (printf "%s-mlflow" .PROJECT)}}'
-  # Reutilizar un backup del RDS mas nuevo que N minutos en vez de crear otro.
-  # 0 = siempre crear uno nuevo.
-  BACKUP_MAX_AGE_MIN: '{{.BACKUP_MAX_AGE_MIN | default "0"}}'
   HOST_UID:  { sh: id -u }
   HOST_GID:  { sh: id -g }
   # Patron reutilizado: correr un modulo Python en el container trainer sin
@@ -65,12 +40,11 @@ vars:
   # el PermissionError al sobrescribir DB-HISTORICA.xlsx. MPLCONFIGDIR=/tmp porque
   # con --user el $HOME de la imagen no es escribible por el uid del host (matplotlib en eda).
   DC_PY: docker compose run --rm --no-deps --user "{{.HOST_UID}}:{{.HOST_GID}}" -e MPLCONFIGDIR=/tmp --entrypoint python trainer
-  # SUFFIX (sufijo del Account ID para bucket/repo names) NO se computa como
-  # variable `sh:` (ni top-level ni por-tarea): Task evalua TODAS las vars `sh:`
-  # al cargar el Taskfile -en cada invocacion, incluso `task --list` o tareas
-  # locales como `task up`-, lo que dispararia `aws sts get-caller-identity` y
-  # romperia todo en una maquina sin AWS. Solo `destroy`/`nuke` lo necesitan ->
-  # se calcula DENTRO de sus `cmds:` (runtime real), via scripts/aws-suffix.sh.
+  # OJO al pegar el Tramo II: SUFFIX (sufijo del Account ID para nombres de
+  # bucket/repo) NO va como var `sh:` aqui. Task evalua TODAS las vars `sh:` al
+  # CARGAR el Taskfile -en cada invocacion, incluso `task --list` o `task up`-,
+  # lo que dispararia `aws sts get-caller-identity` y romperia la maquina sin
+  # AWS. Solo destroy/nuke lo necesitan -> se computa dentro de sus `cmds:`.
 
 tasks:
 
@@ -78,10 +52,9 @@ tasks:
     desc: "Quickstart del pipeline + ejemplos. Detalle por tarea: task --list"
     silent: true
     cmds:
-      # Quickstart curado (los 15-20 comandos del 90% del dia). El catalogo
-      # completo y exacto vive en `task --list`; el runbook paso-a-paso del
-      # primer stand-up AWS, en docs/02-produccion-aws.md. Aqui solo lo esencial,
-      # para que no derive cada vez que se agrega una tarea.
+      # Quickstart curado del Tramo I. El catalogo completo y exacto vive en
+      # `task --list`; el runbook del stand-up AWS, en docs/02-produccion-aws.md
+      # (sus tasks no estan aqui: se pegan desde la guia — ver el header).
       - |
         cat <<'EOF'
 
@@ -89,7 +62,7 @@ tasks:
           Entrena XGBoost + LightGBM por variedad, elige campeon y registra en MLflow.
 
           ╔═══════════════════════════════════════════════════════════════════════════╗
-          ║  LOCAL · docker compose (postgres · mlflow · reports · api · ui-react)   ║
+          ║  LOCAL · docker compose (postgres · mlflow · reports · api · ui-react)    ║
           ╠═══════════════════════════════════════════════════════════════════════════╣
           ║  task build             rebuild de imagenes + levanta todo el stack       ║
           ║  task up                levanta el stack sin rebuild                      ║
@@ -98,79 +71,19 @@ tasks:
           ║  task down              apaga servicios (preserva el volumen Postgres)    ║
           ║  task lint              ruff check de todo el monorepo                    ║
           ╚═══════════════════════════════════════════════════════════════════════════╝
-            Setup 1ª vez:  task local:ensure-buckets  +  completar buckets en .env
+            Setup 1ª vez:  crear los buckets S3 (docs/01-local.md #4.8, con
+            scripts/ensure-s3-bucket.sh)  +  completar S3_*_BUCKET en .env
             URLs:  UI :3000 · API :8000/docs · MLflow :5000 · Reports/Artifacts :8080
 
           ╔═══════════════════════════════════════════════════════════════════════════╗
-          ║  AWS · PRIMERA VEZ de cero  ·  corré los pasos EN ESTE ORDEN              ║
-          ╠═══════════════════════════════════════════════════════════════════════════╣
-          ║  0) aws sts get-caller-identity        valida tus credenciales AWS        ║
-          ║  1) task infra:bootstrap               crea el backend S3 de tfstate      ║
-          ║                                        (UNA sola vez por cuenta+region)   ║
-          ║  2) cp infra/envs/prod/terraform.tfvars.example \                         ║
-          ║        infra/envs/prod/terraform.tfvars                                   ║
-          ║     ...y editá alert_email.  SIN este archivo, 'task deploy' falla.       ║
-          ║  3) task deploy                        stand-up completo → imprime URLs   ║
-          ║  4) task infra:upload-raw             sube el Excel raw a S3 (tras deploy)║
-          ╠═══════════════════════════════════════════════════════════════════════════╣
-          ║  Opcional CI/CD (deploy por GitHub Actions, 3 pasos):                     ║
-          ║    a) task infra:bootstrap-oidc       crea el rol IAM (UNA vez)           ║
-          ║    b) poné  enable_cicd = true  en infra/envs/prod/terraform.tfvars       ║
-          ║    c) task infra:apply                aplica el cambio                    ║
-          ║  Reempezar de cero (borra el tfstate):  task infra:reset-state            ║
-          ╚═══════════════════════════════════════════════════════════════════════════╝
-            ⓘ En la 1ª vez NO hay backups: el RDS nace vacio y 'task backups'
-            sale vacio (no es error). El 1er backup lo crea tu 1er 'task teardown';
-            desde ahi 'task deploy' y 'task rebuild' ya restauran registry+forecasts.
-
-            ⚠ Tras el 1er 'task deploy', AWS manda un mail "Subscription
-            Confirmation" a alert_email: ABRELO y confirma. Sin ese clic la
-            suscripcion queda PendingConfirmation y NO llegan alertas de Batch
-            (FAILED/SUCCEEDED). Si cambias alert_email, repites la confirmacion.
-
-          ╔═══════════════════════════════════════════════════════════════════════════╗
-          ║  AWS · CICLO DE TRABAJO   prender → entrenar → apagar   (2 dias/semana)   ║
-          ╠═══════════════════════════════════════════════════════════════════════════╣
-          ║  1) task deploy       levanta todo y RESTAURA el ultimo backup del RDS    ║
-          ║  2) task batch:train VARIETIES=A,B,C,D PARALLEL=4   entrena en Batch (bg) ║
-          ║     task batch:watch  BLOQUEA hasta SUCCEEDED/FAILED                      ║
-          ║  3) task teardown     respalda el RDS y destruye los volatiles (~$1/mes)  ║
-          ╠═══════════════════════════════════════════════════════════════════════════╣
-          ║  Vuelve TODO: runs, Registry, forecasts (backup RDS) + modelos y reports  ║
-          ║  (S3, nunca se van). Lo unico que cambia cada ciclo: el DNS del ALB.      ║
-          ╠═══════════════════════════════════════════════════════════════════════════╣
-          ║  Pausa de 1-2 noches:  task sleep · wake   (5 min, no destruye el RDS)    ║
-          ║  Backups:  task backups · ops:backup-now · ops:verify-backup              ║
-          ║  Volver sin re-buildear imagenes:  task rebuild  (= deploy, mas corto)    ║
-          ╚═══════════════════════════════════════════════════════════════════════════╝
-
-          ╔═══════════════════════════════════════════════════════════════════════════╗
-          ║  AWS · OPERACION (ya desplegado)          detalle: infra:/ecr:/batch:/ops:║
-          ╠═══════════════════════════════════════════════════════════════════════════╣
-          ║  task status · urls     estado del cluster · URLs publicas del ALB        ║
-          ║  task smoke             deploy + 1 job Batch POP de humo                  ║
-          ║  task batch:logs FOLLOW=true   logs EN VIVO (Ctrl+C no detiene el job)    ║
-          ║  task batch:status             jobs activos en las colas                  ║
-          ║  task ops:promote MODEL_NAME=… VERSION=N   promover a Production          ║
-          ║  task infra:verify-clean   auditar que no quede nada tras un destroy      ║
-          ╠═══════════════════════════════════════════════════════════════════════════╣
-          ║  ⚠ task destroy / nuke   NO son 'teardown mas fuerte': VACIAN los buckets ║
-          ║    S3 -> los modelos y reports NO vuelven. Para apagar y volver: teardown.║
-          ╚═══════════════════════════════════════════════════════════════════════════╝
-
-          ╔═══════════════════════════════════════════════════════════════════════════╗
-          ║  Entrenar  (mismo default local y Batch: TUNING=prod_xl)                  ║
+          ║  Entrenar                                                                 ║
           ╠═══════════════════════════════════════════════════════════════════════════╣
           ║  task train VARIETIES=POP                 ~4-6 h   prod_xl · DEFAULT      ║
           ║  task train VARIETIES=POP TUNING=smoke    ~1 min   sanity (no registra)   ║
           ║  task train VARIETIES=POP TUNING=prod     ~2 h     modelo a promover      ║
           ║  task train VARIETIES=all PARALLEL=3               todas, 3 en paralelo   ║
           ╚═══════════════════════════════════════════════════════════════════════════╝
-            En Batch el dispatcher rutea por queue:  prod_xl → On-Demand (sin
-            interrupciones, jobs de ~4-6 h) · resto → Spot (−70% costo).
-            PARALLEL=N tambien aplica en Batch (>1 variedad): 1 job, N en paralelo.
-            Con PARALLEL>1 los hilos se reparten solos (MODEL_N_JOBS=cores//N):
-            PARALLEL=4 llena los 16 vCPU del job Batch sin oversubscription. NO
+            Con PARALLEL>1 los hilos se reparten solos (MODEL_N_JOBS=cores//N). NO
             pongas PARALLEL > vCPU: mas procesos que cores frena TODO el job.
 
           ╔═══════════════════════════════════════════════════════════════════════════╗
@@ -186,7 +99,7 @@ tasks:
           ║  Mas detalle                                                              ║
           ╠═══════════════════════════════════════════════════════════════════════════╣
           ║  Catalogo completo:  task --list                                          ║
-          ║  Runbook AWS:  docs/02-produccion-aws.md   ciclo #8.2.0 · backups #8.5    ║
+          ║  Runbook local:  docs/01-local.md      Runbook AWS:  docs/02-produccion-aws.md ║
           ╚═══════════════════════════════════════════════════════════════════════════╝
 
         EOF
@@ -246,7 +159,8 @@ tasks:
     deps: [_up]
     vars:
       # Default prod_xl (overnight, el mas exhaustivo). A nivel-tarea, no global:
-      # evita el choque de vars compartidas con tasks/batch.yml (que usa "prod").
+      # evita el choque de vars compartidas con el tasks/batch.yml del Tramo II
+      # (que usa "prod") cuando se pega desde la guia.
       TUNING: '{{.TUNING | default "prod_xl"}}'
       GIT_SHA:   { sh: bash scripts/metadata.sh git-sha }
       GIT_DIRTY: { sh: bash scripts/metadata.sh git-dirty }
@@ -287,7 +201,7 @@ tasks:
       - task: _print_urls
 
   down:
-    desc: "LOCAL: detiene el stack docker-compose (preserva volumen Postgres). NO es el apagado AWS -> ese es `task sleep`"
+    desc: "LOCAL: detiene el stack docker-compose (preserva volumen Postgres)"
     cmds:
       - docker compose down
 
@@ -331,136 +245,7 @@ tasks:
     cmds:
       - ruff check src/ main.py scripts/ api/
 
-  # ═══ Atajos high-level del stack AWS ════════════════════════════════════════
-
-  deploy:
-    desc: "AWS: stand-up completo desde cero o aplicar cambios de infra (storage -> 5 imagenes -> resto) + URLs. RESTAURA el RDS del ultimo backup si existe. Vars: SNAPSHOT=<id>|none. (Para solo reanudar: `wake`)"
-    vars:
-      SNAPSHOT: '{{.SNAPSHOT | default ""}}'
-    cmds:
-      # Pre-check: si los buckets *-data-* / *-artifacts-* existen en AWS pero
-      # no en tfstate (tipico tras nuke parcial o re-bootstrap), `apply
-      # module.storage` falla con BucketAlreadyExists. Fail-fast con instrucciones.
-      - task: ops:state-drift
-      # Pre-check: secrets en pending deletion (recovery window 30d tras destroy)
-      # rompen el apply con "secret already scheduled for deletion". Purga idempotente.
-      - task: ops:secrets-pending
-      - 'echo ">>> Oleada A: apply module.storage (S3 + ECR)..."'
-      - task: infra:apply
-        vars: { TARGET: module.storage }
-      - 'echo ">>> Oleada B: build + push 5 imagenes..."'
-      - task: ecr:build-all
-      # Oleada C: apply del resto. Antes de crear el RDS se busca un backup — el
-      # MISMO resolver que usa `rebuild` (tasks/lib/snapshot.sh), para que un
-      # `deploy` posterior a un teardown/destroy recupere el historico en vez de
-      # levantar una instancia vacia en silencio. Si el RDS ya existe, o no hay
-      # backups (cuenta virgen), degrada a un apply normal. Ver #8.5 de la guia.
-      # La implementacion vive en ops:apply-restore, compartida con `rebuild`.
-      - 'echo ">>> Oleada C: apply resto (network, mlflow, batch, ...)..."'
-      - task: ops:apply-restore
-        vars: { SNAPSHOT: '{{.SNAPSHOT}}' }
-      - 'echo ""'
-      - 'echo "Deploy completo. URLs publicas:"'
-      - task: infra:urls
-
-  smoke:
-    desc: "AWS: deploy + smoke test (POP, tuning=smoke, ~1 min)"
-    cmds:
-      - task: deploy
-      - task: batch:smoke
-
-  wake:
-    desc: "AWS: encender un stack dormido. Recrea ALB+NAT y dependientes si sleep los libero (apply completo ~3-5 min, el DNS del ALB cambia) y reanuda RDS+Fargate. Idempotente. (Tras teardown usa `rebuild`; desde cero, `deploy`)"
-    cmds:
-      - task: ops:up
-
-  sleep:
-    desc: "AWS: apagar stack + liberar ALB y NAT (piso ~$4/mes; >7 dias idle usar teardown, el RDS auto-arranca). RELEASE_NET=false mantiene la red (wake instantaneo, ~$1.8/dia idle)"
-    cmds:
-      - task: ops:down
-
-  status:
-    desc: "AWS: outputs de Terraform + estado del cluster + URLs publicas"
-    cmds:
-      - 'echo "=== Terraform outputs ==="'
-      - task: infra:output
-      - 'echo ""'
-      - 'echo "=== Cluster ==="'
-      - task: ops:status
-      - task: infra:urls
-
-  urls:
-    desc: "AWS: imprime las URLs publicas de produccion (derivadas del ALB)"
-    cmds:
-      - task: infra:urls
-
-  teardown:
-    desc: "AWS: apagado LARGO. sleep + backup del RDS + destroy de volatiles, LIBERA el NAT. Piso ~$1/mes. Volver: `rebuild`"
-    cmds:
-      - task: ops:teardown
-
-  rebuild:
-    desc: "AWS: volver tras un `teardown`. Recrea NAT + volatiles y RESTAURA el RDS desde el ultimo backup. Vars: SNAPSHOT=<id>|none. (Si solo estaba dormido con sleep, usa `wake`)"
-    cmds:
-      - task: ops:rebuild
-
-  backups:
-    desc: "AWS: listar los backups del RDS (los candidatos que consumen `deploy`/`rebuild`)"
-    aliases: [snapshots]
-    cmds:
-      - task: ops:backups
-
-  destroy:
-    desc: "AWS DESTRUCTIVO: backup del RDS, drena Batch, vacia S3/ECR, terraform destroy total. Los artifacts de S3 NO se recuperan (para apagar y volver: `teardown`)"
-    prompt: "Destruira envs/prod (S3 + ECR + RDS + ...). El RDS se respalda, pero los artifacts de S3 NO se recuperan. Irreversible. Continuar?"
-    cmds:
-      - task: ops:down
-      # El backup va primero: si el destroy falla a la mitad, los datos del RDS
-      # ya estan a salvo. OJO: esto NO respalda los artifacts de S3, que se
-      # vacian abajo. Ver docs/02-produccion-aws.md #8.7.
-      - 'echo ">>> Backup del RDS antes de destruir..."'
-      - |
-        set -euo pipefail
-        source tasks/lib/snapshot.sh
-        ensure_backup "{{.RDS_ID}}" "predestroy" "{{.BACKUP_MAX_AGE_MIN}}" >/dev/null \
-          || echo "AVISO el RDS no existe -> nada que respaldar."
-      - 'echo ">>> Vaciando buckets S3 versionados + purgando ECR..."'
-      - |
-        set -e
-        SUFFIX="$(bash scripts/aws-suffix.sh)"
-        source tasks/lib/nuke.sh
-        empty_bucket "{{.PROJECT}}-data-${SUFFIX}"
-        empty_bucket "{{.PROJECT}}-artifacts-${SUFFIX}"
-        purge_ecr    "{{.PROJECT}}"
-        purge_ecr    "{{.PROJECT}}-mlflow"
-        purge_ecr    "{{.PROJECT}}-reports"
-        purge_ecr    "{{.PROJECT}}-api"
-        purge_ecr    "{{.PROJECT}}-ui"
-      - 'echo ">>> terraform destroy total..."'
-      - task: infra:destroy
-      # Post-destroy: force-delete secrets que quedaron en pending deletion
-      # (recovery_window_in_days=30 por defecto en aws_secretsmanager_secret).
-      # Sin esto, el siguiente `task deploy` falla con "secret already
-      # scheduled for deletion" al re-crear el mismo nombre.
-      - 'echo ">>> Force-delete de secrets en pending deletion..."'
-      - |
-        set -e
-        source tasks/lib/nuke.sh
-        purge_secret "{{.PROJECT}}-rds-password"
-
-  nuke:
-    desc: "AWS IRREVERSIBLE: destroy + tfstate bucket + OIDC provider"
-    prompt: "NUKE COMPLETO: borra state remoto + OIDC. Despues necesitas re-bootstrap. Continuar?"
-    cmds:
-      - task: destroy
-      - 'echo ">>> Borrando bucket tfstate + OIDC..."'
-      - |
-        set -e
-        SUFFIX="$(bash scripts/aws-suffix.sh)"
-        source tasks/lib/nuke.sh
-        # use_lockfile guarda el lock como objeto en el mismo bucket -> se va
-        # con `empty_bucket` (no hay tabla DynamoDB que limpiar).
-        empty_bucket "{{.PROJECT}}-tfstate-${SUFFIX}" true
-        delete_oidc
-      - 'echo ""'
-      - 'echo "NUKE COMPLETO. Para volver: task infra:bootstrap + task infra:bootstrap-oidc + task deploy"'
+  # Los atajos del stack AWS (deploy · smoke · wake · sleep · status · urls ·
+  # teardown · rebuild · backups · destroy · nuke) NO viven aqui: son codigo
+  # pegable de docs/02-produccion-aws.md, igual que tasks/*.yml e infra/*.tf.
+  # Este Taskfile cubre solo el Tramo I (local). Ver docs/01-local.md #4.6.1.

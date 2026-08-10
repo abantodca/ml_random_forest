@@ -1035,78 +1035,124 @@ YAML, con `includes:` y variables tipadas. Tres responsabilidades:
 2. **Trainer parametrizado** — `task train VARIETIES=... TUNING=... PARALLEL=...`, más `task eda` y `task data:split`.
 3. **AWS namespaced** — `infra:`, `ecr:`, `batch:`, `ops:` (archivos separados bajo `tasks/`, cargados vía `includes:`) + atajos high-level a nivel root (`deploy`, `wake`, `sleep`, `teardown`, `destroy`, `nuke`, `status`).
 
-En Tramo I construimos las dos primeras + el namespace `local:`
-(buckets sandbox). Los namespaces AWS productivos se agregan en
-**Tramo II Parte 4 #4.1.8**, cuando ya existen los `tasks/*.yml` que
-los respaldan — si los declarás antes, `task --list` falla con
-`open ./tasks/X.yml: no such file`.
+El `Taskfile.yml` del repo cubre **solo las dos primeras**, y lo hace **sin
+`includes:`**: así funciona recién clonado, sin pegar nada. El namespace
+`local:` (buckets sandbox, #4.6.2) y los namespaces AWS productivos
+(**Tramo II Parte 4 #4.1.8**) se pegan desde las guías, y cada uno trae el
+bloque `includes:` que lo engancha.
+
+> ⚠ Declarar un `include` cuyo `tasks/X.yml` no está en disco rompe **todo**
+> `task` — ni siquiera `task --list` corre (`open ./tasks/X.yml: no such
+> file`), porque go-task resuelve los `includes:` antes de despachar. Por eso
+> el orden es: pegar el archivo primero, declarar el include después.
 
 #### 4.6.1 Raíz `Taskfile.yml`
 
 ```yaml
 version: "3"
 
+# `.env` es opcional. Si no existe, los defaults de config.py aplican.
 dotenv: [ ".env" ]
 
-includes:
-  local:
-    taskfile: ./tasks/local.yml
-    vars:
-      PROJECT: '{{.PROJECT}}'
-      REGION: '{{.REGION}}'
+# Este Taskfile cubre SOLO el Tramo I (local). El Tramo II (AWS) es codigo
+# pegable de docs/02-produccion-aws.md — sus taskfiles namespaced (tasks/
+# infra.yml · ecr.yml · batch.yml · ops.yml · local.yml, mas tasks/lib/*.sh) se
+# pegan desde la guia cuando se levanta produccion, y ahi se re-declara el
+# `includes:` que los engancha. Sin esos archivos en disco, declarar el include
+# aqui romperia TODO `task` (go-task resuelve `includes:` antes de despachar,
+# asi que ni `task --list` corre).
+
+# uid:gid del host, exportados como env para que `docker compose` los interpole
+# en el `user:` del servicio trainer. Ese contenedor escribe en bind-mounts del
+# host (data/ logs/ artifacts/ reports/): si corre con el uid horneado en la
+# imagen (1001) y el host es otro (1000 en la mayoria de Linux/WSL), toda
+# escritura falla con PermissionError. Se derivan de los vars de abajo para no
+# invocar `id` dos veces; `.env` los pisa si hace falta fijarlos a mano.
+env:
+  HOST_UID: '{{.HOST_UID}}'
+  HOST_GID: '{{.HOST_GID}}'
 
 vars:
+  # TUNING se define a nivel-tarea en `train` (default prod_xl), NO aqui: un
+  # default global se compartiria con los includes del Tramo II al pegarlos
+  # (tasks/batch.yml usa default "prod") y uno pisaria al otro.
   VARIETIES: '{{.VARIETIES | default "POP"}}'
   PARALLEL:  '{{.PARALLEL  | default "1"}}'
   PROJECT:   '{{.PROJECT   | default "ml-training"}}'
+  # Region del bucket S3 que usa `data:upload` (el backend de artifacts de
+  # MLflow es S3 real tambien en local — ADR-003, no hay LocalStack).
   REGION:    '{{.AWS_DEFAULT_REGION | default "us-east-1"}}'
   HOST_UID:  { sh: id -u }
   HOST_GID:  { sh: id -g }
+  # Patron reutilizado: correr un modulo Python en el container trainer sin
+  # levantar mlflow/postgres. Lo usan data:split y eda.
+  # --user fija el uid/gid del host: lo que el contenedor escriba al bind-mount
+  # (./data, ./reports) sale con tu ownership, no como mluser (uid 1001) — evita
+  # el PermissionError al sobrescribir DB-HISTORICA.xlsx. MPLCONFIGDIR=/tmp porque
+  # con --user el $HOME de la imagen no es escribible por el uid del host (matplotlib en eda).
   DC_PY: docker compose run --rm --no-deps --user "{{.HOST_UID}}:{{.HOST_GID}}" -e MPLCONFIGDIR=/tmp --entrypoint python trainer
+  # OJO al pegar el Tramo II: SUFFIX (sufijo del Account ID para nombres de
+  # bucket/repo) NO va como var `sh:` aqui. Task evalua TODAS las vars `sh:` al
+  # CARGAR el Taskfile -en cada invocacion, incluso `task --list` o `task up`-,
+  # lo que dispararia `aws sts get-caller-identity` y romperia la maquina sin
+  # AWS. Solo destroy/nuke lo necesitan -> se computa dentro de sus `cmds:`.
 
 tasks:
 
   default:
-    desc: "Lista comandos del pipeline + ejemplos TUNING/VARIETIES"
+    desc: "Quickstart del pipeline + ejemplos. Detalle por tarea: task --list"
     silent: true
     cmds:
+      # Quickstart curado del Tramo I. El catalogo completo y exacto vive en
+      # `task --list`; el runbook del stand-up AWS, en docs/02-produccion-aws.md
+      # (sus tasks no estan aqui: se pegan desde la guia — ver el header).
       - |
         cat <<'EOF'
 
-        ml_training — predice productividad de cosecha (KG/JR_H)
-        ─────────────────────────────────────────────────────────
+          ml_training · forecast de productividad de cosecha (KG/JR_H) por variedad
+          Entrena XGBoost + LightGBM por variedad, elige campeon y registra en MLflow.
 
-        Pipeline (correr en orden):
-          task build              1ª vez o tras cambiar codigo/Dockerfile (stack completo)
-          task up                 levanta db + mlflow + reports + api + ui-react (sin rebuild)
-          task data:split         genera data/training/DB-HISTORICA.xlsx
-          task data:upload        (opcional) sube el Excel acumulado a S3 (hydrate paritario con Batch)
-          task eda VARIETIES=POP  (opcional) analisis exploratorio
-          task train              entrena + genera HTML en reports/
-          task down               apaga servicios al terminar
+          ╔═══════════════════════════════════════════════════════════════════════════╗
+          ║  LOCAL · docker compose (postgres · mlflow · reports · api · ui-react)    ║
+          ╠═══════════════════════════════════════════════════════════════════════════╣
+          ║  task build             rebuild de imagenes + levanta todo el stack       ║
+          ║  task up                levanta el stack sin rebuild                      ║
+          ║  task data:split        genera data/training/DB-HISTORICA.xlsx            ║
+          ║  task train             entrena + publica el HTML del campeon             ║
+          ║  task down              apaga servicios (preserva el volumen Postgres)    ║
+          ║  task lint              ruff check de todo el monorepo                    ║
+          ╚═══════════════════════════════════════════════════════════════════════════╝
+            Setup 1ª vez:  crear los buckets S3 (docs/01-local.md #4.8, con
+            scripts/ensure-s3-bucket.sh)  +  completar S3_*_BUCKET en .env
+            URLs:  UI :3000 · API :8000/docs · MLflow :5000 · Reports/Artifacts :8080
 
-        Ejemplos de entrenamiento (TUNING × VARIETIES × PARALLEL):
-          task train VARIETIES=POP                   overnight (DEFAULT) ~4-6 h prod_xl
-          task train VARIETIES=POP TUNING=smoke      sanity check    ~1 min
-          task train VARIETIES=POP TUNING=dev        baseline        ~20 min
-          task train VARIETIES=POP TUNING=prod       produccion      ~2 h
-          task train VARIETIES=POP,VENTURA           multiples variedades
-          task train VARIETIES=all PARALLEL=3        todas, 3 en paralelo
+          ╔═══════════════════════════════════════════════════════════════════════════╗
+          ║  Entrenar                                                                 ║
+          ╠═══════════════════════════════════════════════════════════════════════════╣
+          ║  task train VARIETIES=POP                 ~4-6 h   prod_xl · DEFAULT      ║
+          ║  task train VARIETIES=POP TUNING=smoke    ~1 min   sanity (no registra)   ║
+          ║  task train VARIETIES=POP TUNING=prod     ~2 h     modelo a promover      ║
+          ║  task train VARIETIES=all PARALLEL=3               todas, 3 en paralelo   ║
+          ╚═══════════════════════════════════════════════════════════════════════════╝
+            Con PARALLEL>1 los hilos se reparten solos (MODEL_N_JOBS=cores//N). NO
+            pongas PARALLEL > vCPU: mas procesos que cores frena TODO el job.
 
-        Variables (override por CLI, formato VAR=valor):
-          VARIETIES   POP (default) | POP,VENTURA,... | all
-          TUNING      smoke ~1m | dev ~20m | prod ~2h | prod_xl ~4-6h (default)
-          PARALLEL    1 (default) | N variedades en paralelo
-          SEED        42 (default) | reproducibilidad
+          ╔═══════════════════════════════════════════════════════════════════════════╗
+          ║  Variables  (override por CLI · VAR=valor)                                ║
+          ╠═══════════════════════════════════════════════════════════════════════════╣
+          ║  VARIETIES   POP | POP,VENTURA | all          (default POP)               ║
+          ║  TUNING      smoke | dev | prod | prod_xl      (default prod_xl)          ║
+          ║  PARALLEL    N variedades en paralelo          (default 1)                ║
+          ║  SEED        semilla de reproducibilidad       (default 42)               ║
+          ╚═══════════════════════════════════════════════════════════════════════════╝
 
-        URLs (servicios up):
-          http://localhost:3000             UI React (dashboard gerencial)
-          http://localhost:8000/docs        API FastAPI (Swagger)
-          http://localhost:5000             MLflow UI (tracking + runs)
-          http://localhost:8080/reports/    dashboards HTML por variedad
-          http://localhost:8080/artifacts/  joblib + best_params
+          ╔═══════════════════════════════════════════════════════════════════════════╗
+          ║  Mas detalle                                                              ║
+          ╠═══════════════════════════════════════════════════════════════════════════╣
+          ║  Catalogo completo:  task --list                                          ║
+          ║  Runbook local:  docs/01-local.md      Runbook AWS:  docs/02-produccion-aws.md ║
+          ╚═══════════════════════════════════════════════════════════════════════════╝
 
-        Mas info:  task --list   docs/01-local.md
         EOF
 
   build:
@@ -1124,6 +1170,11 @@ tasks:
       - docker compose up -d postgres mlflow reports api ui-react
       - task: _print_urls
 
+  mlflow:reconcile:
+    desc: "Reconstruye en el backend MLflow los modelos huerfanos que solo viven en S3 (idempotente). Args: DRY=1 para solo reportar. Corre automatico en cada `up` via el servicio mlflow-init."
+    cmds:
+      - docker compose run --rm --no-deps mlflow-init {{if eq .DRY "1"}}--dry-run{{end}}
+
   data:split:
     desc: "Paso 1: genera data/training/DB-HISTORICA.xlsx desde el Excel historico"
     cmds:
@@ -1136,6 +1187,10 @@ tasks:
   data:upload:
     desc: "Paso 1b (opcional): sube el Excel acumulado a s3://$S3_DATA_BUCKET/$S3_DATA_KEY. Solo si .env activa el hydrate (replica el flujo prod/Batch); si no, `train` lee ./data y este paso sobra."
     cmds:
+      # El trainer (main.py::_hydrate_data_from_s3) baja este Excel al boot SOLO
+      # si S3_DATA_BUCKET+S3_DATA_KEY estan en .env. Sin el objeto en S3 -> 404 y
+      # `train` aborta. Esta task lo sube para que el hydrate funcione local igual
+      # que en AWS Batch. Ver #4.13.
       - |
         : "${S3_DATA_BUCKET:?S3_DATA_BUCKET no esta en .env -> hydrate S3 desactivado; nada que subir (train leeria ./data)}"
         KEY="${S3_DATA_KEY:-BD_HISTORICO_ACUMULADO.xlsx}"
@@ -1154,16 +1209,34 @@ tasks:
     desc: "Paso 3: entrena + genera HTML estatico en reports/. Vars: VARIETIES TUNING PARALLEL SEED"
     deps: [_up]
     vars:
+      # Default prod_xl (overnight, el mas exhaustivo). A nivel-tarea, no global:
+      # evita el choque de vars compartidas con el tasks/batch.yml del Tramo II
+      # (que usa "prod") cuando se pega desde la guia.
+      TUNING: '{{.TUNING | default "prod_xl"}}'
       GIT_SHA:   { sh: bash scripts/metadata.sh git-sha }
       GIT_DIRTY: { sh: bash scripts/metadata.sh git-dirty }
       DATA_SHA:  { sh: bash scripts/metadata.sh data-sha }
       SEED: '{{.SEED | default "42"}}'
     cmds:
+      - 'echo ">> train: VARIETIES={{.VARIETIES}} TUNING={{.TUNING}} (default prod_xl) SEED={{.SEED}} · backends LGB+XGB"'
+      # Guard: prod_xl es el default y dura ~4-6 h. Confirmar solo si hay TTY
+      # (interactivo) -> no bloquea CI ni usos no-interactivos.
+      - |
+        if [ "{{.TUNING}}" = "prod_xl" ] && [ -t 0 ]; then
+          printf ">> TUNING=prod_xl lanza un entrenamiento de ~4-6 h. Continuar? [y/N] "
+          read ans
+          case "$ans" in [yY]*) ;; *) echo "Abortado (usa TUNING=smoke|dev|prod para correr mas corto)."; exit 1 ;; esac
+        fi
       - |
         if [ "{{.DATA_SHA}}" = "missing" ]; then
           echo "ERROR: data/training/DB-HISTORICA.xlsx no existe. Correr 'task data:split' primero."
           exit 1
         fi
+      # --user/MPLCONFIGDIR: misma razon que DC_PY (ver vars). Sin --user el
+      # trainer corre como mluser (uid 1001) y no puede escribir los bind-mounts
+      # (./logs ./artifacts ./reports) que data:split dejo con tu ownership ->
+      # PermissionError en logs/pipeline_run.log. MPLCONFIGDIR=/tmp porque con
+      # --user el $HOME de la imagen no es escribible (matplotlib en los HTML).
       - >-
         docker compose run --rm
         --user "{{.HOST_UID}}:{{.HOST_GID}}"
@@ -1179,7 +1252,7 @@ tasks:
       - task: _print_urls
 
   down:
-    desc: "Detiene servicios. Preserva volumen Postgres"
+    desc: "LOCAL: detiene el stack docker-compose (preserva volumen Postgres)"
     cmds:
       - docker compose down
 
@@ -1208,7 +1281,7 @@ tasks:
            UI (dashboard gerencial)   http://localhost:3000
            API (Swagger)              http://localhost:8000/docs
            MLflow runs                http://localhost:5000
-           MLflow Model Registry      http://localhost:5000/
+           MLflow Model Registry      http://localhost:5000/#/models
            Reports (campeon HTML)     http://localhost:8080/reports/
            Artifacts                  http://localhost:8080/artifacts/
            S3 backend                 s3://${S3_MLFLOW_BUCKET}/
@@ -1217,15 +1290,30 @@ tasks:
          servicio expone su propio puerto. Entrena con: task train VARIETIES=POP TUNING=smoke
         ════════════════════════════════════════════════════════════════════
         EOF
+
+  lint:
+    desc: "ruff check src/ main.py scripts/ api/ (config en pyproject.toml)"
+    cmds:
+      - ruff check src/ main.py scripts/ api/
+
+  # Los atajos del stack AWS (deploy · smoke · wake · sleep · status · urls ·
+  # teardown · rebuild · backups · destroy · nuke) NO viven aqui: son codigo
+  # pegable de docs/02-produccion-aws.md, igual que tasks/*.yml e infra/*.tf.
+  # Este Taskfile cubre solo el Tramo I (local). Ver docs/01-local.md #4.6.1.
 ```
 
 > **Decisiones del Taskfile mínimo**:
-> - **6 tasks públicas** (`build`, `up`, `data:split`, `eda`, `train`, `down`)
->   reflejan el flujo end-to-end. Lint, scans, logs o cleanup van por comando
->   directo (`ruff check …`, `docker compose logs -f …`, `docker compose down -v`):
->   una task por cosa de un solo uso es ruido.
-> - **`default` justifica su lugar**: `task` sin args lista los cruces útiles de
->   TUNING × VARIETIES que `task --list` no comunica (~35 líneas, valor real),
+> - **Sin `includes:`**. El root del Tramo I no declara ninguno: `tasks/local.yml`
+>   (#4.6.2) y los namespaces AWS (#4.1.8) se pegan desde las guías, y go-task
+>   resuelve `includes:` **antes** de despachar — declarar uno cuyo archivo no
+>   está en disco rompe *todo* `task`, ni siquiera `task --list` corre. Al pegar
+>   `tasks/local.yml`, agregás el bloque `includes:` junto con él.
+> - **Tasks públicas acotadas al flujo end-to-end** (`build`, `up`, `data:split`,
+>   `data:upload`, `eda`, `train`, `down`, `lint`, `mlflow:reconcile`). Logs y
+>   cleanup van por comando directo (`docker compose logs -f …`,
+>   `docker compose down -v`): una task por cosa de un solo uso es ruido.
+> - **`default` justifica su lugar**: `task` sin args da el quickstart curado
+>   (flujo local + cruces TUNING × VARIETIES) que `task --list` no comunica,
 >   a diferencia del `help`/`doctor`/`scan` que borramos.
 > - **`_up` es interno**: `train` lo invoca via `deps: [_up]` para garantizar
 >   mlflow/postgres arriba aunque hayas hecho `task down`. No sale en `--list`.
@@ -1233,9 +1321,9 @@ tasks:
 >   aislado, sin mlflow/postgres — son scripts standalone.
 > - **`train` genera el HTML**: `variety_runner.py` regenera `reports/index.html`
 >   al final de cada variedad; no hace falta una task `reports:dashboard`.
-> - **Los tests son un gate pendiente, no algo opcional**. Hasta crear
->   `tests/`, el flujo puede usarse para desarrollo y smoke, pero no debe
->   presentarse como release productivo certificado.
+> - **No hay task de tests**: la suite no vive en el repo (ADR-008) — se pega
+>   desde la guía cuando se necesita. La validación committeada es
+>   `task lint` + el stack local (`task build` → `task train TUNING=smoke`).
 
 | Variable | Default | Override por CLI |
 |---|---|---|
@@ -1246,8 +1334,9 @@ tasks:
 
 > **Vars auto-calculadas** (no se override, salen del entorno):
 > `GIT_SHA` (`git rev-parse HEAD`), `GIT_DIRTY` (`git diff --quiet`),
-> `DATA_SHA` (los 64 caracteres del `sha256sum` de
-> `data/training/DB-HISTORICA.xlsx`). Se inyectan como env-vars al
+> `DATA_SHA` (los primeros 12 caracteres del `sha256sum` de
+> `data/training/DB-HISTORICA.xlsx` — bastan para identificar el dataset y el
+> tag MLflow queda legible). Se inyectan como env-vars al
 > container y el trainer las loguea como tags MLflow — son el núcleo
 > del **contrato del run** (Cap 1.5). Si `data/training/DB-HISTORICA.xlsx`
 > no existe, el `task train` aborta antes de levantar el container con
@@ -1272,10 +1361,21 @@ task local:bucket-name KIND=data
 task local:bucket-name KIND=artifacts
 ```
 
-> **Dónde se invoca.** El bloque `includes: local:` ya está pegado en
-> #4.6.1 (entre `dotenv:` y `vars:` del Taskfile raíz) — no hay que
-> agregar nada más. Este archivo se define **una sola vez acá**; en
-> Tramo II Parte 4 #4.1.8 solo se lo referencia para evitar drift.
+> **Dónde se invoca.** El Taskfile raíz de #4.6.1 **no** trae `includes:` (así
+> corre recién clonado). Al pegar este archivo, agregá también el bloque, entre
+> `dotenv:` y `env:` del Taskfile raíz:
+>
+> ```yaml
+> includes:
+>   local:
+>     taskfile: ./tasks/local.yml
+>     vars:
+>       PROJECT: '{{.PROJECT}}'
+>       REGION: '{{.REGION}}'
+> ```
+>
+> Este archivo se define **una sola vez acá**; en Tramo II Parte 4 #4.1.8 solo
+> se lo referencia (ahí se le suman los 4 namespaces AWS) para evitar drift.
 
 ```yaml
 version: "3"
@@ -1364,7 +1464,7 @@ case "${1:-}" in
     ;;
   data-sha)
     f=data/training/DB-HISTORICA.xlsx
-    [ -f "$f" ] && sha256sum "$f" | cut -d' ' -f1 || echo missing
+    [ -f "$f" ] && sha256sum "$f" | cut -d' ' -f1 | cut -c1-12 || echo missing
     ;;
   *)
     echo "Usage: $0 {git-sha|git-dirty|data-sha}" >&2

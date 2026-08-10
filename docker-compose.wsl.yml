@@ -1,0 +1,35 @@
+# ============================================================================
+# Override OPT-IN para WSL2 con `networkingMode=mirrored`.
+#
+# El stack publica en 127.0.0.1 a proposito (no exponer en la LAN). Pero con
+# red en modo espejo, el navegador de Windows NO alcanza el loopback de WSL:
+# los puertos hay que bindearlos a 0.0.0.0.
+#
+# Uso (nada cambia si no lo pasas):
+#   docker compose -f docker-compose.yml -f docker-compose.wsl.yml \
+#     up -d postgres mlflow reports api ui-react
+#
+# `!override` reemplaza la lista de puertos en vez de concatenarla (si se
+# concatenara, habria dos mapeos al mismo puerto host y fallaria).
+#
+# Para SOLO la UI existe un atajo sin override: UI_REACT_BIND=0.0.0.0 en `.env`
+# (ver docker-compose.yml, servicio ui-react). Este archivo es el equivalente
+# para las cuatro puertas — la API, MLflow y los reports incluidos.
+# ============================================================================
+
+services:
+  api:
+    ports: !override
+      - "0.0.0.0:8000:8000"
+
+  mlflow:
+    ports: !override
+      - "0.0.0.0:5000:5000"
+
+  reports:
+    ports: !override
+      - "0.0.0.0:8080:80"
+
+  ui-react:
+    ports: !override
+      - "0.0.0.0:3000:80"

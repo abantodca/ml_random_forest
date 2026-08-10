@@ -35,10 +35,12 @@ reference sections as `#N`, not `§N`.
   error (objective/gate misalignment, data discarded by early stopping, feature levers with prior
   evidence). Read before touching tuning or feature flags.
 
-`tasks/` (the five namespaced taskfiles + five shell helpers that `Taskfile.yml` includes) is
-**not in the repo**: it is pasted from `docs/01-local.md` #4.6.2 (`local.yml`) and
-`docs/02-produccion-aws.md` #4.1.3–4.1.7 (the rest). Until you do, *no* `task` command works —
-not even `task --list`, since go-task resolves `includes:` before dispatching.
+`tasks/` (the five namespaced taskfiles + shell helpers) is **not in the repo**: it is pasted from
+`docs/01-local.md` #4.6.2 (`local.yml`) and `docs/02-produccion-aws.md` #4.1.3–4.1.7 (the rest).
+Because of that, the committed `Taskfile.yml` declares **no `includes:` at all** and ships only the
+local (Tramo I) tasks — so `task` works on a fresh clone. When you paste a `tasks/*.yml`, you also
+add its `includes:` entry; declaring one whose file is missing breaks *every* `task` invocation,
+`task --list` included, since go-task resolves `includes:` before dispatching.
 - **`CONTRIBUTING.md`** — onboarding/how-to-work: setup, dev loop, commit convention, and the
   invariants checklist for structural PRs.
 
@@ -95,7 +97,12 @@ npm run dev                                        # from ui-react/ (Vite :5173,
 python main.py --tuning dev --varieties POP        # trainer CLI (needs a venv + a reachable MLflow server)
 ```
 
-### AWS (high-level shortcuts; granular tasks live in the namespaces)
+### AWS — **not in the repo**; pasted from the guide
+
+Like `tasks/` and `infra/`, the AWS half of the command hub lives only in
+`docs/02-produccion-aws.md` #4.1.8 (root shortcuts) and #4.1.3–4.1.7 (the namespaces). The
+committed `Taskfile.yml` is local-only, so none of the commands below exist until you paste them.
+They are listed here because the invariants and the operating model below refer to them:
 
 ```bash
 task deploy        # full stand-up: storage -> 5 ECR images -> rest of infra

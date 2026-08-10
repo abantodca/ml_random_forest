@@ -123,6 +123,11 @@ hay instancia extra que gestionar: la API reusa el RDS de MLflow.
 
 **Palancas de costo aplicadas (sin cambiar la arquitectura):**
 
+> Las tasks `teardown` / `rebuild` / `sleep` / `wake` / `destroy` que menciona la
+> tabla **no están en el repo**: el `Taskfile.yml` committeado es solo local. Se
+> pegan desde `docs/02-produccion-aws.md` #4.1.8 al levantar producción, igual
+> que `tasks/*.yml` y el Terraform de `infra/`.
+
 | Palanca | Qué hace | Ahorro |
 |---|---|---|
 | **`task teardown` / `task rebuild`** ← **el ciclo semanal** | `teardown` el jueves destruye los volátiles (**RDS incluido, respaldado antes**) **y libera el NAT** preservando VPC + storage; `rebuild` el miércoles los recrea **restaurando el RDS desde el backup**. Piso **~$1/mes** mientras tanto. Es de acá que sale el 90% del ahorro: sin esto, ALB+NAT facturan 24/7 (~$42/mes) aunque el scheduler apague todo. **Nunca uses `task destroy` para esto** — vacía los buckets S3 con modelos y reports. | NAT + ALB + cómputo + RDS |
