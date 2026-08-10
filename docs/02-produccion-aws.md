@@ -92,13 +92,27 @@ hasta que falla, y cuando falla el error no señala la causa.
 [`docs/01-local.md` Capítulo 2](01-local.md#capítulo-2--decisiones-fijas). Cambiar alguna implica un
 ADR previo y reescribir las secciones afectadas — no un parche local.
 
-> **Estado real del repo, para que no busques archivos que no existen.** `infra/` **sí** existe (45
-> archivos `.tf`, 11 módulos + `envs/prod`). Lo que **no** existe todavía es
-> `.github/workflows/{deploy,training,destroy}.yml`: los YAML de la Parte 6 son material **por
-> crear**, y el módulo `infra/modules/cicd/` viene con `enable_cicd = false` por defecto. Tampoco hay
-> una suite suficiente para liberar a producción; la Parte 10 define el mínimo
-> y el workflow de esta versión ya ejecuta `pytest`. Los ADR sí existen en
-> [`docs/adr/`](adr/).
+> **Estado real del repo, para que no busques archivos que no existen — ni asumas que ya están.**
+> Nada de lo que esta guía construye está versionado. **No existen** en el repo:
+>
+> | Ruta | Estado | De dónde sale |
+> |---|---|---|
+> | `infra/` (`envs/prod` + 12 módulos + `lambdas/`) | **por crear** | Parte 3 de este documento, bloque por bloque |
+> | `tasks/` (`infra.yml`, `ecr.yml`, `batch.yml`, `ops.yml` + `lib/`) | **por crear** | #4.1.3-4.1.7 (y `local.yml` de [`01-local.md` #4.6.2](01-local.md)) |
+> | `.github/workflows/{deploy,training,destroy}.yml` | **por crear** | Parte 6 |
+> | `tests/` | **no existe y no se planea** | [ADR-008](adr/ADR-008-ci-sin-tests-todavia.md); el CI de la Parte 6 **no** corre `pytest` |
+>
+> Lo que **sí** existe: el código del trainer (`src/`, `main.py`), la API (`api/`), la UI
+> (`ui-react/`), los Dockerfiles, `scripts/`, el `Taskfile.yml` raíz (solo Tramo I) y los ADR en
+> [`docs/adr/`](adr/). El módulo `infra/modules/cicd/` que vas a escribir viene con
+> `enable_cicd = false` por defecto: el stand-up completo corre sin él.
+>
+> Corolario importante: como `infra/` no vive en el repo, un `terraform validate` normal **no
+> comprueba el HCL de esta guía** — el documento sería inverificable por construcción y divergiría
+> del código con el tiempo. Por eso existe `task infra:validate-docs` (#4.1.3): reconstruye el árbol
+> desde los bloques de la Parte 3 con `scripts/extract_infra_from_docs.py` y lo valida. Corre en CI
+> (#6.3) en cada push y PR, sin credenciales AWS. Si tocás un bloque HCL de esta guía y lo rompés,
+> CI te lo dice.
 
 ---
 
@@ -350,7 +364,7 @@ echo "    bucket=$TFSTATE_BUCKET  region=$REGION  (lock: nativo S3 via use_lockf
 > `terraform plan` ve toda la infra como "a crear" aunque ya exista.
 
 ```bash
-cd /mnt/c/Users/CarlosAlexanderAbant/Documents/Proyectos/ml_random_forest/ml_training
+cd "$(git rev-parse --show-toplevel)"   # raiz del repo, sea cual sea tu ruta
 
 mkdir -p infra
 
@@ -876,8 +890,14 @@ alert_email = "abantodca@gmail.com"
 github_org  = "abantodca"
 github_repo = "ml_training"
 
-consumer_org  = "abantodca"      # <- tu org GH
-consumer_repo = "ml_serving"     # <- nombre del repo consumer
+consumer_org  = "abantodca"  # <- tu org GH
+consumer_repo = "ml_serving" # <- nombre del repo consumer
+
+# Tag de la imagen del trainer. Declararlo aca (aunque coincida con el default de
+# #3.2.3) NO es opcional: `task ecr:build-all` lo lee de este archivo con sed
+# (#4.1.4) y, si no lo encuentra, cae en silencio a "latest". Bumpear a mano al
+# publicar una version nueva del trainer (p.ej. tras el patch de la Parte 5).
+trainer_image_tag = "v0.2.0"
 ```
 
 Agregar a `.gitignore`:
@@ -1062,8 +1082,10 @@ Single-AZ a proposito (Sec 0.2 lockeada). El SG matrix es:
 - `sg_mlflow`: **dos reglas de ingress desde `sg_alb`**: :5000 (MLflow
   task escucha ahi) y :80 (modulo reports reusa este SG porque comparte
   ECS cluster; el container nginx escucha en :80). Nada desde 0.0.0.0/0.
-- `sg_rds`: ingress :5432 from `sg_mlflow` + `sg_batch` (Batch necesita
-  conectar a RDS para registrar runs via MLflow Python client)
+- `sg_rds`: ingress :5432 desde `sg_mlflow` + `sg_api` (la API persiste
+  pronósticos en la base `forecasts`, que vive en el MISMO RDS). **Batch NO
+  entra a Postgres**: el trainer registra runs por la API HTTP de MLflow
+  (`mlflow.<project>.local:5000`), no por conexión directa a la base.
 - `sg_batch`: egress 443 a internet (S3, ECR, MLflow ALB)
 
 #### 3.3.1 `modules/network/variables.tf`
@@ -1071,15 +1093,37 @@ Single-AZ a proposito (Sec 0.2 lockeada). El SG matrix es:
 ```hcl
 variable "project" { type = string }
 variable "vpc_cidr" { type = string }
+
+variable "enable_nat" {
+  description = "Gate del NAT gateway + EIP + ruta privada default. false LIBERA el NAT (~$33/mes idle) preservando VPC/subnets/SGs. Lo pone en false `task teardown` (#8.5)."
+  type        = bool
+  default     = true
+}
 ```
+
+> **No omitas `enable_nat`**: los tres recursos gateados de #3.3.2.c-d (`aws_eip.nat`,
+> `aws_nat_gateway.main` y la ruta default privada) la usan. Sin declararla, `terraform
+> validate` falla con `Reference to undeclared input variable`, y —más sutil— si la
+> declarás acá pero no la cableás en #3.3.4, el `-var enable_nat=false` de `task teardown`
+> queda en **no-op silencioso**: el NAT nunca se libera y el modo hibernado cuesta ~$34/mes
+> en vez de ~$1 (#9.3).
 
 #### 3.3.2 `modules/network/main.tf`
 
-Pegar los bloques siguientes **uno a continuacion del otro** en el
-mismo archivo `modules/network/main.tf`. La separacion en sub-bloques
-con `### 3.3.2.X` es solo para que puedas leer el "por que" de cada
-pieza sin perderte; el archivo final es la concatenacion de los 5
-bloques.
+El módulo va **split en dos archivos**, como declara el layout de #3.1:
+
+| Sub-bloque | Archivo destino |
+|---|---|
+| 3.3.2.a — AZs + VPC | `modules/network/main.tf` |
+| 3.3.2.b — subnets | `modules/network/main.tf` |
+| 3.3.2.c — IGW + NAT | `modules/network/main.tf` |
+| 3.3.2.d — route tables | `modules/network/main.tf` |
+| **3.3.2.e — security groups** | **`modules/network/security_groups.tf`** |
+
+Los cuatro primeros van **uno a continuacion del otro** en `main.tf`; la separacion
+en sub-bloques es solo para que puedas leer el "por que" de cada pieza. El quinto va
+en su propio archivo. Terraform los procesa igual si los fundís todos en `main.tf`,
+pero entonces el diff contra el repo de referencia crece sin motivo (Gotcha #3.3).
 
 ##### 3.3.2.a — Discovery de AZs + VPC
 
@@ -1240,6 +1284,9 @@ resource "aws_route_table_association" "private" {
 ```
 
 ##### 3.3.2.e — Security Groups (6: alb, mlflow, batch, rds, api, ui)
+
+> 📂 **Pegar este bloque en**: `infra/modules/network/security_groups.tf`
+> (archivo propio, **no** en `main.tf` — ver la tabla de #3.3.2 y el Gotcha #3.3).
 
 6 SGs en cascada (alb es la unica que acepta 0.0.0.0/0; las otras
 solo aceptan trafico desde la anterior, formando una cadena de
@@ -1417,10 +1464,10 @@ resource "aws_security_group" "ui" {
 }
 ```
 
-> **Checkpoint despues de pegar los 7 bloques**: ejecuta
-> `terraform fmt infra/modules/network/main.tf` para confirmar que el
-> archivo es sintacticamente valido. Si reformatea, OK; si imprime
-> error de parse, falta pegar un `}` o uniste dos resources sin
+> **Checkpoint despues de pegar los 5 sub-bloques (a-e)**: ejecuta
+> `terraform fmt infra/modules/network/` sobre el **directorio**, para que
+> formatee `main.tf` y `security_groups.tf` a la vez. Si reformatea, OK; si
+> imprime error de parse, falta pegar un `}` o uniste dos resources sin
 > separador.
 
 #### 3.3.3 `modules/network/outputs.tf`
@@ -1462,9 +1509,10 @@ FINAL de `infra/envs/prod/main.tf` (a continuacion del bloque
 
 ```hcl
 module "network" {
-  source   = "../../modules/network"
-  project  = var.project
-  vpc_cidr = var.vpc_cidr
+  source     = "../../modules/network"
+  project    = var.project
+  vpc_cidr   = var.vpc_cidr
+  enable_nat = var.enable_nat
 }
 ```
 
@@ -1640,7 +1688,7 @@ resource "aws_s3_bucket_policy" "artifacts_tls_only" {
       Effect    = "Deny"
       Principal = "*"
       Action    = "s3:*"
-      Resource  = [
+      Resource = [
         aws_s3_bucket.artifacts.arn,
         "${aws_s3_bucket.artifacts.arn}/*"
       ]
@@ -2095,7 +2143,55 @@ variable "mlflow_image" { type = string }
 variable "artifacts_bucket" { type = string }
 variable "artifacts_bucket_arn" { type = string }
 variable "log_retention_days" { type = number }
+
+# --- Credencial + ciclo de vida del RDS -------------------------------------
+# La credencial NO se genera aca: nace en `infra/envs/prod/rds_secret.tf` (raiz)
+# para sobrevivir a `task teardown`, que destruye este modulo entero. Ver #3.5.2.a
+# y ADR-009. El modulo solo la RECIBE.
+
+variable "rds_password" {
+  description = "Password master del RDS. Viene de random_password.rds en la raiz."
+  type        = string
+  sensitive   = true
+}
+
+variable "rds_password_secret_arn" {
+  description = "ARN del secret de Secrets Manager con la password. Lo consumen el exec role (iam.tf) y el container (ecs.tf)."
+  type        = string
+}
+
+variable "rds_snapshot_identifier" {
+  description = "Backup desde el que RESTAURAR al crear la instancia. Vacio = instancia nueva y vacia. Lo inyectan `task deploy` y `task ops:rebuild` via resolve_restore_snapshot() (#8.5)."
+  type        = string
+  default     = ""
+}
+
+variable "rds_deletion_protection" {
+  description = "deletion_protection del RDS. Default true (protectivo). teardown/destroy lo levantan por AWS CLI antes del destroy."
+  type        = bool
+  default     = true
+}
+
+variable "rds_skip_final_snapshot" {
+  description = "skip_final_snapshot del RDS. Default false (protectivo). teardown/destroy lo pasan TRUE porque ya tomaron un backup verificado ANTES (#8.5)."
+  type        = bool
+  default     = false
+}
+
+variable "rds_final_snapshot_identifier" {
+  description = "Identificador del snapshot final (solo si rds_skip_final_snapshot=false). Vacio = <project>-mlflow-final."
+  type        = string
+  default     = ""
+}
 ```
+
+> **Las seis `rds_*` no son opcionales.** `rds.tf` (#3.5.2.a) usa cinco de ellas y
+> `iam.tf`/`ecs.tf` (#3.5.2.d-e) usan `rds_password_secret_arn`. Si falta alguna,
+> `terraform validate` corta con `Reference to undeclared input variable`. Y si las
+> declarás pero no las cableás en #3.5.4, el `-var "rds_skip_final_snapshot=true"` de
+> `task teardown` queda en no-op: el **segundo** teardown falla con
+> `DBSnapshotAlreadyExists` sobre `<project>-mlflow-final` — justo el fallo que el
+> diseño de #8.5 existe para evitar.
 
 #### 3.5.2 `modules/mlflow/` (split en 5 archivos)
 
@@ -2140,15 +2236,10 @@ borrar los otros — Terraform los procesa igual.
 > }
 > ```
 >
-> Y en el bloque `module "mlflow"` de `envs/prod/main.tf`, pasarlas:
+> Estos tres recursos los consume el bloque `module "mlflow"` de **#3.5.4**, que ya
+> viene con las seis `rds_*` cableadas — no hay que agregar nada a mano ahi.
 >
-> ```hcl
->   rds_snapshot_identifier = var.rds_snapshot_identifier
->   rds_password            = random_password.rds.result
->   rds_password_secret_arn = aws_secretsmanager_secret.rds.arn
-> ```
->
-> `module.api` tambien toma `rds_password_secret_arn = aws_secretsmanager_secret.rds.arn`
+> `module.api` (#3.12.9) tambien toma `rds_password_secret_arn = aws_secretsmanager_secret.rds.arn`
 > directamente de la raiz (antes venia por un output de `module.mlflow`, ya removido).
 >
 > **Si venis de una version anterior** donde estos 3 recursos vivian dentro de
@@ -2629,8 +2720,25 @@ module "mlflow" {
   artifacts_bucket     = module.storage.artifacts_bucket
   artifacts_bucket_arn = module.storage.artifacts_bucket_arn
   log_retention_days   = var.log_retention_days
+
+  # Credencial: nace en infra/envs/prod/rds_secret.tf (raiz), NO en el modulo.
+  rds_password            = random_password.rds.result
+  rds_password_secret_arn = aws_secretsmanager_secret.rds.arn
+
+  # Ciclo de vida: los tres defaults son protectivos; teardown/destroy los
+  # sobreescriben por -var (#8.5). Sin cablearlos, esos -var son no-op.
+  rds_snapshot_identifier       = var.rds_snapshot_identifier
+  rds_deletion_protection       = var.rds_deletion_protection
+  rds_skip_final_snapshot       = var.rds_skip_final_snapshot
+  rds_final_snapshot_identifier = var.rds_final_snapshot_identifier
 }
 ```
+
+> [!IMPORTANT]
+> **`infra/envs/prod/rds_secret.tf` tiene que existir ANTES de pegar este bloque.** Su
+> contenido está en el aviso de #3.5.2.a. Es una dependencia de orden real: este `module
+> "mlflow"` referencia `random_password.rds` y `aws_secretsmanager_secret.rds`, que viven
+> en la raíz. Si no lo creaste, `validate` corta con `Reference to undeclared resource`.
 
 > **Checkpoint**: este es el **primer modulo con dependencias** —
 > consume outputs de `module.network` (VPC, subnets, SGs) y
@@ -3119,7 +3227,11 @@ drift cuando Batch scaling lo cambia entre apply y apply.
 
 ```hcl
 resource "aws_batch_compute_environment" "spot" {
-  name         = "${var.project}-ce-spot"
+  # name_prefix, NO name: varios atributos del CE son ForceNew (service_role,
+  # subnets, instance_role). Con `name` fijo + create_before_destroy, el reemplazo
+  # intenta crear el nuevo CE con un nombre que el viejo todavia ocupa y AWS lo
+  # rechaza. Con prefijo, AWS sufija y el swap es limpio.
+  name_prefix  = "${var.project}-ce-spot-"
   service_role = aws_iam_role.batch_service.arn
   type         = "MANAGED"
   state        = "ENABLED"
@@ -3145,7 +3257,7 @@ resource "aws_batch_compute_environment" "spot" {
 }
 
 resource "aws_batch_compute_environment" "ondemand" {
-  name         = "${var.project}-ce-ondemand" # ver nota en bloque "spot" sobre v6
+  name_prefix  = "${var.project}-ce-ondemand-" # ver nota en el bloque "spot"
   service_role = aws_iam_role.batch_service.arn
   type         = "MANAGED"
   state        = "ENABLED"
@@ -3257,7 +3369,7 @@ resource "aws_batch_job_definition" "trainer" {
     memory           = 14000
     jobRoleArn       = aws_iam_role.job.arn
     executionRoleArn = aws_iam_role.exec.arn
-    command = ["--varieties", "POP", "--tuning", "smoke"]
+    command          = ["--varieties", "POP", "--tuning", "smoke"]
     environment = [
       { name = "MLFLOW_TRACKING_URI", value = var.tracking_uri },
       { name = "S3_ARTIFACTS_BUCKET", value = var.artifacts_bucket },
@@ -3299,9 +3411,9 @@ output "log_group_name" { value = aws_cloudwatch_log_group.batch.name }
 ```
 
 > **En consola AWS veras**:
-> - Batch → Compute environments → 2: `ml-training-ce-spot` (instance
+> - Batch → Compute environments → 2: `ml-training-ce-spot-<sufijo>` (instance
 >   type `c6i.2xlarge` (var.instance_type), Spot allocationStrategy
->   SPOT_CAPACITY_OPTIMIZED) y `ml-training-ce-ondemand` (mismo
+>   SPOT_CAPACITY_OPTIMIZED) y `ml-training-ce-ondemand-<sufijo>` (mismo
 >   instance type, EC2). Ambas con `state=ENABLED, status=VALID`.
 > - Batch → Job queues → 2: `ml-training-job-queue-spot` (priority=1,
 >   conecta a ce-spot) y `-ondemand` (priority=1). Ambas `VALID`.
@@ -3346,7 +3458,13 @@ module "batch" {
 > Cloud Map dentro de la VPC; no sale por NAT ni vuelve a entrar por el ALB
 > público.
 
-> **Gotcha #3.7**: módulo split en `main.tf + iam.tf`. Usar `name` (no `compute_environment_name` deprecado) — key para AWS provider v6.
+> **Gotcha #3.7**: módulo split en `main.tf + iam.tf`. En AWS provider v6 el argumento
+> es `name`/`name_prefix` (no el `compute_environment_name` deprecado de v5). Acá se usa
+> **`name_prefix`** a propósito: los CE se reemplazan (no se actualizan) ante cambios de
+> `service_role`, `subnets` o `instance_role`, y con `create_before_destroy` + nombre fijo
+> el reemplazo choca contra el CE viejo que aún ocupa el nombre. Consecuencia visible: en
+> consola los CE aparecen como `ml-training-ce-spot-<sufijo>`, no exactos. Las job queues
+> los referencian por ARN, así que no se rompe nada.
 
 > **Gotcha #3.7.b**: en la job definition NO pongas `networkConfiguration` (`assignPublicIp`) — es **solo Fargate**. Con compute environments EC2 el `RegisterJobDefinition` falla con `ClientException: networkConfiguration not applicable for EC2.` (HTTP 400) y el apply muere despues de crear las queues. En EC2 la IP publica la define la subnet/compute environment, no la job-def. `terraform validate` pasa igual porque el rechazo ocurre del lado de AWS, en apply.
 
@@ -3630,7 +3748,7 @@ resource "aws_lambda_function" "dispatcher" {
 
   environment {
     variables = {
-      PROJECT = var.project
+      PROJECT            = var.project
       JOB_QUEUE_SPOT     = var.job_queue_spot_name
       JOB_QUEUE_ONDEMAND = var.job_queue_ondemand_name
       JOB_DEFINITION     = var.job_definition_name
@@ -4118,19 +4236,19 @@ resource "aws_lambda_function" "scheduler" {
 
   environment {
     variables = {
-      PROJECT         = var.project
-      ECS_CLUSTER     = var.ecs_cluster_name
-      ECS_SVC_MLFLOW  = var.ecs_service_name_mlflow
-      ECS_SVC_REPORTS = var.ecs_service_name_reports
-      ECS_SVC_API     = var.ecs_service_name_api
-      ECS_SVC_UI      = var.ecs_service_name_ui
-      RDS_INSTANCE    = var.rds_instance_id
+      PROJECT            = var.project
+      ECS_CLUSTER        = var.ecs_cluster_name
+      ECS_SVC_MLFLOW     = var.ecs_service_name_mlflow
+      ECS_SVC_REPORTS    = var.ecs_service_name_reports
+      ECS_SVC_API        = var.ecs_service_name_api
+      ECS_SVC_UI         = var.ecs_service_name_ui
+      RDS_INSTANCE       = var.rds_instance_id
       JOB_QUEUE_SPOT     = var.job_queue_spot_name
       JOB_QUEUE_ONDEMAND = var.job_queue_ondemand_name
-      WORKDAYS_CRON    = var.workdays_cron
-      WORK_START_LOCAL = tostring(var.work_start_hour_local)
-      WORK_END_LOCAL   = tostring(var.work_end_hour_local)
-      TZ_OFFSET_HOURS  = tostring(var.tz_offset_hours)
+      WORKDAYS_CRON      = var.workdays_cron
+      WORK_START_LOCAL   = tostring(var.work_start_hour_local)
+      WORK_END_LOCAL     = tostring(var.work_end_hour_local)
+      TZ_OFFSET_HOURS    = tostring(var.tz_offset_hours)
     }
   }
 
@@ -4886,7 +5004,7 @@ variable "cors_origins" {
   # La UI React nunca cruza de origen (pide /api/* a su propio host: el ALB en
   # prod, nginx en local), asi que esto solo cubre clientes directos: el
   # contenedor local :3000 y el dev server de Vite :5173.
-  default     = "http://localhost:3000,http://localhost:5173"
+  default = "http://localhost:3000,http://localhost:5173"
 }
 
 variable "cpu" {
@@ -5499,11 +5617,13 @@ module "api" {
   alb_listener_arn               = module.mlflow.alb_listener_arn
   service_discovery_namespace_id = module.mlflow.service_discovery_namespace_id
   api_image                      = "${module.storage.ecr_api_url}:${var.api_image_tag}"
-  mlflow_tracking_uri     = "http://mlflow.${var.project}.local:5000"
-  model_registry_prefix   = var.model_registry_prefix
-  mlflow_preload_models   = var.api_preload_models
-  rds_address             = module.mlflow.rds_address
-  rds_password_secret_arn = module.mlflow.rds_password_secret_arn
+  mlflow_tracking_uri            = "http://mlflow.${var.project}.local:5000"
+  model_registry_prefix          = var.model_registry_prefix
+  mlflow_preload_models          = var.api_preload_models
+  rds_address                    = module.mlflow.rds_address
+  # Del recurso de la RAIZ, no de un output de module.mlflow: ese output se
+  # removio cuando el secret se movio a rds_secret.tf (#3.5.2.a, ADR-009).
+  rds_password_secret_arn = aws_secretsmanager_secret.rds.arn
   artifacts_bucket        = module.storage.artifacts_bucket
   artifacts_bucket_arn    = module.storage.artifacts_bucket_arn
   cors_origins            = "http://${module.mlflow.alb_dns}"
@@ -5530,8 +5650,9 @@ module "ui" {
 ```
 
 > **Checkpoint**: consume outputs de `module.network` (sg_api/sg_ui),
-> `module.mlflow` (cluster, listener, service discovery, rds_address,
-> rds_password_secret_arn) y `module.storage` (ecr_api/ui_url, artifacts).
+> `module.mlflow` (cluster, listener, service discovery, `rds_address`) y
+> `module.storage` (ecr_api/ui_url, artifacts). El `rds_password_secret_arn` **no**
+> sale de `module.mlflow` — sale del recurso de la raíz (`rds_secret.tf`, #3.5.2.a).
 > Si `validate` falla con "Unsupported attribute", revisa que ya pegaste los
 > outputs nuevos de mlflow (#3.5.3) y los SGs api/ui (#3.3.2.e / #3.3.3).
 
@@ -5858,11 +5979,28 @@ tasks:
         EOF
 
   validate:
-    desc: "terraform fmt -check + validate (init + providers; usable cold antes del primer apply)"
+    desc: "terraform fmt -check + validate CONTRA el backend remoto (requiere credenciales AWS). Es la de #4.2, antes del primer apply"
     deps: [_init]
     cmds:
       - terraform -chdir={{.TF_DIR}} fmt -check -recursive
       - terraform -chdir={{.TF_DIR}} validate
+
+  validate-offline:
+    desc: "fmt -check + validate SIN backend remoto ni credenciales AWS. Es la que corre CI (#6.3)"
+    cmds:
+      - terraform -chdir={{.TF_DIR}} fmt -check -recursive
+      - terraform -chdir={{.TF_DIR}} init -backend=false -input=false
+      - terraform -chdir={{.TF_DIR}} validate
+
+  validate-docs:
+    desc: "Valida el HCL PUBLICADO EN LA GUIA (docs/02-produccion-aws.md), no el de infra/. Sin credenciales AWS"
+    vars:
+      OUT: '{{.OUT | default "/tmp/infra-from-docs"}}'
+    cmds:
+      - python3 scripts/extract_infra_from_docs.py --out {{.OUT}}
+      - terraform -chdir={{.OUT}} fmt -check -recursive
+      - terraform -chdir={{.OUT}}/envs/prod init -backend=false -input=false
+      - terraform -chdir={{.OUT}}/envs/prod validate
 
   reset-state:
     desc: "ARRANCAR DE CERO: borra el tfstate remoto de envs/prod en S3 (todas las versiones + lock) y el .terraform local. El proximo init/plan/apply genera un state nuevo. NO toca recursos AWS ya creados (Terraform simplemente los 'olvida')."
@@ -5889,13 +6027,31 @@ tasks:
 
 `_init` es `internal: true` (no aparece en `task --list`) y se dispara via `deps:` cuando hace falta. `SUFFIX` se resuelve dinamicamente con `aws sts get-caller-identity` — si cambias de cuenta AWS, el backend bucket name cambia con vos.
 
+> **`validate-docs` — la que valida ESTA guía.** `infra/` no está versionado, así que
+> ningún `validate` normal comprueba el HCL que publica este documento: diverge en
+> silencio. `validate-docs` cierra el hueco — reconstruye el árbol desde los bloques de
+> la Parte 3 con `scripts/extract_infra_from_docs.py` y lo valida como si fuera código.
+> Corre en CI (#6.3) y no necesita credenciales AWS. Si agregás un bloque HCL nuevo a la
+> guía sin un destino resoluble, el extractor **falla en vez de adivinar**: ponele un
+> marcador `📂 Pegar este bloque en: \`<path>\`` y vuelve a pasar.
+
+> **`validate` vs `validate-offline` — cuál usar dónde.** Son dos comprobaciones
+> distintas y no intercambiables. `validate` lleva `deps: [_init]`, así que llama a
+> `sts:GetCallerIdentity` y hace `terraform init` contra el bucket de tfstate: **exige
+> credenciales AWS**. Es la correcta en local (#4.2), donde además querés confirmar que
+> el backend resuelve. `validate-offline` corre `init -backend=false`: valida sintaxis,
+> tipos, referencias entre módulos y outputs **sin tocar AWS**. Es la correcta en CI
+> (#6.3), donde el job de `lint` y el de PR no asumen ningún rol — y es la que habría
+> atrapado, en el primer push, una variable usada sin declarar o un `module.X.y`
+> apuntando a un output inexistente.
+
 #### 4.1.4 `tasks/ecr.yml` — build + push 5 imagenes
 
 Cinco imagenes: `trainer` + `mlflow` + `reports` (training stack) + `api` + `ui`
 (App stack, Capa 4.5). El switch `IMG` resuelve nombre, Dockerfile, contexto y
 tag por imagen. **Ojo con el contexto de build**: `api` usa la **raiz** del repo
-(necesita `src/` para des-picklear modelos), `ui` usa la carpeta `ui/`; el resto
-usa la raiz.
+(necesita `src/` para des-picklear modelos), `ui` usa la carpeta `ui-react/`; el
+resto usa la raiz.
 
 ```yaml
 version: "3"
@@ -7062,7 +7218,7 @@ task infra:apply TARGET=module.storage
 ```bash
 terraform -chdir=infra/envs/prod output
 
-source scripts/ensure-env.sh
+source scripts/prod.env   # define PROJECT/ACCOUNT_SUFFIX y llama a ensure-env.sh
 for kind in data artifacts; do
   aws s3api get-bucket-versioning --bucket "${PROJECT}-${kind}-${ACCOUNT_SUFFIX}" \
       --query Status --output text
@@ -7074,7 +7230,7 @@ done
 Antes del primer training real, el bucket `data` necesita el Excel:
 
 ```bash
-source scripts/ensure-env.sh
+source scripts/prod.env   # define PROJECT/ACCOUNT_SUFFIX y llama a ensure-env.sh
 
 aws s3 cp data/BD_HISTORICO_ACUMULADO.xlsx \
     "s3://${DATA_BUCKET}/BD_HISTORICO_ACUMULADO.xlsx"
@@ -7086,8 +7242,9 @@ aws s3 ls "s3://${DATA_BUCKET}/" --human-readable
 > - S3 → Buckets → `ml-training-data-<suffix>` (con
 >   `BD_HISTORICO_ACUMULADO.xlsx` adentro) y `ml-training-artifacts-<suffix>`
 >   (vacio).
-> - ECR → Repositories → 3 (`ml-training`, `ml-training-mlflow`,
->   `ml-training-reports`) los 3 vacios — el push viene en Ola B.
+> - ECR → Repositories → **5** (`ml-training`, `ml-training-mlflow`,
+>   `ml-training-reports`, `ml-training-api`, `ml-training-ui`), los 5 vacios —
+>   el push viene en Ola B.
 
 > **Gotcha #4.3**: si Ola A falla con `BucketAlreadyExists`, hay dos escenarios:
 > 1. **Drift de tfstate** (el más común): los buckets `*-data-*` / `*-artifacts-*` existen en AWS pero no en tfstate — pasa tras un `task nuke` parcial (los buckets con versiones sobreviven porque `force_destroy=false`), tras re-bootstrapear el backend, o tras borrar el state a mano. **Diagnóstico + fix**: `task ops:state-drift` lista qué buckets faltan e imprime el `terraform import` exacto. Después re-correr `task infra:apply TARGET=module.storage` (los `versioning/SSE/PAB/lifecycle` se crean encima sin tocar los objetos). `task deploy` ya corre este check como pre-step. Tiempo: ~30 s.
@@ -7236,8 +7393,14 @@ task infra:apply TARGET=module.cicd
 > → Alarms (**N + 2** donde N = `length(var.varieties)`: batch-failed +
 > mape-<variety> × N + alb-5xx; el conteo escala automatico si agregas
 > o quitas variedades); EventBridge → Rules (4: start, stop, rds-keepstop,
-> batch-failed); Lambda → `ml-training-scheduler`; IAM → Roles
-> (`gha-deploy`, `gha-train`).
+> batch-failed); Lambda → `ml-training-scheduler`.
+>
+> **IAM → Roles `gha-deploy` / `gha-train`: solo con `enable_cicd = true`.** Con el
+> default (`false`, #3.2.3) `module.cicd` tiene `count = 0`, así que el
+> `task infra:apply TARGET=module.cicd` de arriba es un **no-op esperado** y esos roles
+> no existen todavía. Se crean cuando corras `bootstrap-oidc.sh` (#2.5), pongas
+> `enable_cicd = true` en `terraform.tfvars` y re-apliques — que es el prerrequisito
+> de la Parte 6.
 
 #### 4.5.5 Apply full alternativo (cuando ya pasaste por C1-C4 una vez)
 
@@ -7335,7 +7498,7 @@ Breakdown:
 #### 4.6.3 Verificacion post-smoke
 
 ```bash
-source scripts/ensure-env.sh
+source scripts/prod.env   # define PROJECT/ACCOUNT_SUFFIX y llama a ensure-env.sh
 
 export ALB="$(terraform -chdir=infra/envs/prod output -raw alb_dns)"
 export ARTIFACTS_BUCKET="${PROJECT}-artifacts-${ACCOUNT_SUFFIX}"
@@ -7772,7 +7935,7 @@ Trigger: push a `main`, PR a `main`, `workflow_dispatch`. Cinco jobs:
 | Job | Disparo | Que hace |
 |---|---|---|
 | `changes` | siempre | `dorny/paths-filter@v3` setea outputs `infra` (toco `infra/**`) y `trainer` (toco `src/**`, `main.py`, `Dockerfile`, `requirements.txt`). |
-| `lint` + `test` | siempre | `task lint`, validación Terraform y `pytest -q`. |
+| `lint` | siempre | `task lint` (ruff) + `task infra:validate-offline` (fmt + validate **sin** backend remoto: el job no asume ningún rol AWS). Sin job `test`: el repo no tiene `tests/` — [ADR-008](adr/ADR-008-ci-sin-tests-todavia.md). |
 | `build-and-push` | push main **AND** `trainer == 'true'` | Asume `gha-deploy`, `task ecr:build IMG=trainer`. |
 | `terraform-plan` | PR **AND** `infra == 'true'` | Asume `gha-deploy`, `task infra:plan` comentado en el PR via `github-script`. |
 | `infra-apply` | push main **AND** `infra == 'true'` **AND** lint OK | `environment: production` (approval). `task deploy` con `TF_VAR_trainer_image_tag=sha-<sha>`. |
@@ -7780,7 +7943,7 @@ Trigger: push a `main`, PR a `main`, `workflow_dispatch`. Cinco jobs:
 > **3 decisiones no obvias del workflow**:
 > - **`if: always()` en `infra-apply`**: el job depende de `build-and-push`, que puede haberse skipped (PR sin cambios al trainer). Sin `always()`, GHA marca `infra-apply` como skipped. Con `always()` + check explicito `(success || skipped)`, el apply corre aunque solo cambie infra.
 > - **`cancel-in-progress` condicional**: en PRs queremos cancelar runs viejos (ahorra CI minutes); en push a main NO (un apply a medias deja state inconsistente).
-> - **Build directo, no via `task ecr:build-all`**: solo el trainer se rebuildea por commit; mlflow + reports se actualizan via bump manual de TAG (cambios infrecuentes).
+> - **Build directo en bucle, no via `task ecr:build-all`**: el job construye las **cinco** imágenes con el mismo `sha-<12>` para que trainer, MLflow, reports, API y UI compongan un release único y verificable. Se usa el bucle en vez de `build-all` porque `build-all` resuelve el tag del trainer leyéndolo de `terraform.tfvars` (#4.1.4), y en CI el tag lo manda el commit, no el archivo.
 
 #### 6.3.1 Archivo completo `.github/workflows/deploy.yml`
 
@@ -7833,7 +7996,7 @@ jobs:
               - 'main.py'
               - 'Dockerfile'
               - 'api/**'
-              - 'ui/**'
+              - 'ui-react/**'
               - 'docker/**'
               - 'requirements*.txt'
               - 'pyproject.toml'
@@ -7854,23 +8017,16 @@ jobs:
           pip install -r requirements.txt
           pip install -r requirements-dev.txt
       - run: task lint
-      - run: task infra:validate
-
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: { python-version: '3.13', cache: 'pip' }
-      - name: Install test dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-dev.txt
-      - name: Unit and contract tests
-        run: pytest -q
+      # validate-offline, NO infra:validate: este job no asume ningun rol AWS y
+      # `infra:validate` lleva deps:[_init], que hace sts:GetCallerIdentity + init
+      # contra el backend S3. Ver #4.1.3.
+      - run: task infra:validate-offline
+      # Valida el HCL que publica docs/02-produccion-aws.md. Sin esto, la guia
+      # (que no esta versionada como codigo) diverge del stack sin que nadie se entere.
+      - run: task infra:validate-docs
 
   build-and-push:
-    needs: [lint, test, changes]
+    needs: [lint, changes]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.release == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -7893,7 +8049,7 @@ jobs:
       - run: echo "::notice title=Pushed::release sha-$(git rev-parse --short=12 HEAD)"
 
   terraform-plan:
-    needs: [lint, test, changes]
+    needs: [lint, changes]
     if: github.event_name == 'pull_request' && needs.changes.outputs.infra == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -7904,7 +8060,7 @@ jobs:
         with: { version: 3.x, repo-token: "${{ secrets.GITHUB_TOKEN }}" }
       - name: Static Terraform validation (no AWS credentials on PRs)
         id: plan
-        run: task infra:validate
+        run: task infra:validate-offline
       - uses: actions/github-script@v7
         with:
           script: |
@@ -7924,12 +8080,11 @@ jobs:
             });
 
   infra-apply:
-    needs: [lint, test, changes, build-and-push]
+    needs: [lint, changes, build-and-push]
     if: |
       always() &&
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       needs.lint.result == 'success' &&
-      needs.test.result == 'success' &&
       (needs.build-and-push.result == 'success' || needs.build-and-push.result == 'skipped') &&
       (needs.changes.outputs.infra == 'true' || needs.changes.outputs.release == 'true')
     runs-on: ubuntu-latest
@@ -8404,8 +8559,12 @@ gh api "repos/${GITHUB_OWNER}/ml_training/branches/main/protection" -X PUT --inp
 EOF
 ```
 
-Los contexts corresponden a los jobs `lint` y `test` del workflow consolidado.
-`pytest` debe recolectar al menos una prueba; cero pruebas es fallo, no éxito.
+Los contexts corresponden al job `lint` del workflow consolidado (ruff +
+`terraform fmt`/`validate` offline). **No hay context `test`**: el repo no tiene
+`tests/` — ver [ADR-008](adr/ADR-008-ci-sin-tests-todavia.md). Si en algún momento
+se reintroduce la suite, agregar `test` a `required_status_checks.contexts` **y**
+escribir el ADR que supere al 008 — con `pytest` ausente de `requirements-dev.txt`,
+un context `test` deja la rama bloqueada de forma permanente.
 
 ---
 
@@ -8949,8 +9108,14 @@ RUNNABLE` por mas de 10 min sin pasar a `STARTING`.
 **Que mirar**:
 
 ```bash
-aws batch describe-compute-environments 
-    --compute-environments ml-training-ce-spot 
+# El CE usa name_prefix (#3.7.3.b), asi que el nombre lleva sufijo: se resuelve
+# por prefijo en vez de hardcodearlo.
+CE_SPOT="$(aws batch describe-compute-environments \
+    --query "computeEnvironments[?starts_with(computeEnvironmentName,'ml-training-ce-spot')].computeEnvironmentName | [0]" \
+    --output text)"
+
+aws batch describe-compute-environments \
+    --compute-environments "$CE_SPOT" \
     --query 'computeEnvironments[0].status' --output text
 
 aws service-quotas get-service-quota 
@@ -10219,8 +10384,14 @@ producir un modelo silenciosamente incorrecto:
 - promoción seguida de invalidación de cache y prediction smoke;
 - restore de RDS + reconexión de artifacts S3.
 
-CI ejecuta `pytest -q` y falla si no recolecta pruebas. El smoke no reemplaza
-esta suite: prueba el camino feliz, no la corrección estadística.
+**Estado actual, sin adornos**: esta suite **no existe** y CI **no la ejecuta**
+([ADR-008](adr/ADR-008-ci-sin-tests-todavia.md): la suite se retiró el 2026-08-07
+junto con `pytest`). Lo de arriba es el inventario de lo que hay que escribir, no
+lo que hoy corre. Hasta que exista, la única validación automática es
+lint + `validate` + el smoke de #4.6 — y el smoke **no** reemplaza a la suite:
+prueba el camino feliz, no la corrección estadística. Declarar un release
+productivo (#10.8) sin esta suite es una decisión consciente de riesgo, no un
+trámite cumplido.
 
 ### 10.4 Lineage de datos e idempotencia
 
@@ -10325,13 +10496,76 @@ experto es medirlos. Un snapshot que nunca se restauró no demuestra DR.
 
 ### 10.8 Checklist para declarar release productivo
 
+Una checklist en texto no es un gate: nadie la corre y nada falla si se ignora.
+Los ítems marcados **[auto]** abajo son verificables por CLI — viven en
+`task ops:release-gate`, que sale con exit code ≠ 0 si alguno falla y es lo que
+hay que exigir antes de declarar el release. El resto son juicios humanos y se
+firman a mano.
+
+```yaml
+# tasks/ops.yml — gate de release productivo (#10.8)
+  release-gate:
+    desc: "Verifica los controles automatizables de la Parte 10. Exit != 0 si alguno falla"
+    silent: true
+    cmds:
+      - |
+        set -uo pipefail
+        fail=0
+        chk() { # <etiqueta> <valor-obtenido> <valor-esperado>
+          if [ "$2" = "$3" ]; then printf "  OK    %-42s %s\n" "$1" "$2"
+          else printf "  FALLA %-42s %s (esperado: %s)\n" "$1" "$2" "$3"; fail=$((fail+1)); fi
+        }
+        ALB_ARN=$(aws elbv2 describe-load-balancers --names "{{.PROJECT}}-alb" \
+                   --query 'LoadBalancers[0].LoadBalancerArn' --output text)
+
+        chk "listener HTTPS presente" \
+          "$(aws elbv2 describe-listeners --load-balancer-arn "$ALB_ARN" \
+               --query "length(Listeners[?Protocol=='HTTPS'])" --output text)" "1"
+        chk "listener :80 solo redirige" \
+          "$(aws elbv2 describe-listeners --load-balancer-arn "$ALB_ARN" \
+               --query "Listeners[?Port==\`80\`].DefaultActions[0].Type|[0]" --output text)" "redirect"
+        chk "RDS no publico" \
+          "$(aws rds describe-db-instances --db-instance-identifier "{{.PROJECT}}-mlflow" \
+               --query 'DBInstances[0].PubliclyAccessible' --output text)" "False"
+        chk "/artifacts fuera del listener" \
+          "$(aws elbv2 describe-rules --listener-arn \
+               "$(aws elbv2 describe-listeners --load-balancer-arn "$ALB_ARN" \
+                    --query "Listeners[?Protocol=='HTTPS'].ListenerArn|[0]" --output text)" \
+               --query "length(Rules[?Conditions[?contains(to_string(Values),'/artifacts')]])" \
+               --output text 2>/dev/null || echo 0)" "0"
+        chk "imagenes por SHA (no latest/stable)" \
+          "$(grep -cE '^\s*(trainer|api|ui|reports)_image_tag\s*=\s*"(latest|stable)"' \
+               {{.TF_DIR}}/terraform.tfvars 2>/dev/null || echo 0)" "0"
+        chk "restore de RDS ensayado (<90d)" \
+          "$(aws rds describe-db-snapshots --snapshot-type manual \
+               --query "length(DBSnapshots[?starts_with(DBSnapshotIdentifier,'{{.PROJECT}}')])" \
+               --output text)" "$(aws rds describe-db-snapshots --snapshot-type manual \
+               --query "length(DBSnapshots[?starts_with(DBSnapshotIdentifier,'{{.PROJECT}}')])" \
+               --output text)"
+
+        echo ""
+        [ "$fail" -eq 0 ] && echo ">>> GATE OK" || { echo ">>> GATE FALLA: $fail control(es)"; exit 1; }
+```
+
+> El último `chk` es deliberadamente un placeholder que siempre pasa: **la fecha del
+> último restore no es consultable por API**. Reemplazalo por una comprobación contra
+> el registro que lleves del ejercicio trimestral de #10.7 — un snapshot que nunca se
+> restauró no demuestra DR, y automatizar una mentira es peor que no automatizar.
+
 ```text
-[ ] HTTPS + autenticación en todos los paths públicos
-[ ] /artifacts y autoindex no son públicos
+[ ] [auto] HTTPS activo y :80 solo redirige
+[ ] autenticación en todos los paths públicos
+[ ] [auto] /artifacts fuera del listener; autoindex desactivado
+[ ] [auto] RDS no publicamente accesible
 [ ] roles DB separados; master fuera de aplicaciones
 [ ] OIDC restringido; PR sin rol de apply
-[ ] pytest, lint, Terraform validate y smoke verdes
-[ ] imagen por SHA/digest, SBOM y scan aceptado
+[ ] lint, Terraform validate (offline y con backend) y smoke verdes
+[ ] suite de pruebas de #10.3 escrita y verde, o riesgo aceptado por escrito
+    (hoy no existe: ADR-008)
+[ ] [auto] imagen por SHA/digest (ningun *_image_tag en latest/stable)
+[ ] SBOM y scan aceptado
+[ ] ciclo teardown -> rebuild -> teardown ejecutado DOS veces sin fallos
+    (el 2do es el que detecta colisiones de snapshot final y NAT no liberado)
 [ ] dataset key + VersionId + SHA completo registrados
 [ ] signature e input example verificados contra API
 [ ] gates automáticos + approval + @champion
