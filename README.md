@@ -255,9 +255,16 @@ ml_training/
 ├── docker/mlflow/Dockerfile                 # mlflow v3.12 + psycopg2-binary + boto3
 ├── .env.example                             # Variables de entorno (S3 buckets + AWS profile + límites)
 ├── requirements.txt, requirements-dev.txt
-├── scripts/                                 # módulos importables desde main.py + tasks Python
+├── scripts/                                 # módulos importables desde main.py + helpers del Taskfile
 │   ├── prepare_data.py                     # split del acumulado por VARIEDAD (usado por main.py en AWS Batch + task data:split)
-│   └── s3_sync.py                          # sync de artifacts/ + reports/ a S3 al final del run (usado por main.py)
+│   ├── s3_sync.py                          # sync de artifacts/ + reports/ a S3 al final del run (usado por main.py)
+│   ├── mlflow_reconcile.py                 # reconstruye runs/Registry desde S3 si se perdió el backend (servicio mlflow-init de compose)
+│   ├── extract_infra_from_docs.py          # extrae infra/ desde los bloques de 02-produccion-aws.md y lo valida (CI, #3.11)
+│   ├── aws-suffix.sh                       # últimos 7 dígitos del account ID — fuente única del sufijo de buckets (task setup)
+│   ├── ensure-s3-bucket.sh                 # crea el bucket + hardening (versioning + AES256 + no public) (task setup)
+│   ├── metadata.sh                         # git-sha / git-dirty / data-sha para los tags de trazabilidad (task train)
+│   ├── prod.env                            # `source scripts/prod.env` — PROJECT/ACCOUNT_ID/ACCOUNT_SUFFIX/región (solo Tramo II)
+│   └── ensure-env.sh                       # deriva DATA_BUCKET/ARTIFACTS_BUCKET; lo sourcea prod.env (solo Tramo II)
 └── src/
     ├── config.py                            # Esquema, rutas, seeds, MLflow URI, branding del reporte
     ├── utils/logger.py                      # setup_logging() archivo + consola

@@ -4,7 +4,7 @@ Vista **visual** (C4 + secuencia + despliegue) del sistema end-to-end. Es la cap
 de diagramas que complementa, sin duplicar, las fuentes autoritativas:
 
 - **`../README.md`** — diseño ML a fondo: features, champion, nested-CV, anti-overfitting,
-  convenciones MLflow (`#197 Mapa de la arquitectura`, `#264 Flujo del pipeline`).
+  convenciones MLflow (secciones "Mapa de la arquitectura" y "Flujo del pipeline").
 - **[`01-local.md`](01-local.md)** y **[`02-produccion-aws.md`](02-produccion-aws.md)** — los runbooks local y AWS.
 - **[`adr/`](adr/)** — las decisiones ratificadas (ADR-001..009), con su contexto y sus consecuencias.
 - **`../CLAUDE.md`** — invariantes no-obvios (leer antes de tocar código).

@@ -1,11 +1,12 @@
 # UI React — RND Forest
 
-Port a React del dashboard `ui/` (Streamlit). Consume **la misma API FastAPI**,
-con los mismos endpoints, y replica pantalla por pantalla la UX anterior.
+**Única UI del stack desde 2026-08-07**: es la que levantan `task build` / `task up`
+y la que se despliega en ECS. Nació como port del dashboard Streamlit (`ui/`),
+que se retiró en ese mismo cambio; consume la misma API FastAPI, con los mismos
+endpoints, y replica pantalla por pantalla la UX anterior.
 
-> El UI Streamlit sigue intacto en `ui/` y sigue siendo el que levantan
-> `task build` / `task up`. Este proyecto convive con él hasta que decidas
-> retirarlo.
+> Las referencias a `ui/app/…` que quedan más abajo son **históricas** — describen
+> de dónde vino cada pieza. Ese directorio ya no existe en el repo.
 
 ## Stack
 
@@ -31,7 +32,8 @@ nombre, selectores (`useGridStore((s) => s.rows)`) y cero mutación directa.
 
 ## Estructura
 
-Espeja la del UI Streamlit para que un cambio se ubique en el mismo lugar:
+Espejaba la del UI Streamlit para que un cambio se ubicara en el mismo lugar;
+esa correspondencia se mantiene como criterio de organización:
 
 ```
 src/
@@ -49,6 +51,9 @@ src/
 ```
 
 ## Correspondencia de páginas
+
+De dónde vino cada página (histórico — `ui/` ya no existe). Las rutas siguen
+siendo las mismas que usaba Streamlit; se registran en `src/components/layout/navigation.ts`.
 
 | Streamlit (`ui/app/views/`) | Ruta | React (`src/pages/`) |
 |---|---|---|
@@ -91,9 +96,9 @@ npm run typecheck
 Con el stack de compose:
 
 ```bash
-docker compose --profile react up -d --build ui-react   # http://localhost:3000
-docker compose --profile react logs -f ui-react
-docker compose --profile react down
+docker compose up -d --build ui-react   # http://localhost:3000
+docker compose logs -f ui-react
+docker compose down
 ```
 
 ## Variables de entorno
@@ -105,7 +110,8 @@ Ver `.env.example`. En el contenedor las lee `docker-entrypoint.sh`:
 ## Invariantes a respetar
 
 1. **Los endpoints son contrato**: viven solo en `src/client/endpoints.ts` y son
-   el espejo de `ui/app/client/endpoints.py`. No inventar rutas en componentes.
+   el espejo de la superficie de la API (`api/app/routers/`). No inventar rutas
+   en componentes. Si cambia un router, cambia este archivo (CLAUDE.md #10).
 2. **Las páginas no hacen cuentas**: la agregación va en `presenters/`, la
    lógica de negocio en `services/`. Igual que la regla de "vista delgada" del
    UI Streamlit.

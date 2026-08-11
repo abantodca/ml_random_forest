@@ -9,7 +9,7 @@ el **cómo trabajar** en el repo.
 ## 1. Setup local (una vez)
 
 ```bash
-# Dev deps (linter, hooks, tests, type-checker)
+# Dev deps (linter, hooks, type-checker — no hay pytest, ver ADR-008)
 pip install -r requirements.txt -r requirements-dev.txt
 pre-commit install                 # instala los git hooks (ruff + higiene)
 
@@ -83,10 +83,20 @@ Romper uno de estos invalida modelos en producción o despliegues. Detalle en
 | `src/` | pipeline ML (única fuente de verdad) — `step_01..06`, `orchestration/`, `pipeline/`, `diagnostics/` |
 | `api/app/` | FastAPI en capas (`routers/ services/ models/ crud/ schemas/`) |
 | `ui-react/src/` | React 19 + TS en capas (`core/ client/ schemas/ services/ presenters/ hooks/ store/ components/ pages/`) |
-| `infra/` | Terraform por módulo (`network storage mlflow api ui reports batch …`) |
-| `scripts/` | módulos importables desde `main.py` + tasks (`prepare_data`, `s3_sync`) |
-| `tasks/` | taskfiles namespaced incluidos por `Taskfile.yml` |
-| `docs/` | planes y notas de diseño |
+| `scripts/` | helpers, no lógica ML — ver abajo |
+| `docs/` | runbooks (`01`/`02`), arquitectura (`03`), validación (`04`) y `adr/` |
+| `infra/`, `tasks/` | **no están en el repo**: se pegan desde `docs/02-produccion-aws.md` #3 y #4.1. Por eso el `Taskfile.yml` committeado es local-only y no declara `includes:` |
 
-El árbol detallado y el flujo del pipeline: `README.md` #197 y #264.
-Los diagramas visuales: `docs/03-arquitectura.md`.
+`scripts/` mezcla tres cosas; cada archivo tiene un consumidor concreto:
+
+| Archivo | Lo usa |
+|---|---|
+| `prepare_data.py`, `s3_sync.py` | `main.py` (import directo) — y `task data:split` |
+| `mlflow_reconcile.py` | el servicio `mlflow-init` de `docker-compose.yml` |
+| `aws-suffix.sh`, `ensure-s3-bucket.sh` | `task setup` |
+| `metadata.sh` | `task train` (tags de trazabilidad del run) |
+| `extract_infra_from_docs.py` | el job de CI que valida `infra/` contra la guía (#3.11) |
+| `prod.env`, `ensure-env.sh` | solo Tramo II: `source scripts/prod.env` antes de operar AWS |
+
+El árbol detallado y el flujo del pipeline: `README.md`, secciones "Mapa de la
+arquitectura" y "Flujo del pipeline". Los diagramas visuales: `docs/03-arquitectura.md`.
