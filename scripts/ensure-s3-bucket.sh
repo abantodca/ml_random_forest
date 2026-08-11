@@ -4,7 +4,7 @@ set -euo pipefail
 name="${1:?falta <name>}"
 region="${2:?falta <region>}"
 
-if aws s3api head-bucket --bucket "$name" 2>/dev/null; then
+if aws s3api head-bucket --bucket "$name" >/dev/null 2>&1; then
   echo "  $name  EXISTE (reaplicando hardening)"
 else
   echo "  $name  no existe -> creando..."

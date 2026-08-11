@@ -1,22 +1,14 @@
 #!/bin/sh
-# ============================================================================
-# Entrypoint de la UI React.
-#
-# Traduce las variables de entorno del contenedor en dos artefactos de runtime:
-#   1. /etc/nginx/conf.d/default.conf  — el proxy hacia la API,
-#   2. /usr/share/nginx/html/config.js — la config que lee el bundle.
-#
-# Asi un cambio de API_URL o de timeouts NO requiere reconstruir la imagen,
-# igual que el UI Streamlit leia API_URL del entorno.
-# ============================================================================
+# Entrypoint de la UI React: traduce el entorno en dos artefactos de runtime,
+# default.conf (proxy a la API) y config.js (config del bundle), para que
+# cambiar API_URL o los timeouts no exija reconstruir la imagen.
 set -eu
 
 API_URL="${API_URL:-http://api:8000}"
 API_PROXY_READ_TIMEOUT="${API_PROXY_READ_TIMEOUT:-120s}"
 MAX_UPLOAD_SIZE="${MAX_UPLOAD_SIZE:-32m}"
 
-# Horneado en la imagen por el build-arg homonimo. Siempre con '/' al final:
-# el template lo concatena ("${UI_BASE_PATH}assets/").
+# Build-arg homonimo. Siempre con '/' final: el template lo concatena.
 UI_BASE_PATH="${UI_BASE_PATH:-/}"
 case "$UI_BASE_PATH" in */) ;; *) UI_BASE_PATH="$UI_BASE_PATH/" ;; esac
 

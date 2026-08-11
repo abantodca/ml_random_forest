@@ -46,21 +46,28 @@ add its `includes:` entry; declaring one whose file is missing breaks *every* `t
 
 ## Commands
 
-`Taskfile.yml` (go-task) is the command hub; it loads `.env` and includes namespaced taskfiles
-(`infra:`, `ecr:`, `batch:`, `ops:`, `local:`). Run `task` (no args) for the full menu,
-`task --list` for every task.
+`Taskfile.yml` (go-task) is the command hub. The **committed one is local-only**: it loads `.env`,
+declares no `includes:`, and mentions AWS nowhere. Going to prod *adds* layers on top of it
+(`tasks/local.yml`, then the AWS namespaces `infra:`/`ecr:`/`batch:`/`ops:` + their shortcuts and
+`data:upload`) — see `docs/01-local.md` #4.6 for the layer table. Run `task` (no args) for the full
+menu, `task --list` for every task.
 
 ### Local dev (docker compose: postgres + mlflow + reports + api + ui-react + trainer)
 
 ```bash
+task setup                                  # one-off: checks host reqs, creates .env + the S3 artifacts bucket
 task build                                  # build trainer+api+ui-react images + bring up the whole stack
 task up                                     # bring up stack without rebuild
 task data:split                             # generate data/training/DB-HISTORICA.xlsx (runs in trainer container)
-task train VARIETIES=POP TUNING=smoke       # train (smoke ~1min); also dev/prod/prod_xl, VARIETIES=all, PARALLEL=N
+task train VARIETIES=POP TUNING=smoke       # train (smoke ~1min); TUNING defaults to dev (~30min) locally
 task eda VARIETIES=POP                       # standalone EDA (no training)
-task logs                                   # tail trainer + mlflow
+task status                                 # what's running + URLs + which log to read (`task urls` = URLs only)
+docker compose logs -f mlflow api           # tail the stack (there is no `task logs`)
 task down                                   # stop services (preserves the pg-data volume)
 ```
+
+`task` with no args prints the curated first-run path (setup → build → data:split →
+train smoke → UI); the task descriptions number the same four steps.
 
 Local URLs once up: UI `:3000`, API Swagger `:8000/docs`, MLflow `:5000`, reports/artifacts `:8080`.
 There is **no `:80`** locally — that's the prod ALB.
@@ -112,6 +119,11 @@ task wake / sleep  # short pauses only (1-2 nights); scheduler scales Fargate to
 task status        # terraform outputs + cluster state + public URLs
 task destroy / nuke  # DESTRUCTIVE (nuke also removes tfstate + OIDC)
 ```
+
+The committed local Taskfile also defines a `status` (docker compose ps + local URLs).
+Same YAML key: when pasting the AWS shortcuts, **delete the local one** or the Taskfile
+fails to parse (duplicate key). Same applies to the pasted `default`, which replaces the
+local first-run menu — port the local sections over instead of dropping them.
 
 **Operating model**: the prod stack lives only Wednesday-Thursday, window 08:00-16:00 PET
 (`workdays_cron = "WED,THU"`), and is torn down in between — see `docs/02-produccion-aws.md` #9.

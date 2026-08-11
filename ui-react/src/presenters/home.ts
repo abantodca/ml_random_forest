@@ -1,15 +1,12 @@
 /**
- * Presenter de la **portada ejecutiva**.
+ * Presenter de la portada ejecutiva. Responde, en orden:
  *
- * Responde, en este orden, las tres preguntas que trae un director:
- *
- *   1. ¿Puedo planificar con el pronostico? → `reading` (veredicto de negocio).
+ *   1. ¿Puedo planificar? → `reading` (veredicto de negocio).
  *   2. ¿Donde esta el riesgo? → `risk` (variedades ordenadas por error).
- *   3. ¿Con que estoy trabajando? → `coverage` (modelos disponibles).
+ *   3. ¿Con que trabajo? → `coverage` (modelos disponibles).
  *
- * Funciones puras: reciben lo que ya resolvieron los hooks y devuelven
- * view-models; ninguna decision de color vive aca (eso es del componente) y
- * ninguna traduccion a negocio tampoco (eso es de `services/business`).
+ * Funciones puras sobre lo que ya resolvieron los hooks: ni color (es del
+ * componente) ni traduccion a negocio (es de `services/business`).
  */
 
 import type { AccuracyPoint, ServiceHealth, VarietyViewModel } from '@/schemas/models';
@@ -83,9 +80,8 @@ const absPctErrors = (points: readonly AccuracyPoint[]): number[] =>
   points.map((point) => point.absPctError).filter((value): value is number => value !== null);
 
 /**
- * Precision medida con los pares proyectado-real ya cargados (sin dry-run).
- * El detalle de la tendencia se toma de la variedad con mas pares: es la que
- * mejor representa el comportamiento del sistema en la portada.
+ * Precision medida con los pares proyectado-real ya cargados (sin dry-run). La
+ * tendencia sale de la variedad con mas pares, la mas representativa.
  */
 export function buildAccuracyVM(
   totalForecasts: number,

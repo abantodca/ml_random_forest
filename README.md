@@ -37,14 +37,18 @@ SIEMPRE es Postgres + S3 — no se usa `file://mlruns` ni sqlite ni LocalStack
 #    El bucket por default es el mismo que S3_MLFLOW_BUCKET de tu .env.
 aws s3 cp s3://<tu-bucket>/data/BD_HISTORICO_ACUMULADO.xlsx data/
 
-# 1. Día a día
-task data:split                                       # genera DB-HISTORICA.xlsx (corre en container)
+# 1. Primera vez, en este orden (`task` sin args imprime este mismo camino)
+task setup                                            # valida requisitos + crea .env y el bucket S3
 task build                                            # build (trainer+api+ui-react) + arranca TODO el stack
+task data:split                                       # genera DB-HISTORICA.xlsx (corre en container)
 task train VARIETIES=POP TUNING=smoke                 # smoke (~1-2 min, XGB+LGB, elige campeón)
-task train VARIETIES=POP,JUPITER TUNING=dev           # multi-variety
-task train VARIETIES=all TUNING=prod PARALLEL=4       # todas en paralelo (~2h cada una)
+# y abrir la UI en http://localhost:3000
+
+# 2. Día a día  (en local sólo smoke y dev; prod/prod_xl van a AWS Batch)
+task train VARIETIES=POP                              # dev es el default (~30 min)
+task train VARIETIES=POP,JUPITER PARALLEL=2           # multi-variety en paralelo
 task up                                               # levanta db+mlflow+reports+api+ui-react (sin rebuild)
-task logs                                             # tail trainer + mlflow
+task status                                           # qué servicio corre + URLs + qué log leer
 task down                                             # detiene servicios (preserva data)
 ```
 
@@ -245,7 +249,7 @@ sobrescribir entre re-entrenamientos:
 ```
 ml_training/
 ├── main.py                                 # Entrypoint thin (parse + delega en orchestration/)
-├── Taskfile.yml                            # Tareas locales: build / up / train / logs / audit / clean
+├── Taskfile.yml                            # SOLO tareas locales: setup / build / up / data:split / train / status / down / lint
 ├── docker-compose.yml                       # postgres + mlflow custom + nginx + trainer
 ├── Dockerfile                               # imagen trainer (multi-stage + tini + non-root)
 ├── docker/mlflow/Dockerfile                 # mlflow v3.12 + psycopg2-binary + boto3

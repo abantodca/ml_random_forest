@@ -21,8 +21,12 @@ Si vas a editar el modelo de producción, hacelo en `src/step_04_train/` o
     MAPE OOS), no a la más parecida por distribución. No es clustering.
   - Salida: `variety_predictive_routing.csv/.yaml` (mapping `variedad →
     ancla`) + `decision_table.html` (tablero) en `../data/`.
-- **`variety_routing.py`** — módulo con la lógica estable del notebook
-  (config, distancias, validación, estadística). Importable y testeable.
+- **`variety_routing.py`** — lógica estable del notebook (config, carga,
+  distancias, validación, estadística y export de artefactos). Importable y
+  testeable: **no** importa matplotlib.
+- **`routing_viz.py`** — capa de presentación (paleta, tema matplotlib, los
+  cuatro gráficos y el tablero HTML). El notebook solo orquesta: llama a estos
+  dos módulos y muestra los DataFrames que devuelven.
 
 ## Cómo correrlo
 

@@ -39,7 +39,7 @@ services:
       - ~/.aws:/aws:ro
     command: >
       sh -c "test -n \"$${S3_MLFLOW_BUCKET}\" ||
-      { echo 'ERROR: falta S3_MLFLOW_BUCKET. Definila en .env (task local:ensure-buckets).' >&2; exit 1; };
+      { echo 'ERROR: falta S3_MLFLOW_BUCKET en .env. Corre: task setup' >&2; exit 1; };
       mlflow server
       --host 0.0.0.0 --port 5000
       --allowed-hosts mlflow,mlflow:*,localhost,localhost:*,127.0.0.1,127.0.0.1:*
@@ -123,8 +123,7 @@ services:
       start_period: 40s
     logging: *default-logging
 
-  # UI React (nginx sirve el bundle y proxya /api/* al FastAPI).
-  # Unica UI del stack desde 2026-08-07: reemplaza al dashboard Streamlit.
+  # nginx sirve el bundle y proxya /api/* al FastAPI. Unica UI desde 2026-08-07.
   ui-react:
     build:
       context: ui-react
@@ -136,9 +135,8 @@ services:
     environment:
       API_URL: ${UI_API_URL:-http://api:8000}
     ports:
-      # Default 127.0.0.1 (misma politica que el resto del stack). En WSL2 con
-      # networkingMode=mirrored, Windows NO alcanza el loopback de WSL: para
-      # abrirlo desde el navegador de Windows, UI_REACT_BIND=0.0.0.0 en .env.
+      # En WSL2 con networkingMode=mirrored Windows no alcanza el loopback de WSL:
+      # para abrirlo desde el navegador de Windows, UI_REACT_BIND=0.0.0.0 en .env.
       - "${UI_REACT_BIND:-127.0.0.1}:3000:80"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost/healthz"]
@@ -150,12 +148,9 @@ services:
 
   trainer:
     build: .
-    # Escribe en bind-mounts del host (data/ logs/ artifacts/ reports/). Con el
-    # uid horneado en la imagen (1001) las escrituras fallan si el host usa otro
-    # (1000 en la mayoria de Linux/WSL). El Taskfile exporta HOST_UID/HOST_GID
-    # con `id -u`/`id -g`; el default 1001 conserva el usuario de la imagen para
-    # quien corra `docker compose` a pelo. En AWS Batch no aplica: alli no hay
-    # bind-mounts y la task definition manda.
+    # Escribe en bind-mounts del host: el uid 1001 de la imagen falla si el host
+    # usa otro (1000 en Linux/WSL). El Taskfile exporta HOST_UID/HOST_GID; el
+    # default 1001 sirve a quien corra `docker compose` a pelo. No aplica en Batch.
     user: "${HOST_UID:-1001}:${HOST_GID:-1001}"
     depends_on:
       mlflow: { condition: service_healthy }

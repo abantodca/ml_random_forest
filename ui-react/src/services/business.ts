@@ -1,29 +1,15 @@
 /**
- * Traduccion de la estadistica del modelo al lenguaje de la gerencia.
+ * Traduce la estadistica del modelo (KG/JR_H) al lenguaje de la gerencia. Unico
+ * lugar donde vive esa traduccion; las paginas solo pintan lo que devuelve.
  *
- * El modelo predice **KG/JR_H** (kilos cosechados por jornal-hora). Un director
- * no decide con un MAE de 0.694: decide con "cuanta gente pongo y cuanto me
- * puedo equivocar". Este modulo es el unico lugar donde vive esa traduccion —
- * las paginas solo pintan lo que devuelve.
+ *   1. Desvio del plan: la dotacion es H = T/p, asi que |p - p̂|/p̂ ≈ MAPE.
+ *   2. Direccion del sesgo: sobreestimar deja la cosecha corta (riesgo de
+ *      servicio), subestimar sobra dotacion (riesgo de costo). No son igual de
+ *      graves y la UI no los pinta igual.
+ *   3. Confianza: sale del numero de pares proyectado-real disponibles.
  *
- * Las tres lecturas que produce:
- *
- *   1. **Cuanto se desvia el plan.** Para cosechar T kilos hacen falta
- *      H = T / p jornal-horas, con p la productividad. Si se planifica con la
- *      predicha p̂, el desvio relativo de la dotacion es |p - p̂| / p̂ — a primer
- *      orden, el MAPE. Por eso el error porcentual del modelo se lee
- *      directamente como "el plan de dotacion se desvia ~X%".
- *   2. **Hacia donde se equivoca.** El sesgo tiene una consecuencia operativa
- *      asimetrica: si el modelo SOBREESTIMA la productividad, se asignan MENOS
- *      jornales de los necesarios y la cosecha no cierra a tiempo (riesgo de
- *      servicio); si la SUBESTIMA, sobra dotacion (riesgo de costo). No son
- *      igual de graves y la UI no los pinta igual.
- *   3. **Cuanto vale la evidencia.** Un MAPE calculado sobre 3 pares no es una
- *      medicion, es una anecdota. El nivel de confianza sale del numero de
- *      pares proyectado-real disponibles.
- *
- * Los umbrales de #1 son los mismos que usa `forecast_verdict` en el trainer y
- * el reporte gerencial de MLflow, para que las tres superficies digan lo mismo.
+ * Los umbrales de #1 son los de `forecast_verdict` en el trainer y el reporte
+ * de MLflow, para que las tres superficies digan lo mismo.
  */
 
 import { fmt, fmtPct } from '@/core/format';

@@ -1,15 +1,10 @@
 /**
- * Figuras de distribucion — el sustento estadistico del modelo.
+ * Figuras de distribucion — el sustento estadistico del modelo. Tres preguntas
+ * que no contesta un promedio:
  *
- * Tres preguntas que solo se contestan con la forma de los datos, no con un
- * promedio:
- *
- *   1. ¿Los datos que estoy mandando a predecir se parecen a los del
- *      entrenamiento? → `buildBaselineBox`.
- *   2. ¿Como se reparte el error: centrado, sesgado, con cola? →
- *      `buildResidualHistogram`.
- *   3. ¿El error es parejo entre fundos/formatos o hay uno que arrastra? →
- *      `buildResidualBox`.
+ *   1. ¿Lo que mando a predecir se parece al entrenamiento? → `buildBaselineBox`.
+ *   2. ¿Como se reparte el error (centrado, sesgado, con cola)? → `buildResidualHistogram`.
+ *   3. ¿Hay un fundo/formato que arrastra al resto? → `buildResidualBox`.
  */
 
 import { fmt, fmtGrouped } from '@/core/format';
@@ -35,18 +30,13 @@ import {
 /**
  * Caja y bigotes por variable de entrada, con el valor enviado encima.
  *
- * El backend expone el resumen de cinco numeros del baseline (mediana, IQR,
- * p05, p95), asi que la caja se dibuja con estadisticos **precalculados**, sin
- * mandar 8.000 puntos al navegador.
+ * Usa los estadisticos precalculados del backend (mediana, IQR, p05, p95) en vez
+ * de mandar 8.000 puntos al navegador. Como las variables viven en escalas
+ * incompatibles (KG/HA en miles, DPC en decenas), todo se estandariza a
+ * `(x - mediana) / IQR`: cada caja ocupa [-0.5, +0.5] y lo comparable pasa a ser
+ * cuan lejos cae el valor enviado.
  *
- * Las variables viven en escalas incompatibles (KG/HA en miles, DPC en
- * decenas), asi que todo se estandariza a **desvios respecto de la mediana en
- * unidades de IQR**: `(x - mediana) / IQR`. Con eso la caja de cada variable
- * ocupa por construccion [-0.5, +0.5] y lo que se compara —que es de lo que se
- * trata— es cuan lejos cae el valor enviado.
- *
- * Supuesto declarado: al tener IQR pero no Q1/Q3 por separado, la caja se
- * asume simetrica alrededor de la mediana.
+ * Supuesto: sin Q1/Q3 por separado, la caja se asume simetrica.
  */
 export function buildBaselineBox(features: readonly DriftPerFeature[]): Figure | null {
   const numeric = features.filter(
@@ -136,9 +126,8 @@ export function buildBaselineBox(features: readonly DriftPerFeature[]): Figure |
 /* ─────────────────────── 2. Distribucion del error ─────────────────────── */
 
 /**
- * Histograma de residuos (proyectado − real) con el cero y la media marcados.
- * Es la figura que muestra de un vistazo si el modelo esta **centrado** y si
- * tiene cola: dos cosas que el MAE promedia y esconde.
+ * Histograma de residuos (proyectado − real) con cero y media marcados: muestra
+ * si el modelo esta centrado y si tiene cola, dos cosas que el MAE esconde.
  */
 export function buildResidualHistogram(residuals: readonly number[]): Figure {
   const n = residuals.length;
@@ -205,12 +194,9 @@ export interface GroupedResiduals {
 }
 
 /**
- * Caja y bigotes del error por grupo (fundo, formato o variedad) con los
- * puntos individuales encima.
- *
- * Un promedio por fundo puede esconder que un solo fundo arrastra el error de
- * todos; la caja muestra la dispersion y los puntos muestran cuantas cosechas
- * la sostienen — que es la pregunta que sigue siempre a un promedio.
+ * Caja y bigotes del error por grupo (fundo, formato o variedad) con los puntos
+ * encima: un promedio esconde que un solo grupo arrastre al resto. La caja da la
+ * dispersion; los puntos, cuantas cosechas la sostienen.
  */
 export function buildResidualBox(groups: readonly GroupedResiduals[], groupLabel: string): Figure {
   const data = groups.map((group, index) => ({

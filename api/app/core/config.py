@@ -25,9 +25,8 @@ class Settings(BaseSettings):
     database_url: str
 
     cors_origins: Annotated[list[str], NoDecode] = [
-        # UI React servida por nginx (contenedor `ui-react`). En ese camino el
-        # navegador no cruza de origen — nginx proxya /api/* — pero se declara
-        # igual para quien apunte el front a la API directamente.
+        # UI React tras nginx: no cruza de origen, pero se declara por si alguien
+        # apunta el front a la API directamente.
         "http://localhost:3000",
         # Vite dev server (`npm run dev` en ui-react/).
         "http://localhost:5173",

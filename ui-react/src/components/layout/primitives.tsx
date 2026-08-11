@@ -1,14 +1,11 @@
 /**
- * Vocabulario visual de la aplicacion.
- *
- * Cada primitivo existe porque resuelve UN trabajo de lectura distinto; si dos
- * bloques dicen lo mismo con distinta caja, sobra uno. El orden de abajo es el
- * de jerarquia: veredicto (que decido) → metrica (cuanto) → riesgo (donde) →
+ * Vocabulario visual de la aplicacion. Cada primitivo resuelve UN trabajo de
+ * lectura distinto; si dos dicen lo mismo con distinta caja, sobra uno. Orden de
+ * jerarquia: veredicto (que decido) → metrica (cuanto) → riesgo (donde) →
  * detalle tecnico (por que) → estado del sistema (con que).
  *
- * Regla que atraviesa a todos: **el color es estado, no decoracion**. Una
- * tarjeta neutra es lo normal; una tenida significa algo y siempre viene
- * acompanada de icono + texto (nunca color solo).
+ * Regla transversal: el color es estado, no decoracion. Una tarjeta tenida
+ * significa algo y siempre lleva icono + texto (nunca color solo).
  */
 
 import type { ReactNode } from 'react';
@@ -66,9 +63,8 @@ export interface MetricProps {
 }
 
 /**
- * Stat tile. Contrato: label · value · delta? · foot?.
- * El valor usa figuras proporcionales a proposito (`tabular-nums` solo alinea
- * columnas; en una cifra grande suelta se ve floja).
+ * Stat tile. Contrato: label · value · delta? · foot?. Figuras proporcionales a
+ * proposito: `tabular-nums` alinea columnas, pero afea una cifra grande suelta.
  */
 export function Metric({ label, value, unit, foot, status = 'neutral', icon, delta }: MetricProps) {
   return (
@@ -181,9 +177,8 @@ export interface RiskItem {
 }
 
 /**
- * Ranking por magnitud con barra. Es un grafico, pero de una sola serie: una
- * barra por item, mismo color, extremo de dato redondeado. El color cambia solo
- * cuando la fila cruza un umbral de estado.
+ * Ranking por magnitud: una barra por item, mismo color, extremo redondeado. El
+ * color solo cambia cuando la fila cruza un umbral de estado.
  */
 export function RiskList({ items }: { items: readonly RiskItem[] }) {
   return (

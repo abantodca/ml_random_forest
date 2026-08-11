@@ -111,16 +111,14 @@ def extract(doc_lines: list[str]) -> tuple[dict[str, list[str]], list[int]]:
                 body.append(probe.rstrip("\n"))
                 close += 1
 
-            # En #3.4.5 los bloques HCL son "ejemplos de uso" que la guia marca
-            # explicitamente como NO pegables; solo los JSON de ahi son archivos reales.
+            # En #3.4.5 el HCL son ejemplos de uso, no pegables; solo el JSON es real.
             if in_reference_section and lang == "hcl":
                 dest = None
             else:
                 dest = resolve(doc_lines, i, cur_section_start, cur_module_dir, lang, body, quoted)
 
             if dest is None:
-                # Los bloques citados sin comentario-ruta son ilustraciones en prosa
-                # (fragmentos que ya viven completos en su seccion): no son un error.
+                # Citado sin comentario-ruta = ilustracion en prosa, no un error.
                 if not in_reference_section and not quoted:
                     unresolved.append(i + 1)
             else:
@@ -143,9 +141,8 @@ def resolve(
     body: list[str],
     quoted: bool,
 ) -> str | None:
-    # Bloques citados (dentro de `>`): solo se extraen si su PRIMERA linea es un
-    # comentario que declara la ruta. Asi entra rds_secret.tf y quedan fuera los
-    # fragmentos ilustrativos.
+    # Citados (dentro de `>`): solo si su primera linea declara la ruta en un
+    # comentario. Asi entra rds_secret.tf y quedan fuera los fragmentos ilustrativos.
     if quoted:
         if body:
             m = RE_COMMENT_PATH.match(body[0].strip())

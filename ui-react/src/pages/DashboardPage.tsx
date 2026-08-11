@@ -1,15 +1,10 @@
 /**
- * Portada ejecutiva.
+ * Portada ejecutiva, ordenada por "¿puedo planificar la cosecha con esto?".
+ * Cada afirmacion viene con la evidencia que la sostiene:
  *
- * La pregunta que trae un director no es "¿como esta el backend?" sino "¿puedo
- * planificar la cosecha con esto?". La pagina esta ordenada por esa pregunta y
- * cada afirmacion viene con la evidencia que la sostiene:
- *
- *   1. Veredicto — apto / con monitoreo / no apto, con LA cifra y la barra de
- *      bala que muestra contra que umbrales se juzga.
+ *   1. Veredicto — apto / con monitoreo / no apto, con la bala de umbrales.
  *   2. Que significa — desvio del plan, kg por jornada, direccion del riesgo.
- *   3. Sobre que evidencia — cosechas comparadas, o la validacion del
- *      entrenamiento cuando todavia no hay cosecha real cargada.
+ *   3. Sobre que evidencia — cosechas comparadas, o la validacion de entrenamiento.
  *   4. Donde esta el riesgo — variedades ordenadas por error.
  *   5. El rigor, subordinado — MAE/R²/MAPE/sesgo en el detalle tecnico.
  */

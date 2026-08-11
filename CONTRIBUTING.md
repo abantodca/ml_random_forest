@@ -14,6 +14,7 @@ pip install -r requirements.txt -r requirements-dev.txt
 pre-commit install                 # instala los git hooks (ruff + higiene)
 
 # Stack completo (postgres + mlflow + reports + api + ui-react + trainer)
+task setup                         # requisitos del host + .env + bucket S3 (idempotente)
 task build                         # build de imágenes + levanta todo
 task data:split                    # genera data/training/DB-HISTORICA.xlsx
 task train VARIETIES=POP TUNING=smoke   # sanity ~1 min

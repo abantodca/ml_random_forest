@@ -1,20 +1,13 @@
 /**
  * Tema compartido por todas las figuras de Plotly.
  *
- * Paleta y marcas siguen el metodo de visualizacion del proyecto:
- *
- * - **Series validadas.** `SERIE_1/2/3` pasaron el validador de paleta (modo
- *   claro, superficie #ffffff, todos los pares): peor par CVD ΔE 9.2 y vision
- *   normal 27.6. Tope de 3 series; la tercera queda por debajo de 3:1 de
- *   contraste, asi que solo se usa con leyenda + tabla equivalente.
- * - **Los colores de estado no son series.** Verde/ambar/rojo significan
- *   bueno/atencion/malo en la interfaz; usarlos para "la serie Real" haria que
- *   el verde mienta. Real va en la ranura 2 (naranja).
- * - **Par divergente** `SERIE_1 ↔ SERIE_NEG` (frio/calido) con cero neutro,
- *   para magnitudes con signo (errores por encima/por debajo).
- * - **Marcas finas y cromo recesivo**: lineas de 2px, marcadores >=8px con
- *   anillo de superficie, grilla hairline SOLIDA (nunca punteada), ejes sin
- *   linea propia.
+ * - `SERIE_1/2/3` pasaron el validador de paleta (peor par CVD ΔE 9.2). Tope de
+ *   3 series: la tercera baja de 3:1 de contraste, asi que solo se usa con
+ *   leyenda + tabla equivalente.
+ * - Los colores de estado (verde/ambar/rojo) NO son series: usarlos para "Real"
+ *   haria mentir al verde. Real va en la ranura 2 (naranja).
+ * - Par divergente `SERIE_1 ↔ SERIE_NEG` con cero neutro, para magnitudes con signo.
+ * - Marcas finas: lineas 2px, marcadores >=8px con anillo, grilla hairline SOLIDA.
  */
 
 import type { PlotlyLayout } from 'plotly.js-dist-min';

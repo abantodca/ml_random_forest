@@ -7,9 +7,16 @@ Lógica estable y testeable extraída del notebook `experiment_variety_anchor_ro
     Carga de datos       normalize_columns · load_variety_data · normalize_features · filter_outliers
     Distancias           mean_wasserstein(_arrays) · assign_to_anchors
     Validación robusta    cliffs_delta · validate_effect_size · apply_holm
-                          validate_mann_whitney · mann_whitney_holm · bootstrap_stability
-    Estructura global     silhouette_over_observations · tests 1-4 · run_all_validations
-    Resultado/Export     build_final_result · compute_group_summary · export_results
+                          validate_mann_whitney · mann_whitney_holm
+                          bootstrap_stability · summarize_stability
+    Estructura global     silhouette_over_observations · sweep_k_silhouette
+                          tests 1-4 · run_all_validations
+    Resultado/Export     build_final_result · compute_group_summary
+                          route_to_anchors_predictive · summarize_routing
+                          export_routing_artifacts
+
+La capa de presentación (paleta, gráficos, tablero HTML) vive aparte en
+`routing_viz.py`: este módulo no importa matplotlib.
 
 Decisión de diseño (estadística robusta): la asignación se valida por **tamaño de
 efecto** (Cliff's delta), no por p-valores, que saturan a n grande. Los 4 tests
@@ -19,10 +26,13 @@ solo en el silhouette sobre observaciones (evidencia no circular).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import yaml
 from scipy.stats import binom, kruskal, mannwhitneyu, wasserstein_distance
+from sklearn.cluster import KMeans
 from sklearn.ensemble import HistGradientBoostingRegressor, IsolationForest
 from sklearn.metrics import silhouette_samples, silhouette_score
 from sklearn.model_selection import KFold
@@ -44,9 +54,7 @@ EFFECT_MEDIUM = 0.474
 MIN_N_VALIDATE = 20
 
 
-# ══════════════════════════════════════════════════════════════════
-# CONFIGURACIÓN
-# ══════════════════════════════════════════════════════════════════
+# ── Configuración ──
 @dataclass
 class ExperimentConfig:
     """Configuración centralizada del experimento de agrupación."""
@@ -61,22 +69,12 @@ class ExperimentConfig:
         ]
     )
     anchor_varieties: list = field(
-        # FUENTE ÚNICA DE VERDAD del set de anclas: la consumen tanto el prior
-        # distribucional (§1-§5: Wasserstein/Cliff/bootstrap/silhouette) como la
-        # decisión predictiva (§7: MAPE OOS) → ambas capas describen el MISMO set.
-        #
-        # Nombres = hojas del Excel. "POP"/"BEAUTY" son SEKOYA POP / SEKOYA BEAUTY
-        # (las 2 variedades con más datos); con el nombre largo NO matcheaban la
-        # hoja y caían como no-anclas.
-        #
-        # Reconciliado 2026-06-26 al set predictivo (se autopredicen mejor que
-        # cualquier donante, MAPE OOS): entra KIRRA (auto-MAPE 6.3%); salen BELLA y
-        # ARANA (pasan a ruteadas, pero con n holgado y ganancia negativa →
-        # candidatas a re-promover; ver SUSTENTO_ESTADISTICO_RUTEO.md §7.4).
-        #
-        # Baja 2026-06-26: BILOXI deja de ser ancla (la variedad ya no se cultiva,
-        # no se justifica un modelo propio). Sus filas históricas se conservan y se
-        # rutean al ancla que mejor la pronostica → 10 anclas.
+        # Fuente única de verdad del set de anclas: la consumen el prior
+        # distribucional (#1-#5) y la decisión predictiva (#7, MAPE OOS).
+        # Nombres = hojas del Excel ("POP"/"BEAUTY" son SEKOYA POP / SEKOYA BEAUTY).
+        # Reconciliado 2026-06-26: entra KIRRA; salen BELLA y ARANA (ruteadas,
+        # candidatas a re-promover — ver SUSTENTO_ESTADISTICO_RUTEO.md #7.4) y
+        # BILOXI (ya no se cultiva) → 10 anclas.
         default_factory=lambda: [
             "POP",
             "BEAUTY",
@@ -89,6 +87,13 @@ class ExperimentConfig:
             "KIRRA",
             "ROSITA",
         ]
+    )
+    # Ruteo predictivo (#6): el target real y los predictores del modelo proxy.
+    # `predictors` NUNCA incluye el target — sería leakage; `features` sí lo
+    # incluye porque ahí se comparan distribuciones, no se predice.
+    target: str = "KGHORA"
+    predictors: list = field(
+        default_factory=lambda: ["KGHECT", "INDUSTRIAL", "DPC", "PesoBayaFIMPRO"]
     )
     excel_path: str = "../data/training/DB-HISTORICA.xlsx"
     output_dir: str = "../data"
@@ -154,12 +159,8 @@ def classify_viability(n_filas: int, thresholds: dict) -> dict:
     return VIABILITY_ZONES[3]
 
 
-# ══════════════════════════════════════════════════════════════════
-# CARGA DE DATOS
-# ══════════════════════════════════════════════════════════════════
-# Mapeo de columnas crudas del export histórico → esquema de features.
-# El Excel trae nombres crudos (a veces con espacios); el resto del pipeline
-# usa los nombres canónicos. El mapeo es idempotente.
+# ── Carga de datos ──
+# Nombres crudos del Excel (a veces con espacios) → canónicos. Idempotente.
 RAW_TO_FEATURE = {
     "KG/HA": "KGHECT",
     "%INDUS": "INDUSTRIAL",
@@ -252,9 +253,7 @@ def filter_outliers(
     return cleaned
 
 
-# ══════════════════════════════════════════════════════════════════
-# DISTANCIA DE WASSERSTEIN
-# ══════════════════════════════════════════════════════════════════
+# ── Distancia de Wasserstein ──
 def mean_wasserstein_arrays(a: np.ndarray, b: np.ndarray) -> float:
     """Wasserstein-1 promedio por columna entre dos arrays (n×f) y (m×f)."""
     if a.shape[1] == 0:
@@ -272,8 +271,7 @@ def mean_wasserstein(data_a: pd.DataFrame, data_b: pd.DataFrame, features: list)
     return float(np.mean(dists)) if dists else np.inf
 
 
-# Submuestreo para que el cálculo de Cliff's delta (O(n·m)) sea viable con
-# variedades grandes. Estima bien la distribución y es determinista (seed fijo).
+# Submuestreo: Cliff's delta es O(n·m). Determinista (seed fijo).
 _CLIFF_CAP = 400
 
 
@@ -310,24 +308,27 @@ def assign_to_anchors(
     y se juzga por otra. `by="wasserstein"`: métrica original (solo distribución).
     La columna `distancia_wass` siempre reporta el Wasserstein al ancla elegida.
     """
+    candidates = [a for a in anchors if a in scaled_data]
+
+    def _wasserstein_to(variety: str, anchor: str) -> float:
+        return mean_wasserstein(scaled_data[variety], scaled_data[anchor], features)
+
+    def _rank_anchors(variety: str) -> list:
+        """Ordena las anclas candidatas por el criterio elegido (Wasserstein desempata)."""
+        X_var = _subsample(scaled_data[variety][features].values)
+
+        def _effect(anchor: str) -> float:
+            return max_cliff_arrays(X_var, _subsample(scaled_data[anchor][features].values))
+
+        if by == "effect":
+            return sorted(candidates, key=lambda a: (_effect(a), _wasserstein_to(variety, a)))
+        return sorted(candidates, key=lambda a: _wasserstein_to(variety, a))
+
     rows = []
     for variety in sorted(non_anchors):
         if variety not in scaled_data:
             continue
-        cand = [a for a in anchors if a in scaled_data]
-        X_var = _subsample(scaled_data[variety][features].values)
-
-        def _wass(a):
-            return mean_wasserstein(scaled_data[variety], scaled_data[a], features)
-
-        def _eff(a):
-            return max_cliff_arrays(X_var, _subsample(scaled_data[a][features].values))
-
-        if by == "effect":
-            ranked = sorted(cand, key=lambda a: (_eff(a), _wass(a)))
-        else:
-            ranked = sorted(cand, key=_wass)
-
+        ranked = _rank_anchors(variety)
         best = ranked[0]
         second = ranked[1] if len(ranked) > 1 else "-"
         rows.append(
@@ -335,17 +336,17 @@ def assign_to_anchors(
                 "variedad": variety,
                 "n_filas": len(all_data[variety]),
                 "ancla_asignada": best,
-                "distancia_wass": round(_wass(best), 4),
+                "distancia_wass": round(_wasserstein_to(variety, best), 4),
                 "segunda_opcion": second,
-                "dist_segunda": round(_wass(second), 4) if second != "-" else np.inf,
+                "dist_segunda": (
+                    round(_wasserstein_to(variety, second), 4) if second != "-" else np.inf
+                ),
             }
         )
     return pd.DataFrame(rows).sort_values("ancla_asignada")
 
 
-# ══════════════════════════════════════════════════════════════════
-# CORRECCIÓN DE COMPARACIONES MÚLTIPLES (Holm-Bonferroni)
-# ══════════════════════════════════════════════════════════════════
+# ── Comparaciones múltiples (Holm-Bonferroni) ──
 def apply_holm(pvals: np.ndarray, alpha: float) -> np.ndarray:
     """Holm-Bonferroni step-down. Usa statsmodels si está; si no, fallback manual."""
     if _HAS_STATSMODELS:
@@ -362,9 +363,7 @@ def apply_holm(pvals: np.ndarray, alpha: float) -> np.ndarray:
     return rejected
 
 
-# ══════════════════════════════════════════════════════════════════
-# VALIDACIÓN MANN-WHITNEY U (informativa)
-# ══════════════════════════════════════════════════════════════════
+# ── Validación Mann-Whitney U (informativa) ──
 def validate_mann_whitney(
     assignment_df: pd.DataFrame, all_data: dict, features: list, alpha: float = 0.05
 ) -> pd.DataFrame:
@@ -464,9 +463,7 @@ def mann_whitney_holm(
     return pd.DataFrame(rows), threshold
 
 
-# ══════════════════════════════════════════════════════════════════
-# VALIDACIÓN ROBUSTA POR TAMAÑO DE EFECTO (decide la asignación)
-# ══════════════════════════════════════════════════════════════════
+# ── Validación robusta por tamaño de efecto (decide la asignación) ──
 def cliffs_delta(a: np.ndarray, b: np.ndarray) -> float:
     """Cliff's delta: tamaño de efecto no-paramétrico en [-1, 1].
 
@@ -581,9 +578,24 @@ def bootstrap_stability(
     return df.assign(p_null_holm=pvals, boot_significant=apply_holm(np.array(pvals), alpha))
 
 
-# ══════════════════════════════════════════════════════════════════
-# ESTRUCTURA GLOBAL (silhouette honesto + 4 tests informativos)
-# ══════════════════════════════════════════════════════════════════
+# Cortes de lectura de `stability_pct` (ver #5.1): robusta / intermedia / frágil.
+STABILITY_ROBUST = 90.0
+STABILITY_FRAGILE = 60.0
+
+
+def summarize_stability(stability_df: pd.DataFrame) -> dict:
+    """Conteos de lectura del bootstrap: robustas, intermedias, frágiles y Holm-sig."""
+    pct = stability_df["stability_pct"]
+    return {
+        "n_total": len(stability_df),
+        "n_robust": int((pct >= STABILITY_ROBUST).sum()),
+        "n_mid": int(((pct >= STABILITY_FRAGILE) & (pct < STABILITY_ROBUST)).sum()),
+        "n_fragile": int((pct < STABILITY_FRAGILE).sum()),
+        "n_significant": int(stability_df["boot_significant"].sum()),
+    }
+
+
+# ── Estructura global (silhouette honesto + 4 tests informativos) ──
 def silhouette_over_observations(
     scaled_data: dict, anchor_of: dict, features: list
 ) -> tuple[float, np.ndarray, np.ndarray]:
@@ -601,6 +613,73 @@ def silhouette_over_observations(
         float(silhouette_score(X, y, metric="euclidean")) if len(set(labels)) > 1 else float("nan")
     )
     return score, X, y
+
+
+@dataclass(frozen=True)
+class KSweepResult:
+    """Barrido de k por silhouette: ¿el número de anclas coincide con la estructura?"""
+
+    k_range: list[int]
+    silhouettes: list[float]
+    k_current: int
+    n_observations: int
+
+    @property
+    def best_k(self) -> int:
+        """k con mayor silhouette según KMeans libre."""
+        return self.k_range[int(np.argmax(self.silhouettes))]
+
+    @property
+    def best_silhouette(self) -> float:
+        return float(np.max(self.silhouettes))
+
+    @property
+    def silhouette_at_current(self) -> float:
+        """Silhouette en el k actual; NaN si queda fuera del rango barrido."""
+        if self.k_current not in self.k_range:
+            return float("nan")
+        return float(self.silhouettes[self.k_range.index(self.k_current)])
+
+    @property
+    def verdict(self) -> str:
+        """Lectura del barrido: k actual OK, anclas redundantes o heterogeneidad no cubierta."""
+        delta = self.best_k - self.k_current
+        if abs(delta) <= 1:
+            return "✓ k actual coincide con el óptimo (±1)"
+        if delta < 0:
+            return f"⚠ Posible redundancia: óptimo k={self.best_k} < actual k={self.k_current}"
+        return f"⚠ Heterogeneidad no cubierta: óptimo k={self.best_k} > actual k={self.k_current}"
+
+
+def sweep_k_silhouette(
+    scaled_data: dict,
+    features: list,
+    *,
+    k_min: int,
+    k_max: int,
+    k_current: int,
+    random_state: int = RANDOM_STATE,
+    n_init: int = 10,
+) -> KSweepResult:
+    """Silhouette de KMeans libre para k = `k_min`..`k_max` sobre todas las obs.
+
+    Contrasta la estructura que encuentra KMeans por su cuenta contra el k que
+    imponen las anclas actuales. Si el óptimo cae muy por debajo, las 'anclas'
+    sobre-particionan un continuo (que es justo lo que pasa con esta data).
+    """
+    X = np.vstack([df[features].values for df in scaled_data.values()])
+    k_range = list(range(k_min, k_max + 1))
+    silhouettes = [
+        float(
+            silhouette_score(
+                X,
+                KMeans(n_clusters=k, n_init=n_init, random_state=random_state).fit_predict(X),
+                metric="euclidean",
+            )
+        )
+        for k in k_range
+    ]
+    return KSweepResult(k_range, silhouettes, k_current, len(X))
 
 
 def compute_variety_centroids(
@@ -780,9 +859,7 @@ def run_all_validations(
     return tests
 
 
-# ══════════════════════════════════════════════════════════════════
-# RESULTADO FINAL + EXPORTACIÓN
-# ══════════════════════════════════════════════════════════════════
+# ── Resultado final + exportación ──
 def build_final_result(
     anchors: list,
     assignment_df: pd.DataFrame,
@@ -825,9 +902,7 @@ def compute_group_summary(anchors: list, assignment_df: pd.DataFrame, all_data: 
     return pd.DataFrame(rows).sort_values("total", ascending=False)
 
 
-# ══════════════════════════════════════════════════════════════════
-# RUTEO PREDICTIVO (la decisión accionable — transferencia, no clustering)
-# ══════════════════════════════════════════════════════════════════
+# ── Ruteo predictivo (la decisión accionable — transferencia, no clustering) ──
 def route_to_anchors_predictive(
     all_data: dict,
     anchors: list,
@@ -903,3 +978,67 @@ def route_to_anchors_predictive(
                      "mape_oos": mape_oos, "mape_propio": own, "ganancia": ganancia,
                      "ratio": ratio, "decision": decision})
     return pd.DataFrame(rows).sort_values(["decision", "mape_oos"]), baseline
+
+
+# Decisiones que se consideran accionables sin revisión manual.
+RELIABLE_DECISIONS = ("ancla", "bueno", "aceptable")
+
+
+def summarize_routing(routing_df: pd.DataFrame) -> dict:
+    """KPIs del ruteo: cuántas anclas, cuántas ruteadas y cuánto se gana al heredar."""
+    is_anchor = routing_df["decision"] == "ancla"
+    routed = routing_df[~is_anchor]
+    return {
+        "n_total": len(routing_df),
+        "n_anchor": int(is_anchor.sum()),
+        "n_routed": len(routed),
+        "n_reliable": int(routing_df["decision"].isin(RELIABLE_DECISIONS).sum()),
+        "n_review": int((routing_df["decision"] == "revisar").sum()),
+        "mean_gain": float(routed["ganancia"].mean()),
+    }
+
+
+def export_routing_artifacts(
+    routing_df: pd.DataFrame,
+    anchors: list,
+    output_dir: str | Path,
+    *,
+    html: str | None = None,
+) -> list[Path]:
+    """Escribe los artefactos accionables del ruteo y devuelve las rutas creadas.
+
+    - `decision_table.csv` / `.html`      → tablero completo (lectura humana).
+    - `variety_predictive_routing.csv`    → resumen variedad → ancla.
+    - `variety_predictive_routing.yaml`   → el mapping que consume el pipeline.
+    """
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written = []
+
+    table_csv = out_dir / "decision_table.csv"
+    routing_df.round(2).to_csv(table_csv, index=False)
+    written.append(table_csv)
+
+    routing_csv = out_dir / "variety_predictive_routing.csv"
+    routing_df[["variedad", "entrena_con", "decision", "mape_oos", "ganancia"]].round(2).to_csv(
+        routing_csv, index=False
+    )
+    written.append(routing_csv)
+
+    routing_yaml = out_dir / "variety_predictive_routing.yaml"
+    mapping = dict(zip(routing_df["variedad"], routing_df["entrena_con"], strict=True))
+    with routing_yaml.open("w", encoding="utf-8") as fh:
+        yaml.safe_dump(
+            {"anchors": list(anchors), "routing": mapping},
+            fh,
+            allow_unicode=True,
+            sort_keys=False,
+        )
+    written.append(routing_yaml)
+
+    if html is not None:
+        table_html = out_dir / "decision_table.html"
+        table_html.write_text(html, encoding="utf-8")
+        written.append(table_html)
+
+    return written

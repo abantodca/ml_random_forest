@@ -6887,19 +6887,36 @@ delete_oidc() {
 
 #### 4.1.8 Root `Taskfile.yml` — `includes` + atajos high-level
 
-Editar la raiz para:
+**Punto de partida: el `Taskfile.yml` committeado, que es 100% local** — ver
+[`01-local.md` #4.6.1](01-local.md). No menciona AWS por ningun lado: no trae
+`includes:`, ni `SUFFIX`, ni `data:upload`, ni comentarios que anticipen este
+tramo. Esta seccion **le agrega** una capa encima; nada se borra salvo las dos
+claves marcadas como REEMPLAZA abajo.
 
-1. Declarar el bloque `includes:` con los 4 namespaces AWS (`infra`, `ecr`, `batch`, `ops`) **mas** `local:`. OJO: el Taskfile raiz del Tramo I (#4.6.1) NO trae `includes:` — corre sin pegar nada; si ya pegaste `tasks/local.yml` (#4.6.2) tendras solo el `local:` y aca le sumas los otros cuatro. El bloque va entre `dotenv:` y `env:`, y **todos** los `tasks/*.yml` que declares tienen que existir en disco antes (go-task los resuelve antes de despachar).
-2. Mantener las vars compartidas (`PROJECT`, `REGION`) — **quitar** `SUFFIX` del top-level (se vuelve lazy, ver callout).
-3. Definir los atajos high-level (`deploy`, `smoke`, `wake`, `sleep`, `status`, `teardown`, `rebuild`, `destroy`, `nuke`) — encadenan tasks de los namespaces.
-4. Expandir el `default` de Tramo I sección 4.6 con las secciones AWS (Bootstrap / Primer stand-up EN ORDEN / Operacion dia-2 / Teardown-Recovery-Destroy) — para que `task` (sin args) sea el menu unico de entrada local + AWS, mostrando la secuencia numerada 0→7 del stand-up (mapa del camino 4.1.10).
+Delta exacto sobre ese archivo:
 
-> **SUFFIX lazy (no top-level)** — la version Tramo I tenia `SUFFIX` en `vars:`
-> raiz. Si se mantuviera asi, Task evaluaria `bash scripts/aws-suffix.sh` al
-> **cargar** el Taskfile (incluso para `task` solo o `task --list`), lo que
-> exige credenciales AWS configuradas y agrega latencia a cada invocacion.
-> Solo `destroy` y `nuke` lo necesitan → se computa **por-tarea** (lazy) en
-> esos dos bloques. Mismo patron que `tasks/local.yml` sección 4.6 documenta.
+| | Accion | Que |
+|---|---|---|
+| 1 | **AGREGA** | El bloque `includes:` con los 4 namespaces AWS (`infra`, `ecr`, `batch`, `ops`) **mas** `local:`. Va entre `dotenv:` y `env:`. Si ya pegaste `tasks/local.yml` (#4.6.2) vas a tener solo el `local:` y aca le sumas los otros cuatro. **Todos** los `tasks/*.yml` que declares tienen que existir en disco antes (go-task resuelve `includes:` antes de despachar; ver 4.1.9). |
+| 2 | **CONSERVA** | Las vars compartidas (`PROJECT`, `REGION`, `HOST_UID`, `HOST_GID`, `DC_PY`) y el bloque `env:` tal cual. `SUFFIX` **no** se agrega al top-level (se computa lazy, ver callout). |
+| 3 | **AGREGA** | Los atajos high-level (`deploy`, `smoke`, `wake`, `sleep`, `teardown`, `rebuild`, `destroy`, `nuke`) — encadenan tasks de los namespaces. |
+| 4 | **AGREGA** | La task `data:upload` (4.1.8.2): sube el Excel acumulado a S3 para que el hydrate del trainer corra local igual que en Batch. Es paridad con produccion, por eso no vive en el Taskfile local. |
+| 5 | **REEMPLAZA** | `status`. La local (`docker compose ps` + URLs) y la de este tramo (outputs de Terraform + estado del cluster + URLs del ALB) son **la misma clave YAML**: pega la de aca y **borra la local**, o el Taskfile no parsea (`duplicate key`). |
+| 6 | **REEMPLAZA** | `default`. El menu local se expande con las cuatro secciones AWS (Bootstrap / Primer stand-up EN ORDEN / Operacion dia-2 / Teardown-Recovery-Destroy), para que `task` sin args sea el menu unico local + AWS con la secuencia numerada 0→7 del stand-up (mapa del camino 4.1.10). El bloque de 4.1.8.1 ya trae las secciones locales portadas: no lo dejes sin ellas. |
+
+Todo lo demas del Taskfile local (`setup`, `build`, `up`, `data:split`, `eda`,
+`train`, `urls`, `down`, `lint`, `mlflow:reconcile` y las internas
+`_up`/`_ensure_dirs`/`_print_urls`) **queda intacto**: el ciclo local sigue
+funcionando igual despues de este paso.
+
+> **SUFFIX lazy (no top-level)** — el sufijo de Account ID que nombra buckets y
+> repos ECR **no** va como var `sh:` en el `vars:` raiz. Task evalua TODAS las
+> vars `sh:` al **cargar** el Taskfile —en cada invocacion, incluso `task` solo
+> o `task --list`—, lo que dispararia `aws sts get-caller-identity` siempre:
+> exige credenciales configuradas y agrega latencia hasta para listar tasks.
+> Solo `destroy` y `nuke` lo necesitan → se computa **por-tarea** (lazy) dentro
+> de sus `cmds:`. Mismo patron que documenta `tasks/local.yml` en
+> [`01-local.md` #4.6.2](01-local.md).
 
 ```yaml
 version: "3"
@@ -6941,8 +6958,10 @@ vars:
   DC_PY: docker compose run --rm --no-deps --user "{{.HOST_UID}}:{{.HOST_GID}}" -e MPLCONFIGDIR=/tmp --entrypoint python trainer
 
 # NOTA: abajo van SOLO las tasks que agrega el Tramo II. Las locales de #4.6.1
-# (build, up, data:split, data:upload, eda, train, down, lint, mlflow:reconcile,
-# default y las internas _up/_ensure_dirs/_print_urls) se mantienen tal cual.
+# (setup, build, up, data:split, eda, train, urls, down, lint, mlflow:reconcile
+# y las internas _up/_ensure_dirs/_print_urls) se mantienen TAL CUAL.
+# Las dos excepciones: `status` y `default` son la misma clave YAML que las
+# locales -> al pegar las de aca, BORRA las locales o el Taskfile no parsea.
 tasks:
 
   deploy:
@@ -7124,6 +7143,39 @@ El `default` de Tramo I sección 4.6 lista solo el pipeline local. En Tramo II s
 ```
 
 > **Por qué cuatro secciones AWS y no una** — separa por ciclo de vida (bootstrap / primer stand-up / operación día-2 / destroy) para mostrar el **orden temporal**, no un listado plano. "Primer stand-up" embebe la secuencia 0→7 del mapa del camino (#4.1.10), así quien corre `task` ve qué ejecutar y en qué orden. "Teardown / Recovery / Destroy" agrupa los 4 comandos de ciclo de vida (los labels `DESTRUCTIVO` van por línea — rebuild **no** lo es).
+
+##### 4.1.8.2 `data:upload` — paridad del hydrate con Batch
+
+En AWS Batch el trainer no ve tu disco: `main.py::_hydrate_data_from_s3` baja el
+Excel acumulado desde `s3://$S3_DATA_BUCKET/$S3_DATA_KEY` al arrancar
+(contrato `s3_hydrate`, [`01-local.md` #4.13](01-local.md)). Esta task sube ese
+Excel para que el mismo camino funcione desde la laptop — útil para reproducir
+un fallo de Batch localmente antes de encolar un job.
+
+**Por qué no está en el Taskfile local**: en local `train` lee `./data` por
+bind-mount y el hydrate está apagado (sin `S3_DATA_BUCKET` en `.env`), así que
+la task no haría nada. Es código de paridad con producción, y por eso se pega
+acá. Va junto a `data:split`, para que `task --list` las muestre agrupadas.
+
+```yaml
+  data:upload:
+    desc: "Sube el Excel acumulado a s3://$S3_DATA_BUCKET/$S3_DATA_KEY. Habilita el hydrate S3 en local, igual que en Batch."
+    cmds:
+      # main.py::_hydrate_data_from_s3 baja este Excel al boot solo si
+      # S3_DATA_BUCKET+S3_DATA_KEY estan en .env; sin el objeto en S3 -> 404.
+      - |
+        : "${S3_DATA_BUCKET:?S3_DATA_BUCKET no esta en .env -> hydrate S3 desactivado; nada que subir (train leeria ./data)}"
+        KEY="${S3_DATA_KEY:-BD_HISTORICO_ACUMULADO.xlsx}"
+        if [ ! -f data/BD_HISTORICO_ACUMULADO.xlsx ]; then
+          echo "ERROR: data/BD_HISTORICO_ACUMULADO.xlsx no existe localmente."
+          exit 1
+        fi
+        aws s3 cp data/BD_HISTORICO_ACUMULADO.xlsx "s3://${S3_DATA_BUCKET}/${KEY}" --region "{{.REGION}}"
+```
+
+> El bucket `data` lo crea `task local:ensure-buckets` ([`01-local.md` #4.6.2](01-local.md))
+> en la cuenta sandbox, y el módulo `storage` de Terraform en la productiva.
+> `task setup` **no** lo crea: en local solo hace falta el de artifacts.
 
 #### 4.1.9 Verificacion
 
