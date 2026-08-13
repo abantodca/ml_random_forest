@@ -131,6 +131,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def apply_shadow_temporal_policy(
+    args: argparse.Namespace,
+    varieties: list[str],
+    models: list[str],
+    logger,
+) -> list[str] | None:
+    """Politica del modo `--shadow-temporal-window`: solo variedades con
+    evidencia, tuning no-smoke, backend fijo lgb y registro bloqueado.
+
+    Devuelve los backends a entrenar, o None si la corrida debe abortar (el
+    motivo ya quedo logueado).
+    """
+    from src.variety_config import shadow_temporal_varieties
+
+    approved = shadow_temporal_varieties()
+    unsupported = sorted(set(varieties) - approved)
+    if unsupported:
+        logger.error(
+            "Shadow temporal rechazado para variedades sin evidencia: "
+            f"{unsupported}. Aprobadas: {sorted(approved)}"
+        )
+        return None
+    if args.tuning == "smoke":
+        logger.error(
+            "Shadow temporal requiere --tuning dev|prod|prod_xl; "
+            "smoke no aporta evidencia suficiente."
+        )
+        return None
+
+    args.register_model = False
+    args.registry_stage = "None"
+    logger.warning(
+        "MODO SHADOW TEMPORAL | backend=lgb | ventana=365 dias | "
+        "registro/promocion bloqueados hasta recibir etiquetas futuras."
+    )
+    return ["lgb"]
+
+
 def resolve_settings(args: argparse.Namespace) -> dict[str, int | bool | str]:
     """Aplica overrides CLI sobre el tuning profile base."""
     base = dict(TUNING_PROFILES[args.tuning])

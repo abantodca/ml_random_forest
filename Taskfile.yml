@@ -76,7 +76,7 @@ tasks:
 
           ── VER COMO VA ──────────────────────────────────────────────────────────
             task status   que servicio corre + URLs + como leer los logs
-            task urls     solo las URLs (UI, API, MLflow, reports)
+            task urls     solo las URLs (UI, API, MLflow)
             task --list   catalogo completo de tareas
 
         EOF
@@ -148,14 +148,14 @@ tasks:
     cmds:
       - task: _ensure_dirs
       - docker compose build trainer api ui-react
-      - docker compose up -d postgres mlflow reports api ui-react
+      - docker compose up -d postgres mlflow api ui-react
       - task: _print_urls
 
   up:
-    desc: "Levanta el stack local completo (db + mlflow + reports + api + ui-react) sin rebuild"
+    desc: "Levanta el stack local completo (db + mlflow + api + ui-react) sin rebuild"
     cmds:
       - task: _ensure_dirs
-      - docker compose up -d postgres mlflow reports api ui-react
+      - docker compose up -d postgres mlflow api ui-react
       - task: _print_urls
 
   mlflow:reconcile:
@@ -246,7 +246,7 @@ tasks:
         EOF
 
   urls:
-    desc: "Imprime las URLs locales (UI, API, MLflow, reports)"
+    desc: "Imprime las URLs locales (UI, API, MLflow)"
     silent: true
     cmds:
       - task: _print_urls
@@ -255,7 +255,7 @@ tasks:
     internal: true
     cmds:
       - task: _ensure_dirs
-      - docker compose up -d postgres mlflow reports
+      - docker compose up -d postgres mlflow
       - task: _print_urls
 
   _ensure_dirs:
@@ -277,10 +277,11 @@ tasks:
            API (Swagger)              http://localhost:8000/docs
            MLflow runs                http://localhost:5000
            MLflow Model Registry      http://localhost:5000/#/models
-           Reports (campeon HTML)     http://localhost:8080/reports/
-           Artifacts                  http://localhost:8080/artifacts/
            S3 backend                 s3://${S3_MLFLOW_BUCKET}/
         ────────────────────────────────────────────────────────────────────
+         Reportes: el campeon se ve en la UI (Reporte por variedad) y los
+         HTML quedan en ./reports/ (abri reports/index.html con el navegador)
+         y como artifacts del run en MLflow.
          Nota: en local NO hay :80 (eso es el ALB de produccion). Cada
          servicio expone su propio puerto. Entrena con: task train VARIETIES=POP TUNING=smoke
         ════════════════════════════════════════════════════════════════════

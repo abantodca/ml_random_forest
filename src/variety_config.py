@@ -1,4 +1,5 @@
-"""Configuracion POR VARIEDAD (P0.2 del plan docs/PLAN_REFACTOR_2026-06-12.md).
+"""Configuracion POR VARIEDAD (P0.2 del plan de refactor 2026-06-12, retirado
+del arbol: `git show c289abd^:docs/PLAN_REFACTOR_2026-06-12.md`).
 
 Problema que resuelve: `config.py` es global y varios umbrales son en
 realidad conocimiento de POP (meses de temporada alta, umbral KNN validado

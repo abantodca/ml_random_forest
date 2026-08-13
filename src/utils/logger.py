@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 from datetime import datetime
@@ -16,6 +17,21 @@ _FORMAT = (
 )
 
 _BUSINESS_AUDIT_FILE = LOGS_DIR / "business_audit.jsonl"
+
+
+def json_scalar(value: Any) -> Any:
+    """Escalar JSON-serializable SIN perder el tipo (numpy -> nativo).
+
+    Serializar los best_params con `float(v)` convertia bools e ints en
+    1.0/6.0; `mlflow_reconcile.py` los reescribia asi al Registry y el
+    warm-start terminaba sembrando 'extra_trees'='1.0' (trial abortado).
+    """
+    if hasattr(value, "item"):  # escalar numpy -> nativo
+        with contextlib.suppress(Exception):
+            value = value.item()
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    return str(value)
 
 
 class PrefixAdapter(logging.LoggerAdapter):
@@ -148,9 +164,7 @@ def log_business_audit(
         },
         "metrics_kg_jr_oof": {k: float(v) for k, v in moof.items()},
         "metrics_kg_jr_insample": {k: float(v) for k, v in mins.items()},
-        "best_params": {
-            k: (float(v) if isinstance(v, (int, float)) else str(v)) for k, v in best_params.items()
-        },
+        "best_params": {k: json_scalar(v) for k, v in best_params.items()},
     }
 
     _BUSINESS_AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)

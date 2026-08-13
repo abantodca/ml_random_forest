@@ -65,12 +65,10 @@ Taskfile.yml
 Taskfile.*.yml
 docker-compose.yml
 docker-compose.*.yml
-# Excluye el contenido de docker/ (mlflow/, nginx-reports.conf: solo host/compose)
-# salvo docker/reports/, cuyo Dockerfile hace COPY de nginx.conf + entrypoint.sh
-# desde el build context. Glob `docker/*` + re-inclusion: el padre docker/ queda
-# "caminable", requisito para que BuildKit pueda re-incluir el subdirectorio.
+# Excluye el contenido de docker/ (mlflow/, postgres/: solo host/compose; sus
+# Dockerfiles se construyen con el contexto del repo pero no los necesita la
+# imagen del trainer/api).
 docker/*
-!docker/reports
 Dockerfile
 .dockerignore
 

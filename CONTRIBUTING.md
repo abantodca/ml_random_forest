@@ -1,10 +1,13 @@
 # Contribuir a ml_training
 
-Guía de onboarding para desarrolladores. El **qué/por qué** del ML vive en
-`README.md`; las **invariantes** en `CLAUDE.md`; el **runbook AWS** en
-`docs/01-local.md` y `docs/02-produccion-aws.md`; la **vista visual** en
-`docs/03-arquitectura.md`; las decisiones ratificadas en `docs/adr/`. Esta guía es
-el **cómo trabajar** en el repo.
+> **Empezá por acá si vas a escribir código.** Corré el #1 una vez, seguí el ciclo del #2 en cada
+> cambio, y **si tu PR es estructural, pasá el checklist del #5 antes de abrirlo** — romper uno de
+> esos invariantes invalida modelos en producción.
+
+**Dónde está lo demás**: el qué/por qué del ML en [`README.md`](README.md) · los invariantes en
+[`CLAUDE.md`](CLAUDE.md) · los runbooks en [`docs/01-local.md`](docs/01-local.md) y
+[`docs/02-produccion-aws.md`](docs/02-produccion-aws.md) · los diagramas en
+[`docs/03-arquitectura.md`](docs/03-arquitectura.md) · las decisiones en [`docs/adr/`](docs/adr/).
 
 ## 1. Setup local (una vez)
 
@@ -13,14 +16,15 @@ el **cómo trabajar** en el repo.
 pip install -r requirements.txt -r requirements-dev.txt
 pre-commit install                 # instala los git hooks (ruff + higiene)
 
-# Stack completo (postgres + mlflow + reports + api + ui-react + trainer)
+# Stack completo (postgres + mlflow + api + ui-react + trainer)
 task setup                         # requisitos del host + .env + bucket S3 (idempotente)
 task build                         # build de imágenes + levanta todo
 task data:split                    # genera data/training/DB-HISTORICA.xlsx
 task train VARIETIES=POP TUNING=smoke   # sanity ~1 min
 ```
 
-URLs: UI `:3000` · API `:8000/docs` · MLflow `:5000` · reports `:8080`.
+URLs: UI `:3000` · API `:8000/docs` · MLflow `:5000`. Los reportes HTML se ven en la
+UI o en los artifacts del run en MLflow (no hay servidor estático: ADR-006).
 `task` (sin args) lista el menú; `task --list` muestra todo.
 
 ## 2. Ciclo de trabajo
@@ -29,7 +33,7 @@ URLs: UI `:3000` · API `:8000/docs` · MLflow `:5000` · reports `:8080`.
 2. Edita. Los hooks de `pre-commit` formatean/lint en cada commit.
 3. **Lint** manual: `task lint` (== `ruff check …`). Formato: `ruff format .`.
 4. Cambios estructurales: validar con el stack (`task build` → `task train …` → revisar
-   UI/API/reports). No hay suite de tests committeada (ADR-008): se pega desde la guía
+   UI/API/MLflow). No hay suite de tests committeada (ADR-008): se pega desde la guía
    cuando se necesita.
 5. **Commit** en español, `tipo(scope): resumen` (ver #4).
 
@@ -53,8 +57,8 @@ explica el **porqué**, no el qué. Ejemplos reales del historial:
 
 ## 5. ⚠️ Checklist de invariantes (antes de un PR estructural)
 
-Romper uno de estos invalida modelos en producción o despliegues. Detalle en
-`CLAUDE.md` #1–#10.
+**Marcá los 10 antes de abrir el PR.** Romper uno invalida modelos en producción o el despliegue, y
+el error aparece lejos de la causa. Detalle en `CLAUDE.md` #1–#10.
 
 - [ ] **No vendoricé lógica ML fuera de `src/`** — es la única fuente de verdad;
       la API la `COPY`a desde la raíz (#1).
@@ -91,11 +95,11 @@ Romper uno de estos invalida modelos en producción o despliegues. Detalle en
 
 | Archivo | Lo usa |
 |---|---|
-| `prepare_data.py`, `s3_sync.py` | `main.py` (import directo) — y `task data:split` |
+| `prepare_data.py` | `task data:split` |
 | `mlflow_reconcile.py` | el servicio `mlflow-init` de `docker-compose.yml` |
 | `aws-suffix.sh`, `ensure-s3-bucket.sh` | `task setup` |
 | `metadata.sh` | `task train` (tags de trazabilidad del run) |
-| `extract_infra_from_docs.py` | el job de CI que valida `infra/` contra la guía (#3.11) |
+| `extract_infra_from_docs.py` | `task infra:validate-docs` (`02-produccion-aws.md` #4.1.3) y el job de CI que valida el HCL de la guía (#6.3) |
 | `prod.env`, `ensure-env.sh` | solo Tramo II: `source scripts/prod.env` antes de operar AWS |
 
 El árbol detallado y el flujo del pipeline: `README.md`, secciones "Mapa de la

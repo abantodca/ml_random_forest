@@ -26,6 +26,9 @@ Decisiones de ROBUSTEZ y SEGURIDAD (lo que lo hace seguro):
     nunca queda fuera de rango (VENTURA d8/l54 -> d7/l40, etc.).
   - Filtra a claves del search space (descarta metadata: git commit, sha,
     n_rows, perfil de tuning...).
+  - Normaliza cada valor contra la distribucion vigente de su clave (MLflow
+    devuelve strings, y un campeon reconciliado guardo los bools como '1.0';
+    sembrar eso tal cual aborta el trial de la siembra, ver _coerce_space).
   - Toggle por env `WARM_START_FROM_REGISTRY` (default ON) para apagarlo sin
     rebuild si hiciera falta.
 """
@@ -64,6 +67,75 @@ def _coerce(value: str) -> object:
         return float(value)
     except ValueError:
         return value
+
+
+_NO_MATCH = object()
+
+
+def _space_distributions(model_type: str) -> dict:
+    """`{param: distribucion}` del search space vigente, sondeando el propio
+    `suggest_full_params` (asi los tipos nunca se desincronizan del espacio)."""
+    import optuna
+
+    from src.step_04_train.search_spaces import suggest_full_params
+
+    verbosity = optuna.logging.get_verbosity()
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    try:
+        trial = optuna.create_study().ask()
+        suggest_full_params(trial, model_type)
+        return dict(trial.distributions)
+    finally:
+        optuna.logging.set_verbosity(verbosity)
+
+
+def _match_choice(choices: tuple, raw: str, value: object) -> object:
+    """La opcion categorica del param, por texto ('percentile') o por valor
+    (un campeon reconciliado guardo `float(True)`='1.0'). Sin match: _NO_MATCH."""
+    for choice in choices:
+        if str(choice) == raw:
+            return choice
+    if isinstance(value, (bool, int, float)):
+        for choice in choices:
+            if isinstance(choice, (bool, int, float)) and choice == value:
+                return choice
+    return _NO_MATCH
+
+
+def _coerce_space(space: dict[str, str], model_type: str) -> dict[str, object]:
+    """Params del Registry (strings) -> tipos del search space vigente.
+
+    `_coerce` sola no distingue un '1.0' bool de un float, y Optuna devuelve la
+    categorica sembrada TAL CUAL (LightGBM aborta ese trial: 'extra_trees ...
+    got "1.0"'). Lo que no matcha una categorica se descarta (siembra parcial
+    es valida); si el sondeo del espacio falla, cae a `_coerce`.
+    """
+    typed: dict[str, object] = {k: _coerce(v) for k, v in space.items()}
+    try:
+        from optuna.distributions import (
+            CategoricalDistribution,
+            FloatDistribution,
+            IntDistribution,
+        )
+
+        dists = _space_distributions(model_type)
+    except Exception:
+        return typed
+
+    out: dict[str, object] = {}
+    for key, value in typed.items():
+        dist = dists.get(key)
+        if isinstance(dist, CategoricalDistribution):
+            choice = _match_choice(dist.choices, space[key], value)
+            if choice is not _NO_MATCH:
+                out[key] = choice
+        elif isinstance(dist, IntDistribution) and isinstance(value, (int, float)):
+            out[key] = int(value)
+        elif isinstance(dist, FloatDistribution) and isinstance(value, (int, float)):
+            out[key] = float(value)
+        else:
+            out[key] = value
+    return out
 
 
 def _clip_to_grid(params: dict[str, object], model_type: str) -> dict[str, object]:
@@ -159,11 +231,13 @@ def build_warm_start_params(variety: str | None, model_type: str, logger) -> dic
             )
             return None
 
-        seed = _clip_to_grid({k: _coerce(v) for k, v in space.items()}, model_type)
+        seed = _clip_to_grid(_coerce_space(space, model_type), model_type)
+        dropped = len(space) - len(seed)
         logger.info(
             f"{tag} ON | siembra desde {model_name} v{version} (run={run_id[:8]}) | "
             f"{len(seed)} params (depth={seed.get(_DEPTH_KEY)}, "
             f"leaves={seed.get(_LEAVES_KEY.get(model_type))})"
+            + (f" | {dropped} descartados (fuera del espacio vigente)" if dropped else "")
         )
         return seed
     except Exception as exc:

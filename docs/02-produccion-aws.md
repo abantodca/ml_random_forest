@@ -3,8 +3,9 @@
 > [!WARNING]
 > El camino base conserva el perfil económico del proyecto. Con ALB público por
 > HTTP y sin autenticación aplicada a todos los paths, es un **entorno de
-> laboratorio controlado**, no una exposición productiva segura. Antes de
-> permitir acceso desde Internet se debe completar el gate de la Parte 10:
+> laboratorio controlado**, no una exposición productiva segura.
+> **Qué te toca hacer:** si es tu laboratorio personal, nada — seguí el camino base tal cual.
+> Si vas a permitir acceso desde Internet, la Parte 10 es **obligatoria antes de exponerlo**:
 > HTTPS, autenticación, secretos separados, pruebas, imágenes inmutables y
 > observabilidad de inferencia.
 
@@ -13,40 +14,44 @@
 > incremental en olas con checkpoint, y un lifecycle de cuatro modos —STAND-UP, TEAR-DOWN, REBUILD,
 > DESTROY— para que la infra se apague cuando no la usás.
 >
-> **Prerrequisito de este tramo**: los namespaces `infra:`, `ecr:`, `batch:` y `ops:` que usan
-> todos los comandos de aquí en adelante viven en `tasks/`, que **no está versionado**. Se
-> materializa en #4.1.3-4.1.7 de este mismo documento (`tasks/local.yml` sale de
-> [`01-local.md` #4.6.2](01-local.md)). Sin esa capa ningún comando `task` carga, ni siquiera
-> `task --list`.
+> **Prerrequisito obligatorio, y lo hacés en #4.1.3-4.1.7 — no ahora**: los namespaces `infra:`,
+> `ecr:`, `batch:` y `ops:` que usan todos los comandos de aquí en adelante viven en `tasks/`, que
+> **no está versionado**: lo pegás vos desde este documento (`tasks/local.yml` sale de
+> [`01-local.md` #4.6.2](01-local.md)). Hasta que lo hagas, **ningún** comando `task` de esta guía
+> funciona, ni siquiera `task --list`. Las Partes 1-3 no lo necesitan.
 
 > [!IMPORTANT]
-> **De dónde salen los valores de cada comando.** Ningún bloque de este documento vuelve a
-> calcular lo que un paso anterior ya dejó resuelto. Hay exactamente tres fuentes:
+> **De este bloque ejecutás exactamente un comando; el resto es referencia.** En cada terminal
+> nueva, parado en la raíz del repo, antes de cualquier `task`/`terraform`/`aws` de este documento:
 >
-> | Fuente | Qué aporta | Cómo se obtiene |
+> ```bash
+> source scripts/prod.env    # [LOCAL] una vez por terminal. Sin esto, los comandos fallan con nombres vacíos.
+> ```
+>
+> **De dónde salen los valores de cada comando.** Ningún bloque de este documento vuelve a
+> calcular lo que un paso anterior ya dejó resuelto. Hay exactamente tres fuentes, y la columna
+> derecha dice qué te toca hacer con cada una:
+>
+> | Fuente | Qué aporta | Qué hacés vos |
 > |---|---|---|
-> | `scripts/prod.env` | `PROJECT`, `ACCOUNT_ID`, `ACCOUNT_SUFFIX`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_PROFILE` | `source scripts/prod.env` — **una vez por terminal nueva** ([`01-local.md` #3.5](01-local.md)) |
-> | `.env` | Buckets y URIs del stack local (`DATA_BUCKET`, `ARTIFACTS_BUCKET`, `MLFLOW_TRACKING_URI`) | Lo deriva `scripts/ensure-env.sh`; `task` lo carga solo vía `dotenv:` |
-> | `terraform output` | Todo lo creado por Terraform: `alb_dns`, `data_bucket`, `job_queue_spot`, `rds_instance_id`, `tracking_uri`, … | `task infra:output`, o `terraform -chdir="$TF_DIR" output -raw <nombre>` |
+> | `scripts/prod.env` | `PROJECT`, `ACCOUNT_ID`, `ACCOUNT_SUFFIX`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_PROFILE` | **Ejecutar** `source scripts/prod.env`, una vez por terminal nueva ([`01-local.md` #3.5](01-local.md)) |
+> | `.env` | Buckets y URIs del stack local (`DATA_BUCKET`, `ARTIFACTS_BUCKET`, `MLFLOW_TRACKING_URI`) | **Nada.** Lo deriva `scripts/ensure-env.sh` y `task` lo carga solo vía `dotenv:` — no lo sourcees a mano |
+> | `terraform output` | Todo lo creado por Terraform: `alb_dns`, `data_bucket`, `job_queue_spot`, `rds_instance_id`, `tracking_uri`, … | **Leerlo, nunca tipearlo**: `task infra:output`, o `terraform -chdir="$TF_DIR" output -raw <nombre>`. Es la única fuente que no queda desfasada tras un `rebuild` |
 >
 > Si un comando de validación falla con un nombre de recurso vacío —no con un error de
 > permisos—, la causa es casi siempre una terminal nueva sin `source scripts/prod.env`.
-> Los valores que Terraform expone **no se escriben a mano**: se leen del output, que es la
-> única fuente que no queda desfasada tras un `rebuild`.
->
-> La arquitectura, en un solo camino: el **entrenamiento** corre en **AWS Batch** (colas Spot +
-> On-Demand, `c6i.2xlarge`, escala a cero entre corridas); **MLflow** vive en **ECS Fargate** detrás
-> de un ALB con **RDS Postgres** + S3 como backend
-> ([ADR-001](adr/ADR-001-mlflow-backend-postgres-s3.md)); la **API FastAPI** y la **UI React**
-> corren como servicios ECS en ese mismo cluster y ALB; los **reports** los sirve un nginx Fargate
-> Spot. Alrededor: **Lambdas** para disparar jobs y notificar, un **scheduler** que prende y apaga
-> RDS + Fargate por cron, **CloudWatch + SNS** para alarmas, y **GitHub Actions con OIDC** (sin
-> access keys) para deploy, training y destroy.
->
-> Regla mental: **almacenar es barato y constante; computar es lo que cuesta, y solo cuando corrés.**
-> Por eso Batch escala a cero, el scheduler apaga RDS y Fargate fuera de horario, y los artefactos
-> viven en S3. **~$29/mes** con el ciclo miercoles+jueves 08-16 PET y teardown
-> semanal (#9).
+
+**Arquitectura — solo lectura, acá no hay nada que ejecutar.** El **entrenamiento** corre en
+**AWS Batch** (colas Spot + On-Demand, `c6i.2xlarge`, escala a cero entre corridas); **MLflow** vive
+en **ECS Fargate** detrás de un ALB con **RDS Postgres** + S3 como backend
+([ADR-001](adr/ADR-001-mlflow-backend-postgres-s3.md)); la **API FastAPI** y la **UI React** corren
+como servicios ECS en ese mismo cluster y ALB. Alrededor: **Lambdas** para disparar jobs y notificar,
+un **scheduler** que prende y apaga RDS + Fargate por cron, **CloudWatch + SNS** para alarmas, y
+**GitHub Actions con OIDC** (sin access keys) para deploy, training y destroy.
+
+Regla mental: **almacenar es barato y constante; computar es lo que cuesta, y solo cuando corrés.**
+Por eso Batch escala a cero, el scheduler apaga RDS y Fargate fuera de horario, y los artefactos
+viven en S3. **~$27/mes** con el ciclo miercoles+jueves 08-16 PET y teardown semanal (#9).
 
 Índice:
 
@@ -71,84 +76,85 @@
 
 ## Cómo leer esta guía
 
-**Cada bloque dice dónde corre.** `[LOCAL]` es tu máquina, parada en la raíz del repo, con tus
-credenciales AWS. `[AWS]` es un recurso gestionado (una task de ECS, un job de Batch), que se toca
-por CLI o consola. `[CI]` corre dentro de GitHub Actions con el rol asumido por OIDC. La distinción
-no es cosmética: `[LOCAL]` prueba que el recurso **existe**; `[CI]` prueba que el **rol de OIDC**
-tiene los permisos, que es un fallo completamente distinto y se diagnostica distinto.
+**Cada bloque dice dónde corre — ejecutá cada uno donde dice, no donde te quede cómodo.** `[LOCAL]`
+es tu máquina, parada en la raíz del repo, con tus credenciales AWS. `[AWS]` es un recurso gestionado
+(una task de ECS, un job de Batch), que se toca por CLI o consola. `[CI]` corre dentro de GitHub
+Actions con el rol asumido por OIDC — **no lo copies a tu terminal**: probado en local no demuestra
+nada de lo que ese bloque valida. La distinción no es cosmética: `[LOCAL]` prueba que el recurso
+**existe**; `[CI]` prueba que el **rol de OIDC** tiene los permisos, que es un fallo completamente
+distinto y se diagnostica distinto.
 
-**Terraform es la fuente de verdad.** Todo lo que esta guía crea está en `infra/` y se aplica con
-`task`. No toques recursos a mano en la consola: mientras Terraform los gestione, el próximo `apply`
-revierte el cambio en silencio, y a los tres meses nadie sabe por qué el security group tiene esa
-regla. Si algo ya lo creaste a mano y querés pasarlo a Terraform, primero `terraform import`.
+**Terraform es la fuente de verdad — no toques recursos a mano en la consola.** Todo lo que esta guía
+crea está en `infra/` y se aplica con `task`. Si editás algo por consola, el próximo `apply` revierte
+el cambio en silencio, y a los tres meses nadie sabe por qué el security group tiene esa regla. Si
+algo ya lo creaste a mano y querés pasarlo a Terraform, corré `terraform import` **antes** del
+siguiente apply.
 
-**El orden de las Partes son las dependencias reales.** El bootstrap (Parte 2) es irreversible y va
-primero porque crea el bucket del state; los módulos (Parte 3) se aplican en olas (Parte 4) porque
-el grafo tiene puntos donde conviene frenar y verificar antes de seguir. Saltarse el orden funciona
-hasta que falla, y cuando falla el error no señala la causa.
+**Seguí el orden de las Partes: son las dependencias reales, no un índice.** El bootstrap (Parte 2)
+es irreversible y va primero porque crea el bucket del state; los módulos (Parte 3) se aplican en
+olas (Parte 4) porque el grafo tiene puntos donde conviene frenar y verificar antes de seguir.
+Saltarse el orden funciona hasta que falla, y cuando falla el error no señala la causa.
 
-**Las decisiones ya tomadas no se discuten acá.** Están ratificadas en
+**No rediscutas las decisiones ya tomadas mientras seguís esta guía.** Están ratificadas en
 [`docs/adr/`](adr/) y en la tabla de *Decisiones fijas* de
 [`docs/01-local.md` Capítulo 2](01-local.md#capítulo-2--decisiones-fijas). Cambiar alguna implica un
 ADR previo y reescribir las secciones afectadas — no un parche local.
 
 > **Estado real del repo, para que no busques archivos que no existen — ni asumas que ya están.**
-> Nada de lo que esta guía construye está versionado. **No existen** en el repo:
+> Nada de lo que esta guía construye está versionado: **lo creás vos, pegando los bloques de este
+> documento.** No existen en el repo:
 >
-> | Ruta | Estado | De dónde sale |
+> | Ruta | Estado | Qué hacés vos |
 > |---|---|---|
-> | `infra/` (`envs/prod` + 12 módulos + `lambdas/`) | **por crear** | Parte 3 de este documento, bloque por bloque |
-> | `tasks/` (`infra.yml`, `ecr.yml`, `batch.yml`, `ops.yml` + `lib/`) | **por crear** | #4.1.3-4.1.7 (y `local.yml` de [`01-local.md` #4.6.2](01-local.md)) |
-> | `.github/workflows/{deploy,training,destroy}.yml` | **por crear** | Parte 6 |
-> | `tests/` | **no existe y no se planea** | [ADR-008](adr/ADR-008-ci-sin-tests-todavia.md); el CI de la Parte 6 **no** corre `pytest` |
+> | `infra/` (`envs/prod` + 11 módulos + `_shared/` + `lambdas/`) | **por crear** | **Escribirlo**, bloque por bloque, en la Parte 3 |
+> | `tasks/` (`infra.yml`, `ecr.yml`, `batch.yml`, `ops.yml` + `lib/`) | **por crear** | **Pegarlo** de #4.1.3-4.1.7 (y `local.yml` de [`01-local.md` #4.6.2](01-local.md)) antes de correr cualquier `task` de este documento |
+> | `.github/workflows/{deploy,training,destroy}.yml` | **por crear** | **Pegarlo** en la Parte 6 |
+> | `tests/` | **no existe y no se planea** | **Nada: no lo crees.** [ADR-008](adr/ADR-008-ci-sin-tests-todavia.md); el CI de la Parte 6 **no** corre `pytest` |
 >
-> Lo que **sí** existe: el código del trainer (`src/`, `main.py`), la API (`api/`), la UI
-> (`ui-react/`), los Dockerfiles, `scripts/`, el `Taskfile.yml` raíz (solo Tramo I) y los ADR en
-> [`docs/adr/`](adr/). El módulo `infra/modules/cicd/` que vas a escribir viene con
-> `enable_cicd = false` por defecto: el stand-up completo corre sin él.
+> Lo que **sí** existe y no tenés que tocar: el código del trainer (`src/`, `main.py`), la API
+> (`api/`), la UI (`ui-react/`), los Dockerfiles, `scripts/`, el `Taskfile.yml` raíz (solo Tramo I) y
+> los ADR en [`docs/adr/`](adr/). El módulo `infra/modules/cicd/` que vas a escribir viene con
+> `enable_cicd = false` por defecto: el stand-up completo corre sin él, así que **no lo habilites**
+> hasta la Parte 6.
 >
 > Corolario importante: como `infra/` no vive en el repo, un `terraform validate` normal **no
 > comprueba el HCL de esta guía** — el documento sería inverificable por construcción y divergiría
 > del código con el tiempo. Por eso existe `task infra:validate-docs` (#4.1.3): reconstruye el árbol
-> desde los bloques de la Parte 3 con `scripts/extract_infra_from_docs.py` y lo valida. Corre en CI
-> (#6.3) en cada push y PR, sin credenciales AWS. Si tocás un bloque HCL de esta guía y lo rompés,
-> CI te lo dice.
-
----
-
-
-> El mismo contrato de imagen que validaste en Tramo I se publica en AWS Batch +
-> MLflow productivo. La infraestructura se levanta con Terraform por capas
-> (módulos), Task orquesta builds y lifecycle, y GitHub Actions automatiza
-> deploy/training/destroy via OIDC.
+> desde los bloques de la Parte 3 con `scripts/extract_infra_from_docs.py` y lo valida. **Corrélo
+> solo si editás un bloque HCL de esta guía**; en el camino normal no hace falta, porque ya corre en
+> CI (#6.3) en cada push y PR, sin credenciales AWS.
 
 > [!IMPORTANT]
-> **No empieces el Tramo II sin haber pasado el smoke local del Capítulo 4**
-> (`task train VARIETIES=POP TUNING=smoke` exitoso, MLflow UI mostrando el
-> run, joblib del champion en `artifacts/`). Si el smoke local rompe, AWS
-> sólo va a amplificar el problema y vas a pagar minutos de Batch para
-> debug que es más rápido en Docker.
+> **Gate de entrada: no empieces el Tramo II sin haber pasado el smoke local del Capítulo 4**
+> (`task train VARIETIES=POP TUNING=smoke` exitoso, MLflow UI mostrando el run, joblib del champion
+> en `artifacts/`). Si el smoke local rompe, AWS sólo va a amplificar el problema y vas a pagar
+> minutos de Batch para debuggear algo que es más rápido en Docker.
 
-**Orden de lectura en el Tramo II:**
-1. **Parte 1** — entender los 4 modos de lifecycle (lo que vas a hacer / no hacer).
-2. **Parte 2** — bootstrap UNA VEZ por cuenta (irreversible si se hace mal).
-3. **Parte 3** — construir los 12 módulos Terraform (incluye `api` + `ui`, Capa 4.5).
-4. **Parte 4** — orquestador Task + apply incremental + smoke en AWS.
-5. **Partes 5-7** — emitir métricas, CI/CD, promotion gate.
-6. **Partes 8-12** — runbook, costos, aseguramiento MLOps, troubleshooting y apéndices.
+**Qué hacés en cada Parte** (leer / ejecutar / consultar — en este orden):
+
+| Parte | Qué hacés | Detalle |
+|---|---|---|
+| **1** | **Leer** (~10 min) | Los 4 modos de lifecycle. En la primera pasada solo aplica STAND-UP; TEAR-DOWN/REBUILD/DESTROY **no los ejecutes ahora** |
+| **2** | **Ejecutar una sola vez por cuenta AWS** | Bootstrap del backend + OIDC. **Irreversible**: leé la Parte entera antes de correr el primer comando |
+| **3** | **Escribir** los 11 módulos Terraform + `_shared/` (copy-paste) | Incluye `api` + `ui` (Capa 4.5). Solo escribís archivos: **no se aplica nada todavía** |
+| **4** | **Ejecutar**: pegar `tasks/`, apply incremental en olas, smoke en AWS | Es el único punto donde la infra se crea de verdad |
+| **5-7** | **Ejecutar** | Patch del trainer (métricas), CI/CD, promotion gate |
+| **8-12** | **Consultar cuando haga falta** — no se leen de corrido | Runbook, costos, hardening, troubleshooting, apéndices |
 
 ---
 
 ## Parte 1 — Overview del lifecycle y stand-up
 
-La V1 mezcla los modos a lo largo del runbook. En la V2 son explicitos.
-Cada uno responde a una pregunta concreta:
+> **En esta Parte: LEER, ~10 min. No ejecutás ningún comando.**
+> **Salís con**: saber cuál de los 4 modos estás por hacer (spoiler: STAND-UP) y qué NO tocar.
+
+El sistema tiene 4 modos. Cada uno responde a una pregunta concreta:
 
 | Modo | Pregunta que responde | Tiempo | Costo despues |
 |---|---|---|---|
-| **STAND-UP** | "Es la primera vez, parto de cero" | 2-3 horas | ~$29/mes (operando) |
+| **STAND-UP** | "Es la primera vez, parto de cero" | 2-3 horas | ~$27/mes (operando) |
 | **TEAR-DOWN** | "Termine el jueves / no uso la infra por unos dias" | 15-25 min | ~$1/mes (storage + backups; RDS y NAT liberados) |
-| **REBUILD** | "Volvi y quiero levantar otra vez sin perder modelos/data" | 25-40 min | ~$29/mes |
+| **REBUILD** | "Volvi y quiero levantar otra vez sin perder modelos/data" | 25-40 min | ~$27/mes |
 | **DESTROY** | "Termine el proyecto / migro a otra cuenta, borra TODO" | 30-45 min | $0/mes |
 
 TEAR-DOWN ↔ REBUILD es el par del **ciclo recurrente** (prender unos días,
@@ -159,7 +165,7 @@ Diagrama de transiciones:
 
 ```
                           stand-up
-            (vacio) ─────────────────► OPERATING (~$29/mes)
+            (vacio) ─────────────────► OPERATING (~$27/mes)
                                           │  ▲
                                           │  │
                                   tear-down  rebuild
@@ -173,19 +179,16 @@ Diagrama de transiciones:
                                        (vacio)
 ```
 
-> **Que cubre esta Parte 1**: solo el **STAND-UP** (#1.1, abajo) — el unico
-> modo que necesitas en una primera lectura, porque todavia no tenes nada
-> construido. Los otros 3 modos (TEAR-DOWN / REBUILD / DESTROY) son
-> operaciones del runbook y viven en **#8.5-#8.7**: aplican cuando ya
-> estuviste operando el sistema.
+> **Hacés STAND-UP (#1.1) y nada más.** Es el único modo que aplica sin nada construido.
+> Los otros 3 (TEAR-DOWN / REBUILD / DESTROY) son operaciones del runbook, viven en #8.5-#8.7 y
+> **no los ejecutes en la primera pasada**.
 >
-> **Regla de oro**: solo se DESTRUYE cuando estas seguro. Tear-down +
-> rebuild es seguro y reversible; destroy NO lo es (perdes state, models
-> en Registry, RDS snapshots si no los exportaste).
+> **Regla de oro**: tear-down + rebuild es reversible; **destroy NO** (perdés state, modelos del
+> Registry y snapshots del RDS si no los exportaste). Destruí solo cuando estés seguro.
 
 ### 1.1 STAND-UP — primera vez, de cero a produccion
 
-Cuando lo uso: la primera vez que despliego, o tras un **DESTROY**.
+**Cuándo**: la primera vez que desplegás, o tras un **DESTROY**. Es lo que vas a hacer ahora.
 
 #### Camino completo
 
@@ -199,16 +202,19 @@ Parte 2 (bootstrap: S3 backend + OIDC; lock nativo S3) — 15 min, IRREVERSIBLE
 Parte 3 (escribir modulos Terraform) — 30-60 min (copy-paste)
        │
        ▼
+Parte 4.1 (tasks/*.yml + lib: el Taskfile queda local+AWS) — 10 min (copy-paste)
+       │
+       ▼
 Parte 4.2 (verificación sintáctica `task infra:validate`) — 10 s
        │
        ▼
 Parte 4.3 (apply storage solo: ECR + buckets) — 5 min
        │
        ▼
-Parte 4.4 (build + push 5 imagenes a ECR) — 20-30 min (primera vez)
+Parte 4.4 (build + push 4 imagenes a ECR) — 20-30 min (primera vez)
        │
        ▼
-Parte 4.5 (apply full: network + RDS + Fargate [MLflow/Reports/API/UI] + Batch + Lambdas + ...) — 15-25 min
+Parte 4.5 (apply full: network + RDS + Fargate [MLflow/API/UI] + Batch + Lambdas + ...) — 15-25 min
        │
        ▼
 Parte 4.6 (smoke test: 1 job de Batch end-to-end) — 15-20 min
@@ -223,28 +229,25 @@ Parte 6 (CI/CD GitHub Actions) — 30 min
 Parte 7 (promotion gate) — 20 min
        │
        ▼
-OPERATING (~$29/mes según el escenario de referencia de la Parte 9)
+OPERATING (~$27/mes según el escenario de referencia de la Parte 9)
 ```
 
-**Tiempo total realista**: 2-3 horas la primera vez, asumiendo que los
-prereqs (0.3) estan OK y la imagen Docker del trainer ya esta probada
-local (0.3.5).
+**Tiempo total realista**: 2-3 horas la primera vez, con los prereqs (0.3) OK y la imagen Docker del
+trainer ya probada en local (0.3.5).
 
-#### Lo que NO se hace en stand-up
+#### Lo que NO hacés en el stand-up
 
-- TLS y autenticación: obligatorios antes de exponer el ALB a Internet; Parte
-  10. Multi-AZ, WAF, KMS-CMK y DR cross-region siguen siendo decisiones según
-  criticidad y cumplimiento.
-- Workflows extras (cleanup, drift detection): hardening, futuro.
-- Promotion gate: no se salta en un release productivo. El primer modelo también
-  debe pasar el gate y recibir el alias `@champion`; el approval puede hacerlo
-  una sola persona en un entorno personal.
+- **TLS y autenticación**: no van en este camino. Son obligatorios **antes** de exponer el ALB a
+  Internet → Parte 10. Multi-AZ, WAF, KMS-CMK y DR cross-region quedan como decisión tuya según
+  criticidad.
+- **Workflows extras** (cleanup, drift detection): no los escribas; son hardening futuro.
+- **Promotion gate**: sí se hace (Parte 7). No lo saltes ni siquiera con el primer modelo: también
+  tiene que recibir el alias `@champion`. En un entorno personal el approval lo das vos mismo.
 
 ### 1.2 Otros modos (TEAR-DOWN / REBUILD / DESTROY)
 
-Estos modos son operaciones del runbook (ya tenes el sistema construido),
-no del stand-up inicial. En tu primera lectura no los necesitas — saltalos
-y volve cuando ya estes operando. Estan documentados en Parte 8:
+**Saltá esta sección en la primera pasada** — estos modos suponen el sistema ya construido. Volvé
+cuando estés operando. Están documentados en la Parte 8:
 
 - **#8.5 — TEAR-DOWN**: apagar todo preservando state + datos (~$1/mes
   hibernado — NAT liberado vía `enable_nat=false` —, reversible con rebuild).
@@ -267,60 +270,54 @@ esta en #9.3.
 
 ## Parte 2 — Bootstrap irreversible
 
+> **En esta Parte: EJECUTAR, ~15 min. Una sola vez por cuenta + región.**
+> **Hacés 3 cosas**: (1) crear el bucket del tfstate, (2) crear el OIDC provider de GitHub,
+> (3) commitear los dos scripts.
+> **Antes de correr el primer comando**: `source scripts/prod.env` y leé el aviso de #2.3 — el
+> bucket del tfstate es la base de toda la infra y borrarlo a mano rompe Terraform entero.
+> **Si ya bootstrapeaste esta cuenta**: saltá a la Parte 3; solo verificá con #2.4.
+
 ### 2.1 Por que el bootstrap es a mano
 
-Terraform necesita un backend remoto (S3 con locking) para que el
-state este compartido y safe contra concurrent applies. Pero el backend
-no se puede crear con el mismo Terraform que lo usa (chicken-and-egg).
+*(Solo lectura — el porqué. Si no te interesa, saltá a #2.2.)*
 
-> **Nota — locking**: desde Terraform 1.10 el backend `s3` soporta
-> `use_lockfile=true`, que guarda el lock como un objeto `<key>.tflock`
-> **dentro del mismo bucket** del state. Antes hacia falta una tabla
-> DynamoDB aparte (`${PROJECT}-tflock`) y el parametro `dynamodb_table`
-> — ambos hoy deprecados. Resultado: **un solo recurso AWS** para
-> backend + lock, sin DynamoDB de por medio.
+Terraform necesita un backend remoto (S3 con locking), pero **el backend no se puede crear con el
+mismo Terraform que lo usa** (chicken-and-egg). Por eso hay un script bash de <40 líneas, que corre
+una vez y no está versionado en Terraform. Las alternativas (backend local + `state push`, o un seed
+stack de CloudFormation) son más frágiles o suman otra herramienta. El riesgo de "perdés el state"
+se mitiga con versioning del bucket, que #2.4 verifica.
 
-Soluciones posibles:
+Lo mismo aplica al **OIDC provider** de GitHub (#2.5): si lo creara Terraform, un `destroy` lo
+borraría y el siguiente GitHub Actions fallaría.
 
-- **Bootstrap a mano** (lo que hace esta guia): script bash que llama
-  AWS CLI directo para crear el bucket S3. Una vez. **No versionado
-  en Terraform**. Si lo destruis, lo recreas a mano.
-- Terraform con backend local + `terraform state push` despues: mas
-  complejo, mas error-prone.
-- CloudFormation seed stack: agrega otra herramienta a la pila.
-
-Elegimos (1) porque son <40 lineas de bash, ejecutables UNA vez,
-auditable a simple vista, y el "perdes el state" se mitiga con
-versioning del bucket S3 (paso 2.4 lo valida).
-
-Lo mismo aplica al **OIDC provider** de GitHub: si lo creas con
-Terraform y haces destroy, el proximo GH Actions falla. Por eso se
-bootstrap-ea aparte en 2.5.
+Desde Terraform 1.10 el lock es un objeto `<key>.tflock` en el mismo bucket (`use_lockfile=true`):
+**no se crea tabla DynamoDB**. Si venís de un stack viejo con `ml-training-tflock` huérfana,
+borrala: `aws dynamodb delete-table --table-name ml-training-tflock --region us-east-1`.
 
 ### 2.2 Script de bootstrap (bash)
 
-Crear el archivo `infra/bootstrap.sh` con el contenido completo de
-abajo. Si ya existe (este repo lo tiene), comparar con `diff` antes de
-sobreescribir.
+**Creá `infra/bootstrap.sh`** con el contenido de abajo. Si ya existe (este repo lo trae), compará
+con `diff` antes de sobreescribir.
 
-> **Convencion de copy-paste**: cada bloque de codigo en esta guia
-> esta precedido por un encabezado con el path destino (`infra/X.sh`,
-> `infra/modules/Y/main.tf`, etc.). Crear el archivo en ese path con
-> editor o `cat > path <<'EOF' ... EOF` y pegar el contenido del
-> bloque. NO mezclar bloques de archivos distintos.
+> **Convención de copy-paste, vale para toda la guía**: cada bloque de código va precedido del path
+> destino. Creá el archivo en ese path (editor o `cat > path <<'EOF' … EOF`) y pegá el bloque
+> completo. **No mezcles bloques de archivos distintos en un mismo archivo.**
 
-> **Equivalente en AWS Console** — esto es lo que el script hace por vos, paso a paso, si lo hicieras click-a-click:
->
-> | Paso del script | Servicio AWS | Que estarias haciendo en Console |
-> |---|---|---|
-> | 1) `s3api create-bucket` | **S3** | `S3 > Create bucket` con nombre `ml-training-tfstate-<sufijo>` en `us-east-1`. Es donde Terraform va a guardar el archivo `.tfstate` (el "mapa" de que recursos AWS pertenecen a esta infra) **y** el lock file `<key>.tflock` (objeto efimero que Terraform crea/borra en cada apply para evitar applies concurrentes). |
-> | 2) `put-bucket-versioning` | **S3** | Dentro del bucket → `Properties > Bucket Versioning > Enable`. Guarda cada cambio del `.tfstate` como version nueva — si un `terraform apply` rompe el state, podes restaurar la version anterior. |
-> | 3) `put-bucket-encryption` + `put-public-access-block` | **S3** | `Properties > Default encryption > AES-256` y `Permissions > Block public access > All ON`. El state file tiene secrets en plano (passwords RDS, etc.); cifrarlo y bloquear acceso publico es mandatorio. |
-> | 4) `create-service-linked-role` (x3) | **IAM** | NO hay wizard "Create role" para esto — las **Service Linked Roles (SLR)** son especiales. En Console aparecen en `IAM > Roles` ya creadas (`AWSServiceRoleForEC2Spot`, `AWSServiceRoleForECS`, `AWSServiceRoleForBatch`) cuando AWS las genera **automaticamente** al primer uso del servicio. El script las pre-crea via API (`iam:CreateServiceLinkedRole`) para que el primer `terraform apply` (que las asume implicitamente al lanzar Spot/ECS/Batch) no falle con `role does not exist yet`. Son distintas a los roles "normales" porque solo pueden ser asumidas por el service AWS exacto que las nombra (no por usuarios), y AWS las gestiona internamente. |
->
-> **Que paso con DynamoDB**: hasta Terraform 1.9 el lock estaba en una tabla `${PROJECT}-tflock` y el backend se inicializaba con `-backend-config=dynamodb_table=…`. Desde 1.10 esa via fue deprecada en favor de `use_lockfile=true` (lock nativo S3, objeto `<key>.tflock` en el mismo bucket). Esta guia ya usa el modo nuevo: **no se crea tabla DynamoDB**. Si vienes de un stack viejo y tenes `ml-training-tflock` huerfana, borrala con `aws dynamodb delete-table --table-name ml-training-tflock --region us-east-1`.
->
-> **Por que no lo haces desde Console**: estos recursos son la "base que sostiene a Terraform mismo". Si los crearas a mano y los borraras sin querer, perderias el state entero y Terraform no sabria que recursos AWS le pertenecen (los huerfanaria, pagandolos sin poder destruirlos). El script los hace **idempotentes** (re-ejecutar es seguro) y deja un audit trail claro.
+<details>
+<summary><strong>Equivalente en AWS Console</strong> — qué hace el script, click a click (opcional, no lo hagas a mano)</summary>
+
+| Paso del script | Servicio AWS | Que estarias haciendo en Console |
+|---|---|---|
+| 1) `s3api create-bucket` | **S3** | `S3 > Create bucket` con nombre `ml-training-tfstate-<sufijo>` en `us-east-1`. Es donde Terraform va a guardar el archivo `.tfstate` (el "mapa" de que recursos AWS pertenecen a esta infra) **y** el lock file `<key>.tflock` (objeto efimero que Terraform crea/borra en cada apply para evitar applies concurrentes). |
+| 2) `put-bucket-versioning` | **S3** | Dentro del bucket → `Properties > Bucket Versioning > Enable`. Guarda cada cambio del `.tfstate` como version nueva — si un `terraform apply` rompe el state, podes restaurar la version anterior. |
+| 3) `put-bucket-encryption` + `put-public-access-block` | **S3** | `Properties > Default encryption > AES-256` y `Permissions > Block public access > All ON`. El state file tiene secrets en plano (passwords RDS, etc.); cifrarlo y bloquear acceso publico es mandatorio. |
+| 4) `create-service-linked-role` (x3) | **IAM** | NO hay wizard "Create role" para esto — las **Service Linked Roles (SLR)** son especiales. En Console aparecen en `IAM > Roles` ya creadas (`AWSServiceRoleForEC2Spot`, `AWSServiceRoleForECS`, `AWSServiceRoleForBatch`) cuando AWS las genera **automaticamente** al primer uso del servicio. El script las pre-crea via API (`iam:CreateServiceLinkedRole`) para que el primer `terraform apply` (que las asume implicitamente al lanzar Spot/ECS/Batch) no falle con `role does not exist yet`. |
+
+**Por qué no lo hacés desde Console**: estos recursos sostienen a Terraform mismo. Creados a mano y
+borrados sin querer, perdés el state entero y Terraform ya no sabe qué recursos le pertenecen (los
+huerfaniza: los seguís pagando sin poder destruirlos). El script es idempotente y deja audit trail.
+
+</details>
 
 ```bash
 #!/usr/bin/env bash
@@ -354,14 +351,10 @@ echo "    bucket=$TFSTATE_BUCKET  region=$REGION  (lock: nativo S3 via use_lockf
 ### 2.3 Ejecutar UNA vez
 
 > [!IMPORTANT]
-> Este bootstrap **se corre exactamente una vez por cuenta + región**. Crea
-> el bucket `tfstate` (que guarda el state de TODA la infra). El locking
-> entre applies concurrentes se hace nativo via `use_lockfile=true` —
-> Terraform escribe un objeto `<key>.tflock` en el mismo bucket y lo borra
-> al terminar. Es idempotente, así que re-ejecutarlo no rompe nada, pero
-> **destruir el bucket tfstate** sólo se hace en `aws:nuke` (#8.7) — y si
-> lo borrás a mano sin nuke, pierdes el historial Terraform y el próximo
-> `terraform plan` ve toda la infra como "a crear" aunque ya exista.
+> **Corré esto una sola vez por cuenta + región.** Re-ejecutarlo es seguro (es idempotente).
+> Lo que **nunca** hacés es borrar el bucket `tfstate` a mano: guarda el state de TODA la infra, y
+> sin él el próximo `terraform plan` ve todo como "a crear" aunque ya exista. Se borra solo en
+> `task nuke` (#8.7).
 
 ```bash
 cd "$(git rev-parse --show-toplevel)"   # raiz del repo, sea cual sea tu ruta
@@ -374,6 +367,9 @@ chmod +x infra/bootstrap.sh
 bash infra/bootstrap.sh
 ```
 
+> **Por que `bash` y no `task`**: en el stand-up de cero todavia no existe `tasks/infra.yml`
+> (#4.1.3). Ya pegado, este paso es `task infra:bootstrap` — la via para re-bootstrapear tras un `nuke`.
+
 Salida esperada (el script es silencioso; solo imprime el resumen final):
 
 ```
@@ -381,18 +377,17 @@ Salida esperada (el script es silencioso; solo imprime el resumen final):
     bucket=ml-training-tfstate-789012  region=us-east-1  (lock: nativo S3 via use_lockfile)
 ```
 
-Si NO ves esa linea final, algun `aws` command fallo silenciosamente
-arriba (revisa con `bash -x infra/bootstrap.sh` para verlo paso a paso).
-
-**Si re-ejecutas el script**: es idempotente. Va a decir "Ya existe.
-Skip create." en los pasos donde el recurso ya esta, y los SLR no
-fallan (estan filtrados con `2>/dev/null`).
+Si NO ves esa línea final, algún comando `aws` falló en silencio: repetí con
+`bash -x infra/bootstrap.sh` para ver dónde. Re-ejecutar es seguro (idempotente): dice
+"Ya existe. Skip create." donde el recurso ya está.
 
 > **Gotcha #2.3**: si ya corriste bootstrap antes y el bucket tfstate existe con nombre distinto (account-id o region distinta), el script es idempotente PERO no detecta drift de nombre — vas a terminar con **dos buckets tfstate**. Revisar con `aws s3 ls | grep tfstate` antes de re-correr.
 
 ### 2.4 Verificacion post-bootstrap (3 checks)
 
-Despues de que el script termine, valida que TODO quedo bien:
+**Corré los 3 checks.** Esperado: `Enabled`, `AES256`, `True`. Si los tres dan eso, el bootstrap
+está OK y seguís. Si alguno falla, la causa más común es región equivocada (creaste en `us-east-1` y
+consultás con un perfil cuyo default es otra).
 
 ```bash
 export PROJECT="ml-training"
@@ -410,37 +405,39 @@ aws s3api get-public-access-block --bucket "$TFSTATE_BUCKET" \
     --query 'PublicAccessBlockConfiguration.BlockPublicAcls' --output text
 ```
 
-Si los 3 dan los valores esperados, **el bootstrap esta OK**. Si alguno
-falla, leelo despacio: la causa mas comun es region mal seteada
-(creaste en `us-east-1` pero estas consultando con perfil que default
-es otra).
-
-> **Nota — locking nativo S3**: no hay un "check 4" para DynamoDB porque
-> ya no usamos tabla de locks. El lock se materializa como un objeto
-> efimero `envs/prod/terraform.tfstate.tflock` dentro del mismo bucket,
-> creado por `terraform plan/apply` y borrado al terminar. Si un apply
-> aborta abruptamente puede quedar huerfano — se libera con
-> `task infra:force-unlock LOCK_ID=<id>`.
+> **No busques un "check 4" de DynamoDB**: ya no hay tabla de locks. El lock es un objeto efímero
+> `envs/prod/terraform.tfstate.tflock` en el mismo bucket. Si un apply aborta de golpe puede quedar
+> huérfano: lo liberás con `task infra:force-unlock LOCK_ID=<id>`.
 
 ### 2.5 OIDC provider para GitHub Actions (pre-Terraform)
 
-Mismo motivo que 2.1: el OIDC provider tiene que existir antes de que
-Terraform pueda crear los IAM roles que confian en el. Lo creamos a mano.
+**Creá `infra/bootstrap-oidc.sh` y ejecutalo una vez.** Va acá y no en Terraform por el mismo motivo
+que #2.1: los IAM roles del módulo `cicd` confían en este provider, así que tiene que existir antes.
 
-> **Equivalente en AWS Console** — esto es lo que el script crea, si lo hicieras click-a-click:
->
-> | Paso del script | Servicio AWS | Que estarias haciendo en Console |
-> |---|---|---|
-> | `create-open-id-connect-provider` | **IAM** | `IAM > Identity providers > Add provider`. **Provider type**: OpenID Connect. **Provider URL**: `https://token.actions.githubusercontent.com` (clickear `Get thumbprint` — Console lo deriva sola). **Audience**: `sts.amazonaws.com`. **Thumbprint**: `6938fd4d98bab03faadb97b34396831e3780aea1`. **Warning** — desde **mid-2023** AWS valida internamente el certificado de GitHub contra una CA pinneada, asi que el thumbprint pasa a ser un campo "vestigial" — la API lo sigue requiriendo, pero AWS no lo usa para validar. El script lo pasa hardcodeado por compatibilidad. Si la API te rechaza ese valor en el futuro, basta con cualquier hex valido de 40 chars. |
->
-> **Que es esto conceptualmente**: es el "puente de confianza" entre GitHub Actions y tu cuenta AWS. Cuando un workflow corre en GitHub, GH emite un **JWT firmado** que dice "este job corre en el repo X, branch Y, ambiente Z". El provider OIDC le dice a AWS: "confio en los JWT firmados por `token.actions.githubusercontent.com`". Despues, los IAM Roles del modulo `cicd` (Parte 3.11) declaran su trust policy: "permito que asuma este rol cualquiera que venga con un JWT del repo `mi-org/ml_training` en branch `main`". Resultado: GHA puede hacer `aws ecr push` **sin necesitar un Access Key + Secret Key guardado como secret** (que sera la pesadilla de seguridad clasica).
->
-> **Por que es shared a nivel cuenta**: AWS solo permite UN OIDC provider por URL en toda la cuenta. Si ya lo creaste para otro repo (ej: `mi-otra-app`), reusalo — no recrees ni borres. Lo que **distingue** que repo puede asumir que rol es el `sub:` claim del trust policy (definido en Parte 3.11.2), no el provider en si.
+> **Si tu cuenta ya tiene el provider** (otro repo lo creó): **no lo recrees ni lo borres.** AWS
+> permite uno solo por URL en toda la cuenta. Verificá con el check de abajo y seguí — lo que limita
+> qué repo puede asumir qué rol es el claim `sub:` del trust policy (#3.11.2), no el provider.
+
+<details>
+<summary><strong>Qué es el OIDC provider y su equivalente en Console</strong> (opcional)</summary>
+
+Es el puente de confianza entre GitHub Actions y tu cuenta AWS. Cuando un workflow corre, GitHub
+emite un **JWT firmado** que dice "este job corre en el repo X, branch Y". El provider le dice a
+AWS: "confío en los JWT firmados por `token.actions.githubusercontent.com`". Después, los roles del
+módulo `cicd` (#3.11) declaran en su trust policy qué repo y branch aceptan. Resultado: GHA hace
+`aws ecr push` **sin Access Key ni Secret Key guardados como secret**.
+
+En Console sería `IAM > Identity providers > Add provider` → type **OpenID Connect**, URL
+`https://token.actions.githubusercontent.com`, audience `sts.amazonaws.com`, thumbprint
+`6938fd4d98bab03faadb97b34396831e3780aea1`. Desde mediados de 2023 AWS valida el certificado de
+GitHub contra una CA pinneada, así que el thumbprint es un campo vestigial: la API lo exige pero no
+lo usa. Si algún día lo rechaza, sirve cualquier hex válido de 40 chars.
+
+</details>
 
 #### Script `infra/bootstrap-oidc.sh`
 
-Crear el archivo `infra/bootstrap-oidc.sh` con el contenido siguiente
-(si ya existe, comparar con `diff` antes de sobreescribir):
+Si ya existe, compará con `diff` antes de sobreescribir:
 
 ```bash
 #!/usr/bin/env bash
@@ -467,7 +464,11 @@ chmod +x infra/bootstrap-oidc.sh
 bash infra/bootstrap-oidc.sh
 ```
 
+> Con los taskfiles ya pegados: `task infra:bootstrap-oidc`.
+
 #### Verificacion
+
+Esperado: `token.actions.githubusercontent.com`.
 
 ```bash
 ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
@@ -476,18 +477,13 @@ aws iam get-open-id-connect-provider \
     --query 'Url' --output text
 ```
 
-> **Atencion**: el OIDC provider es **shared a nivel cuenta**. Si tu
-> cuenta de AWS ya lo usaba para otro repo, no lo recrees — verifica
-> que existe con el check de arriba y segui. La condicion `aud` del
-> trust policy (que se define en Parte 3.12 del modulo `cicd`) es lo
-> que limita el acceso a tu repo especifico.
-
-> **Gotcha #2.5**: el thumbprint hardcoded cambia raramente, pero si AWS lo rota antes del bootstrap el `create-open-id-connect-provider` falla con `InvalidInput`. Comparar contra el thumbprint publicado por AWS en su doc oficial OIDC + GHA.
+> **Gotcha #2.5**: si AWS rotó el thumbprint hardcodeado, `create-open-id-connect-provider` falla con
+> `InvalidInput`. Compará contra el thumbprint publicado en la doc oficial de AWS (OIDC + GHA).
 
 ### 2.6 Snapshot del estado bootstrapped (commit + tag)
 
-El bootstrap es irreversible y no esta versionado en Terraform. Marcalo
-con un commit + tag para tener un punto de retorno claro:
+**Commiteá y tageá los dos scripts.** El bootstrap es irreversible y no vive en Terraform: el tag es
+tu punto de retorno.
 
 ```bash
 git add infra/bootstrap.sh infra/bootstrap-oidc.sh
@@ -504,20 +500,26 @@ bootstrap no se vuelven a tocar salvo que destruyas la cuenta entera
 
 ## Parte 3 — Modulos Terraform
 
-> **Filosofia de la Parte 3**: cada modulo es una caja con interface
-> publica (variables.tf + outputs.tf). El `envs/prod/main.tf` solo
-> compone — no contiene `resource "aws_..."` directos. Esto te deja:
->
-> - Tocar `modules/batch/` sin re-aplicar el resto.
-> - Crear `envs/dev/` o `envs/staging/` copiando `envs/prod/` y
->   cambiando solo `terraform.tfvars`.
-> - Hacer reviews de PR donde el diff de un cambio chico es chico
->   (no 200 lineas mezcladas).
+> **En esta Parte: ESCRIBIR archivos, 30-60 min de copy-paste. No se aplica nada en AWS.**
+> **Bucle, sección por sección**: pegás el archivo en el path que dice el encabezado → corrés el
+> `validate` del módulo (#3.1) → apendeás el `module "X"` al `main.tf`.
+> **No hagas**: `terraform apply`. El primer apply es #4.3 y hasta entonces no gastás un peso.
+> **Salís con**: `infra/` completo y validando sintácticamente.
+
+<details>
+<summary><strong>Por qué módulos y no un solo archivo</strong> (opcional)</summary>
+
+Cada módulo es una caja con interface pública (`variables.tf` + `outputs.tf`). El
+`envs/prod/main.tf` solo compone — no contiene `resource "aws_..."` directos. Eso te deja tocar
+`modules/batch/` sin re-aplicar el resto, crear `envs/dev/` copiando `envs/prod/` y cambiando solo
+`terraform.tfvars`, y hacer reviews donde el diff de un cambio chico es chico.
+
+</details>
 
 ### 3.1 Layout — el arbol de archivos
 
-Al final de la Parte 3 tu repo tiene este arbol (los `.sh` del bootstrap
-ya estan desde la Parte 2):
+Este es el árbol que vas a tener al terminar la Parte 3 (los `.sh` ya están desde la Parte 2). **Creá
+el esqueleto vacío con el bloque de abajo** y después andá llenando archivo por archivo:
 
 ```
 ml_training/
@@ -543,7 +545,6 @@ ml_training/
 │   │   ├── network/                        # 3.3 (split: main.tf + security_groups.tf)
 │   │   ├── storage/                        # 3.4
 │   │   ├── mlflow/                         # 3.5 (split: main.tf + alb.tf + ecs.tf + iam.tf + rds.tf)
-│   │   ├── reports/                        # 3.6
 │   │   ├── api/                            # 3.12 (Capa 4.5 — FastAPI)
 │   │   ├── ui/                             # 3.12 (Capa 4.5 — React + nginx)
 │   │   ├── batch/                          # 3.7 (split: main.tf + iam.tf)
@@ -557,9 +558,7 @@ ml_training/
 │       ├── notifier.py                     # 3.9.6
 │       └── scheduler.py                    # 3.10.4
 ├── docker/
-│   ├── mlflow/Dockerfile                   # ya existe (custom MLflow)
-│   ├── reports/Dockerfile                  # 3.6.5 (nginx + s3-sync sidecar)
-│   └── nginx-reports.conf                  # ya existe (local) + version cloud (3.6.6)
+│   └── mlflow/Dockerfile                   # ya existe (custom MLflow)
 ├── (resto del proyecto: src/, main.py, Dockerfile, ...)
 ```
 
@@ -572,7 +571,6 @@ dirs=(
     "infra/modules/network"
     "infra/modules/storage"
     "infra/modules/mlflow"
-    "infra/modules/reports"
     "infra/modules/api"
     "infra/modules/ui"
     "infra/modules/batch"
@@ -582,30 +580,25 @@ dirs=(
     "infra/modules/cicd"
     "infra/modules/consumer-iam"
     "infra/lambdas"
-    "docker/reports"
 )
 for d in "${dirs[@]}"; do mkdir -p "$d"; done
 
-find infra/ docker/reports -type d
+find infra/ -type d
 ```
 
-> **🔄 Validación por módulo (#3.2-#3.11.5)**: después de pegar cada
-> módulo, validá la sintaxis con:
+> **🔄 Repetí esto después de CADA módulo (#3.2-#3.11.5)** — es el bucle de toda la Parte 3:
 >
 > ```bash
-> # Para módulos en infra/modules/<mod> (no tienen backend)
 > terraform -chdir=infra/modules/<mod> init -backend=false && \
 >   terraform -chdir=infra/modules/<mod> validate
 > # Esperado: "Success! The configuration is valid."
 > ```
 >
-> Para `envs/prod` (que sí tiene backend), la validación va en #4.2 vía
-> `task infra:validate` — no acá, porque entre escribir módulos y aplicar
-> pueden pasar días y el init contra el backend remoto cambia. Commit
-> sugerido al final de cada módulo: `feat(infra/<mod>): <descripción>`.
-> Si `validate` falla con "Module not installed", repetir el `init`. Los
-> gotchas específicos por módulo (cuando los hay) están al pie de la
-> subsección correspondiente.
+> Si falla con "Module not installed", repetí el `init`. Commit sugerido por módulo:
+> `feat(infra/<mod>): <descripción>`.
+>
+> **`envs/prod` no se valida acá** (tiene backend remoto): eso va en #4.2 con
+> `task infra:validate`. Los gotchas por módulo están al pie de cada subsección.
 
 ### 3.2 `envs/prod/` — la composicion
 
@@ -789,12 +782,6 @@ variable "mlflow_image_tag" {
   default     = "v3.12.0"
 }
 
-variable "reports_image_tag" {
-  description = "Tag de la imagen reports (nginx + s3-sync) en ECR."
-  type        = string
-  default     = "stable"
-}
-
 variable "trainer_image_tag" {
   description = "Tag de la imagen del trainer. CI/CD lo sobreescribe por commit SHA."
   type        = string
@@ -920,19 +907,15 @@ EOF
 
 #### 3.2.5 `infra/envs/prod/main.tf` (esqueleto — crece incrementalmente)
 
-> **Como leer esta seccion**: a diferencia de los `variables.tf` /
-> `outputs.tf` que se pegan completos, este `main.tf` se **construye
-> en partes** a medida que avanzas por la guia. Aca pegas solo el
-> esqueleto (los `data` sources). Cada `module "X" {}` se va
-> apendeando al final del archivo cuando llegues a la seccion del
-> modulo correspondiente:
+> **Acá pegás SOLO el esqueleto** (los `data` sources). Este `main.tf` no se pega completo como los
+> `variables.tf`/`outputs.tf`: **crece apendeando** un `module "X" {}` cada vez que terminás un
+> módulo. Este es el mapa de dónde apendeás cada uno:
 >
 > | Bloque                | Se agrega en | Modulo creado en |
 > |---|---|---|
 > | `module "network"`    | #3.3.4       | #3.3             |
 > | `module "storage"`    | #3.4.4       | #3.4             |
 > | `module "mlflow"`     | #3.5.4       | #3.5             |
-> | `module "reports"`    | #3.6.7       | #3.6             |
 > | `module "batch"`      | #3.7.5       | #3.7             |
 > | `module "monitoring"` | #3.8.4       | #3.8             |
 > | `module "lambdas"`    | #3.9.7       | #3.9             |
@@ -942,15 +925,11 @@ EOF
 > | `module "api"` (Capa 4.5) | #3.12.9  | #3.12            |
 > | `module "ui"` (Capa 4.5)  | #3.12.9  | #3.12            |
 >
-> **Por que incremental y no de un saque**: cada `module "X" {}`
-> referencia outputs de modulos anteriores (e.g. `module.network.vpc_id`).
-> Si pegas el `main.tf` completo antes de crear los modulos, `terraform
-> validate` truena con "module not found" en cada uno. Apendear por
-> capas mantiene el archivo siempre **valido** al terminar cada seccion
-> — podes correr `terraform fmt` / `validate` checkpoint por checkpoint.
-> La verificacion final integrada esta en #4.2 (justo antes del primer apply).
+> **No intentes pegarlo completo de una**: cada `module "X" {}` referencia outputs de los anteriores
+> (`module.network.vpc_id`), así que `validate` tronaría con "module not found". Apendeando por
+> capas, el archivo queda válido al terminar cada sección.
 
-Pegar **solo** este contenido inicial:
+Pegá **solo** este contenido inicial:
 
 ```hcl
 data "aws_iam_openid_connect_provider" "github" {
@@ -959,15 +938,18 @@ data "aws_iam_openid_connect_provider" "github" {
 }
 ```
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `data "aws_iam_openid_connect_provider"` | **IAM** | `IAM > Identity providers` → veras `token.actions.githubusercontent.com` (creado por `bootstrap-oidc.sh` en #2.5). El `data` lo "lee" para que `module.cicd` (#3.11) pueda asignar trust policies a los roles GHA sin hardcodear el ARN. Con `enable_cicd=false` (default) este `data` no se evalua y no necesitas haber corrido `bootstrap-oidc.sh`. |
->
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `data "aws_iam_openid_connect_provider"` | **IAM** | `IAM > Identity providers` → veras `token.actions.githubusercontent.com` (creado por `bootstrap-oidc.sh` en #2.5). El `data` lo "lee" para que `module.cicd` (#3.11) pueda asignar trust policies a los roles GHA sin hardcodear el ARN. Con `enable_cicd=false` (default) este `data` no se evalua y no necesitas haber corrido `bootstrap-oidc.sh`. |
+
+</details>
+
 > **Nota**: el root `main.tf` ya **no** declara `data "aws_caller_identity"` ni
 > `data "aws_region"` compartidos — quedaron sin uso al nivel de composicion.
-> Cada modulo que necesita Account ID / region (storage, mlflow, reports, batch,
+> Cada modulo que necesita Account ID / region (storage, mlflow, batch,
 > lambdas, cicd) declara su propio `data` internamente para construir ARNs y
 > regiones de logs.
 >
@@ -984,7 +966,7 @@ data "aws_iam_openid_connect_provider" "github" {
 
 ```hcl
 output "alb_dns" {
-  description = "DNS publico del ALB (MLflow + Reports + API + UI)."
+  description = "DNS publico del ALB (MLflow + API + UI)."
   value       = module.mlflow.alb_dns
 }
 
@@ -1001,11 +983,6 @@ output "ecr_trainer_url" {
 output "ecr_mlflow_url" {
   description = "URL del repo ECR del MLflow custom."
   value       = module.storage.ecr_mlflow_url
-}
-
-output "ecr_reports_url" {
-  description = "URL del repo ECR del reports nginx."
-  value       = module.storage.ecr_reports_url
 }
 
 output "ecr_api_url" {
@@ -1079,9 +1056,8 @@ output "consumer_role_arn" {
 Single-AZ a proposito (Sec 0.2 lockeada). El SG matrix es:
 
 - `sg_alb`: ingress :80 from 0.0.0.0/0 (futuro: WAF + TLS, hardening)
-- `sg_mlflow`: **dos reglas de ingress desde `sg_alb`**: :5000 (MLflow
-  task escucha ahi) y :80 (modulo reports reusa este SG porque comparte
-  ECS cluster; el container nginx escucha en :80). Nada desde 0.0.0.0/0.
+- `sg_mlflow`: ingress :5000 desde `sg_alb` (el task de MLflow escucha
+  ahi). Nada desde 0.0.0.0/0.
 - `sg_rds`: ingress :5432 desde `sg_mlflow` + `sg_api` (la API persiste
   pronósticos en la base `forecasts`, que vive en el MISMO RDS). **Batch NO
   entra a Postgres**: el trainer registra runs por la API HTTP de MLflow
@@ -1131,14 +1107,17 @@ Necesitamos saber que AZs tiene esta region disponibles (sin
 hardcodear `us-east-1a/b`, asi la guia funciona en cualquier region).
 La VPC propia evita choques con default-VPC.
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `data "aws_availability_zones"` | **EC2** | `EC2 > Account attributes > Availability Zones`. Lista las AZs disponibles (ej: `us-east-1a`, `us-east-1b`, `us-east-1c`...). El `data` es un "read-only lookup" — no crea nada, solo lee. |
-> | `aws_vpc.main` | **VPC** | `VPC > Your VPCs > Create VPC`. **Name tag**: `ml-training-vpc`. **IPv4 CIDR**: `10.20.0.0/16` (var.vpc_cidr). **Tenancy**: default. **DNS hostnames + DNS resolution**: enabled. Una VPC es tu "red privada en AWS" — todo lo demas (subnets, EC2, RDS, Fargate) vive adentro. |
->
-> **Conceptualmente**: una VPC es tu red privada en AWS; adentro definís subnets, route tables y security groups. El CIDR `10.20.0.0/16` da 65536 IPs. Usamos VPC propia (no la default) para aislamiento y no chocar con recursos preexistentes.
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `data "aws_availability_zones"` | **EC2** | `EC2 > Account attributes > Availability Zones`. Lista las AZs disponibles (ej: `us-east-1a`, `us-east-1b`, `us-east-1c`...). El `data` es un "read-only lookup" — no crea nada, solo lee. |
+| `aws_vpc.main` | **VPC** | `VPC > Your VPCs > Create VPC`. **Name tag**: `ml-training-vpc`. **IPv4 CIDR**: `10.20.0.0/16` (var.vpc_cidr). **Tenancy**: default. **DNS hostnames + DNS resolution**: enabled. Una VPC es tu "red privada en AWS" — todo lo demas (subnets, EC2, RDS, Fargate) vive adentro. |
+
+**Conceptualmente**: una VPC es tu red privada en AWS; adentro definís subnets, route tables y security groups. El CIDR `10.20.0.0/16` da 65536 IPs. Usamos VPC propia (no la default) para aislamiento y no chocar con recursos preexistentes.
+
+</details>
 
 ```hcl
 data "aws_availability_zones" "available" { state = "available" }
@@ -1161,17 +1140,20 @@ resource "aws_vpc" "main" {
 en cidrsubnet evita que los rangos public y private se toquen — facilita
 debugging cuando ves una IP en CloudTrail.
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_subnet.public[0..1]` | **VPC** | `VPC > Subnets > Create subnet`. **VPC**: la que creaste arriba. **Name**: `ml-training-public-0` / `-1`. **AZ**: una distinta por subnet (`us-east-1a`, `us-east-1b`). **CIDR**: `10.20.0.0/24` y `10.20.1.0/24`. Despues edit → `Auto-assign IPv4`: ON. |
-> | `aws_subnet.private[0..1]` | **VPC** | Mismo wizard pero **CIDR**: `10.20.10.0/24` y `10.20.11.0/24`. **Auto-assign IPv4**: OFF. |
->
-> **Conceptualmente** — la distinción public/private es CRÍTICA:
-> - **Public** (`0.0.0.0/0 → IGW`): sale a Internet Y es alcanzable desde Internet. Aquí viven el ALB y la NAT.
-> - **Private** (`0.0.0.0/0 → NAT`): sale a Internet (`docker pull` de ECR, CloudWatch) pero **no es alcanzable** desde afuera. Aquí viven MLflow Fargate, Batch y RDS.
-> - **Por qué 2 AZs**: el ALB exige 2 subnets en AZs distintas; el resto es single-AZ a propósito (NAT, RDS).
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_subnet.public[0..1]` | **VPC** | `VPC > Subnets > Create subnet`. **VPC**: la que creaste arriba. **Name**: `ml-training-public-0` / `-1`. **AZ**: una distinta por subnet (`us-east-1a`, `us-east-1b`). **CIDR**: `10.20.0.0/24` y `10.20.1.0/24`. Despues edit → `Auto-assign IPv4`: ON. |
+| `aws_subnet.private[0..1]` | **VPC** | Mismo wizard pero **CIDR**: `10.20.10.0/24` y `10.20.11.0/24`. **Auto-assign IPv4**: OFF. |
+
+**Conceptualmente** — la distinción public/private es CRÍTICA:
+- **Public** (`0.0.0.0/0 → IGW`): sale a Internet Y es alcanzable desde Internet. Aquí viven el ALB y la NAT.
+- **Private** (`0.0.0.0/0 → NAT`): sale a Internet (`docker pull` de ECR, CloudWatch) pero **no es alcanzable** desde afuera. Aquí viven MLflow Fargate, Batch y RDS.
+- **Por qué 2 AZs**: el ALB exige 2 subnets en AZs distintas; el resto es single-AZ a propósito (NAT, RDS).
+
+</details>
 
 ```hcl
 resource "aws_subnet" "public" {
@@ -1198,16 +1180,19 @@ IGW para que las public subnets salgan a Internet. NAT (single, no HA)
 para que las private salgan SIN ser alcanzables. NAT es **single porque
 es el item caro** (~$32/mes); HA exigiria 2 NATs = $64/mes.
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_internet_gateway.igw` | **VPC** | `VPC > Internet gateways > Create internet gateway`. **Name**: `ml-training-igw`. Despues `Actions > Attach to VPC > [tu VPC]`. Es el "portero de salida" para que cualquier IP publica de tu VPC pueda hablar con Internet. |
-> | `aws_eip.nat` | **EC2** | `EC2 > Elastic IPs > Allocate Elastic IP address`. Es una IP publica fija — necesaria porque la NAT Gateway debe tener una IP estable para que el trafico de salida siempre se vea con el mismo origen. |
-> | `aws_nat_gateway.main` | **VPC** | `VPC > NAT gateways > Create NAT gateway`. **Subnet**: la public-0 (tiene que estar en una subnet publica para acceder al IGW). **Elastic IP**: la que acabas de allocar. **Connectivity type**: Public. |
->
-> **Conceptualmente — por qué IGW Y NAT**: hacen cosas opuestas. **IGW** = tráfico **bidireccional** (sirve al ALB). **NAT** = **solo saliente** (Fargate/Batch en private salen a `docker pull`/CloudWatch sin aceptar conexiones entrantes). Sin NAT, Batch no podría pullear de ECR ni postear runs.
->
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_internet_gateway.igw` | **VPC** | `VPC > Internet gateways > Create internet gateway`. **Name**: `ml-training-igw`. Despues `Actions > Attach to VPC > [tu VPC]`. Es el "portero de salida" para que cualquier IP publica de tu VPC pueda hablar con Internet. |
+| `aws_eip.nat` | **EC2** | `EC2 > Elastic IPs > Allocate Elastic IP address`. Es una IP publica fija — necesaria porque la NAT Gateway debe tener una IP estable para que el trafico de salida siempre se vea con el mismo origen. |
+| `aws_nat_gateway.main` | **VPC** | `VPC > NAT gateways > Create NAT gateway`. **Subnet**: la public-0 (tiene que estar en una subnet publica para acceder al IGW). **Elastic IP**: la que acabas de allocar. **Connectivity type**: Public. |
+
+**Conceptualmente — por qué IGW Y NAT**: hacen cosas opuestas. **IGW** = tráfico **bidireccional** (sirve al ALB). **NAT** = **solo saliente** (Fargate/Batch en private salen a `docker pull`/CloudWatch sin aceptar conexiones entrantes). Sin NAT, Batch no podría pullear de ECR ni postear runs.
+
+</details>
+
 > **Por qué NAT es el item caro**: ~$32/mes encendida + $0.045/GB procesado (~$0.27 por job que baja 6 GB). Reemplazable con **VPC Endpoints** (gratis para S3/ECR) → casi cero (hardening, futuro).
 >
 > **Toggle `enable_nat`** (default `true`): el NAT gateway + EIP + la ruta privada default van gateados por `var.enable_nat`. `task teardown` corre `terraform apply -target=module.network -var enable_nat=false` tras destruir los volátiles → **libera el NAT (~$33/mes idle)** preservando VPC/subnets/SGs. `task rebuild`/`deploy` lo recrean (default `true`).
@@ -1238,15 +1223,18 @@ resource "aws_nat_gateway" "main" {
 Public RT: 0.0.0.0/0 → IGW. Private RT: 0.0.0.0/0 → NAT. La
 asociacion x2 vincula las subnets a su RT correspondiente.
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_route_table.public` | **VPC** | `VPC > Route tables > Create route table`. **Name**: `ml-training-rt-public`. **VPC**: la tuya. Despues editar `Routes > Edit routes > Add route`: **Destination**: `0.0.0.0/0`, **Target**: Internet Gateway → seleccionar el IGW. |
-> | `aws_route_table.private` | **VPC** | Mismo wizard, **Name**: `ml-training-rt-private`. **Route**: `0.0.0.0/0` → NAT Gateway. |
-> | `aws_route_table_association.*` | **VPC** | En cada subnet: `Subnet > Edit route table association > [seleccionar RT]`. Esto le dice a cada subnet "para salir a Internet, usa este camino". |
->
-> **Conceptualmente**: las route tables son el "GPS" de la VPC. Toda subnet tiene una RT (si no, hereda la main RT). Una subnet es "public" PORQUE su RT apunta `0.0.0.0/0 → IGW`, no por nada en la subnet misma.
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_route_table.public` | **VPC** | `VPC > Route tables > Create route table`. **Name**: `ml-training-rt-public`. **VPC**: la tuya. Despues editar `Routes > Edit routes > Add route`: **Destination**: `0.0.0.0/0`, **Target**: Internet Gateway → seleccionar el IGW. |
+| `aws_route_table.private` | **VPC** | Mismo wizard, **Name**: `ml-training-rt-private`. **Route**: `0.0.0.0/0` → NAT Gateway. |
+| `aws_route_table_association.*` | **VPC** | En cada subnet: `Subnet > Edit route table association > [seleccionar RT]`. Esto le dice a cada subnet "para salir a Internet, usa este camino". |
+
+**Conceptualmente**: las route tables son el "GPS" de la VPC. Toda subnet tiene una RT (si no, hereda la main RT). Una subnet es "public" PORQUE su RT apunta `0.0.0.0/0 → IGW`, no por nada en la subnet misma.
+
+</details>
 
 ```hcl
 resource "aws_route_table" "public" {
@@ -1293,10 +1281,9 @@ solo aceptan trafico desde la anterior, formando una cadena de
 defense-in-depth):
 
 - `sg-alb`: Internet → :80.
-- `sg-mlflow`: sg-alb → :5000 (MLflow) y :80 (reports), **+ sg-api y
-  sg-batch → :5000**. API y trainer consultan MLflow por service discovery,
-  sin pasar por el ALB público. Compartido por MLflow y reports porque ambos
-  viven detrás del mismo ALB.
+- `sg-mlflow`: sg-alb → :5000 (MLflow), **+ sg-api y sg-batch → :5000**.
+  API y trainer consultan MLflow por service discovery, sin pasar por el ALB
+  público.
 - `sg-batch`: solo egress (el trainer descarga de S3/ECR, escribe logs y
   llama a MLflow interno). No acepta ingress.
 - `sg-rds`: 5432 desde sg-mlflow **+ sg-api** (la API persiste
@@ -1308,20 +1295,23 @@ defense-in-depth):
 - `sg-ui` (App stack, Capa 4.5): :80 desde sg-alb (`/app/*`). La UI no
   recibe trafico de nadie mas.
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_security_group.alb` | **VPC** | `VPC > Security groups > Create security group`. **Name**: `ml-training-sg-alb`. **VPC**: la tuya. **Inbound rules > Add rule**: Type=HTTP, Source=Anywhere-IPv4 (`0.0.0.0/0`). **Outbound rules**: All traffic → 0.0.0.0/0 (default). |
-> | `aws_security_group.mlflow` | **VPC** | Mismo wizard. **Inbound rules**: dos reglas → (1) Custom TCP :5000 con Source=`sg-alb` (escribis el ID, no un CIDR); (2) HTTP :80 con Source=`sg-alb`. |
-> | `aws_security_group.batch` | **VPC** | **Inbound rules**: **vacio** (nadie debe poder conectarse a los jobs). **Outbound**: All traffic. |
-> | `aws_security_group.rds` | **VPC** | **Inbound rules**: PostgreSQL :5432 desde `sg-mlflow` y `sg-api`. Batch no entra a Postgres: registra por la API HTTP de MLflow. **Outbound**: vacío. |
->
-> **Conceptualmente — SGs son firewalls "stateful" a nivel recurso**:
-> - **Stateful**: si permitís el ingreso, la respuesta saliente se permite sola (a diferencia de los NACLs stateless).
-> - En `Source` podés poner **otro SG** en vez de un CIDR: `sg-rds` acepta a
->   `sg-mlflow`/`sg-api` aunque sus IPs cambien.
-> - **Cadena de defense-in-depth**: Internet → ALB → MLflow → RDS. Romper el ALB no da acceso directo a RDS — corta el lateral movement a nivel red.
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_security_group.alb` | **VPC** | `VPC > Security groups > Create security group`. **Name**: `ml-training-sg-alb`. **VPC**: la tuya. **Inbound rules > Add rule**: Type=HTTP, Source=Anywhere-IPv4 (`0.0.0.0/0`). **Outbound rules**: All traffic → 0.0.0.0/0 (default). |
+| `aws_security_group.mlflow` | **VPC** | Mismo wizard. **Inbound rules**: dos reglas → (1) Custom TCP :5000 con Source=`sg-alb` (escribis el ID, no un CIDR); (2) HTTP :80 con Source=`sg-alb`. |
+| `aws_security_group.batch` | **VPC** | **Inbound rules**: **vacio** (nadie debe poder conectarse a los jobs). **Outbound**: All traffic. |
+| `aws_security_group.rds` | **VPC** | **Inbound rules**: PostgreSQL :5432 desde `sg-mlflow` y `sg-api`. Batch no entra a Postgres: registra por la API HTTP de MLflow. **Outbound**: vacío. |
+
+**Conceptualmente — SGs son firewalls "stateful" a nivel recurso**:
+- **Stateful**: si permitís el ingreso, la respuesta saliente se permite sola (a diferencia de los NACLs stateless).
+- En `Source` podés poner **otro SG** en vez de un CIDR: `sg-rds` acepta a
+  `sg-mlflow`/`sg-api` aunque sus IPs cambien.
+- **Cadena de defense-in-depth**: Internet → ALB → MLflow → RDS. Romper el ALB no da acceso directo a RDS — corta el lateral movement a nivel red.
+
+</details>
 
 ```hcl
 resource "aws_security_group" "alb" {
@@ -1351,13 +1341,6 @@ resource "aws_security_group" "mlflow" {
     description     = "MLflow server desde ALB"
     from_port       = 5000
     to_port         = 5000
-    protocol        = "tcp"
-    security_groups = [aws_security_group.alb.id]
-  }
-  ingress {
-    description     = "Reports nginx desde ALB"
-    from_port       = 80
-    to_port         = 80
     protocol        = "tcp"
     security_groups = [aws_security_group.alb.id]
   }
@@ -1550,14 +1533,17 @@ fuente única usada por `task local:ensure-buckets`). Asi un mismo
 prod comparten nombre, y operativamente no te confundis entre "cual
 era el bucket de este proyecto".
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `data "aws_caller_identity"` | **IAM / STS** | `IAM > Dashboard` muestra arriba a la derecha tu **Account ID** de 12 digitos. El `data` es read-only — no crea nada, solo "pregunta a AWS quien soy" via STS (`sts:GetCallerIdentity`). |
-> | `locals.account_suffix` | — | No tiene UI: es compute puro de Terraform. Toma los ultimos 7 chars del account_id para usarlos de sufijo de bucket. |
->
-> **Conceptualmente — por qué un sufijo y no el nombre crudo**: los nombres de bucket S3 son **globalmente únicos** en todo S3. Sin sufijo, un segundo `terraform apply` con `project=ml-training` fallaría con "bucket already exists". El sufijo de 7 chars del account_id lo hace **prácticamente único** y a la vez **determinístico** dentro de una cuenta (no random).
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `data "aws_caller_identity"` | **IAM / STS** | `IAM > Dashboard` muestra arriba a la derecha tu **Account ID** de 12 digitos. El `data` es read-only — no crea nada, solo "pregunta a AWS quien soy" via STS (`sts:GetCallerIdentity`). |
+| `locals.account_suffix` | — | No tiene UI: es compute puro de Terraform. Toma los ultimos 7 chars del account_id para usarlos de sufijo de bucket. |
+
+**Conceptualmente — por qué un sufijo y no el nombre crudo**: los nombres de bucket S3 son **globalmente únicos** en todo S3. Sin sufijo, un segundo `terraform apply` con `project=ml-training` fallaría con "bucket already exists". El sufijo de 7 chars del account_id lo hace **prácticamente único** y a la vez **determinístico** dentro de una cuenta (no random).
+
+</details>
 
 ```hcl
 data "aws_caller_identity" "current" {}
@@ -1574,16 +1560,19 @@ antes de cada training. Los 3 sub-recursos (versioning, encryption,
 public-block) son **obligatorios** en cualquier bucket post-2023 —
 defaults seguros + auditoria.
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_s3_bucket.data` | **🪣 S3** | `S3 > Buckets > Create bucket`. **Name**: `ml-training-data-<sufijo>`. **Region**: `us-east-1`. **ACLs**: disabled. **Object Ownership**: ACLs disabled, Bucket owner enforced. |
-> | `aws_s3_bucket_versioning.data` | **🪣 S3** | Mismo bucket → `Properties > Bucket Versioning > Edit > Enable`. Mismo mecanismo de rollback que ya explicado para el tfstate bucket en #2.2 (Equivalente en AWS Console, paso 2). |
-> | `aws_s3_bucket_server_side_encryption_configuration.data` | **🪣 S3** | `Properties > Default encryption > Edit > AES-256 (SSE-S3)`. **Bucket Key**: Enable (reduce costos de KMS si en el futuro migras a SSE-KMS). |
-> | `aws_s3_bucket_public_access_block.data` | **🪣 S3** | `Permissions > Block public access > Edit > Block all public access`. Las 4 sub-opciones ON: bloquea ACLs publicas y bucket policies publicas, tanto las que existen como las que se intenten crear. |
->
-> **Conceptualmente — por qué 4 recursos Terraform para "un bucket"**: la API REST de S3 expone cada faceta como un sub-endpoint (`PUT /?versioning`, `/?encryption`, `/?publicAccessBlock`) y Terraform la refleja 1-a-1. **Versioning** = rollback si suben un Excel roto; **AES-256** = cumple compliance sin costo; **public access block** = la red #1 contra el bucket público por error.
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_s3_bucket.data` | **🪣 S3** | `S3 > Buckets > Create bucket`. **Name**: `ml-training-data-<sufijo>`. **Region**: `us-east-1`. **ACLs**: disabled. **Object Ownership**: ACLs disabled, Bucket owner enforced. |
+| `aws_s3_bucket_versioning.data` | **🪣 S3** | Mismo bucket → `Properties > Bucket Versioning > Edit > Enable`. Mismo mecanismo de rollback que ya explicado para el tfstate bucket en #2.2 (Equivalente en AWS Console, paso 2). |
+| `aws_s3_bucket_server_side_encryption_configuration.data` | **🪣 S3** | `Properties > Default encryption > Edit > AES-256 (SSE-S3)`. **Bucket Key**: Enable (reduce costos de KMS si en el futuro migras a SSE-KMS). |
+| `aws_s3_bucket_public_access_block.data` | **🪣 S3** | `Permissions > Block public access > Edit > Block all public access`. Las 4 sub-opciones ON: bloquea ACLs publicas y bucket policies publicas, tanto las que existen como las que se intenten crear. |
+
+**Conceptualmente — por qué 4 recursos Terraform para "un bucket"**: la API REST de S3 expone cada faceta como un sub-endpoint (`PUT /?versioning`, `/?encryption`, `/?publicAccessBlock`) y Terraform la refleja 1-a-1. **Versioning** = rollback si suben un Excel roto; **AES-256** = cumple compliance sin costo; **public access block** = la red #1 contra el bucket público por error.
+
+</details>
 
 ```hcl
 resource "aws_s3_bucket" "data" {
@@ -1635,18 +1624,20 @@ dashboards HTML, y el "artifact store" de MLflow (cuando
 **versiones no-current** a los 90 dias para que el bill S3 no se infle
 indefinidamente.
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_s3_bucket.artifacts` | **🪣 S3** | `Create bucket` con nombre `ml-training-artifacts-<sufijo>`. Mismas settings que el bucket data. |
-> | `aws_s3_bucket_versioning.artifacts` + `_server_side_encryption_configuration` + `_public_access_block` | **🪣 S3** | Mismos 3 sub-recursos de hardening (versioning, encryption AES-256, public access block) — identico al bloque .b. |
-> | `aws_s3_bucket_lifecycle_configuration.artifacts` | **🪣 S3** | `Management > Lifecycle rules > Create lifecycle rule`. **Name**: `expire-noncurrent`. **Scope**: Apply to all objects. **Permanently delete noncurrent versions**: after **90 days**. **Abort incomplete multipart uploads**: after 7 days. |
->
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_s3_bucket.artifacts` | **🪣 S3** | `Create bucket` con nombre `ml-training-artifacts-<sufijo>`. Mismas settings que el bucket data. |
+| `aws_s3_bucket_versioning.artifacts` + `_server_side_encryption_configuration` + `_public_access_block` | **🪣 S3** | Mismos 3 sub-recursos de hardening (versioning, encryption AES-256, public access block) — identico al bloque .b. |
+| `aws_s3_bucket_lifecycle_configuration.artifacts` | **🪣 S3** | `Management > Lifecycle rules > Create lifecycle rule`. **Name**: `expire-noncurrent`. **Scope**: Apply to all objects. **Permanently delete noncurrent versions**: after **90 days**. **Abort incomplete multipart uploads**: after 7 days. |
+
+</details>
+
 > **Que guarda este bucket** — estructura tipica:
 > - `artifacts/POP/final_pipeline_POP_v1.joblib` (el modelo entrenado)
 > - `artifacts/POP/run_summary_POP.json` (metricas del run)
-> - `reports/POP/dashboard.html` (dashboards interactivos)
 > - Internamente MLflow tambien apunta sus `artifact_uri` aca.
 >
 > **Por qué 90 días y no 30 ni 365**: tres meses cubren un ciclo de A/B testing entre modelos. Más corto pierde auditoría de incidentes; más largo infla el bill sin valor. Nota: la lifecycle solo borra **noncurrent versions** — la versión actual del modelo nunca se borra automáticamente.
@@ -1717,15 +1708,18 @@ El "Docker Hub privado" donde vive la imagen del trainer
 `docker pull` desde aca cuando arranca. La lifecycle policy evita que
 ECR acumule decenas de GB de imagenes viejas.
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_ecr_repository.trainer` | **ECR** | `ECR > Private repositories > Create repository`. **Name**: `ml-training`. **Tag immutability**: `Mutable`. **Scan on push**: Enabled. **Encryption**: AES-256. |
-> | `aws_ecr_lifecycle_policy.trainer` | **ECR** | `ECR > [repo trainer] > Lifecycle Policy > Edit > Add rule`. Definir 2 reglas: Priority 1 = keep last 10 tagged `v*`/`sha-*`, Priority 2 = expire untagged > 7 days. La consola muestra preview de "que imagenes se borrarian con esta regla". |
->
-> **Conceptualmente — MUTABLE vs IMMUTABLE**: `Mutable` deja que la **misma tag** apunte a otra imagen (ej: `latest` se mueve en cada push) — útil para CI/CD, pero un `docker pull :latest` hoy y mañana trae imágenes distintas (trampa para debug). Por eso siempre tagueamos también con el sha del commit (`sha-abc123`), inmutable de facto.
->
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_ecr_repository.trainer` | **ECR** | `ECR > Private repositories > Create repository`. **Name**: `ml-training`. **Tag immutability**: `Mutable`. **Scan on push**: Enabled. **Encryption**: AES-256. |
+| `aws_ecr_lifecycle_policy.trainer` | **ECR** | `ECR > [repo trainer] > Lifecycle Policy > Edit > Add rule`. Definir 2 reglas: Priority 1 = keep last 10 tagged `v*`/`sha-*`, Priority 2 = expire untagged > 7 days. La consola muestra preview de "que imagenes se borrarian con esta regla". |
+
+**Conceptualmente — MUTABLE vs IMMUTABLE**: `Mutable` deja que la **misma tag** apunte a otra imagen (ej: `latest` se mueve en cada push) — útil para CI/CD, pero un `docker pull :latest` hoy y mañana trae imágenes distintas (trampa para debug). Por eso siempre tagueamos también con el sha del commit (`sha-abc123`), inmutable de facto.
+
+</details>
+
 > **Por qué la lifecycle**: cada imagen pesa ~1-2 GB; 50 versiones sin limpiar = ~75 GB (~$7.50/mes). La policy mantiene ~20 GB (~$2/mes). Las reglas con `rulePriority` se evalúan ascendente: primero "keep last 10 tagged", el resto cae en "expire untagged > 7 days".
 >
 > **Sobre `scan_on_push`**: ECR escanea CVEs de la imagen subida (`ECR > [repo] > Images > Vulnerabilities`), pero **no bloquea el push** — es informativo. Bloquear requiere un step extra en CI (`aws ecr describe-image-scan-findings`).
@@ -1770,37 +1764,29 @@ resource "aws_ecr_lifecycle_policy" "trainer" {
 }
 ```
 
-##### 3.4.2.e — ECR `mlflow` (IMMUTABLE) + `reports` + `api` + `ui` (MUTABLE)
+##### 3.4.2.e — ECR `mlflow` (IMMUTABLE) + `api` + `ui` (MUTABLE)
 
-Cuatro repos mas. `mlflow` va con politica **opuesta** de tag immutability
-(deliberado: el binario oficial nunca debe sobrescribirse); `reports`, `api`
+Tres repos mas. `mlflow` va con politica **opuesta** de tag immutability
+(deliberado: el binario oficial nunca debe sobrescribirse); `api`
 y `ui` son codigo nuestro que iteramos seguido → MUTABLE con lifecycle (keep
 last 10 tags + expira untagged). Los repos `api`/`ui` son parte del App stack
 (Capa 4.5) que se levanta junto con MLflow.
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_ecr_repository.mlflow` | **ECR** | `Create repository`. **Name**: `ml-training-mlflow`. **Tag immutability**: **`IMMUTABLE`** (importante!). Scan on push: Enabled. Encryption: AES-256. |
-> | `aws_ecr_repository.reports` | **ECR** | `Create repository`. **Name**: `ml-training-reports`. **Tag immutability**: `Mutable`. Scan on push: Enabled. Encryption: AES-256. |
->
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_ecr_repository.mlflow` | **ECR** | `Create repository`. **Name**: `ml-training-mlflow`. **Tag immutability**: **`IMMUTABLE`** (importante!). Scan on push: Enabled. Encryption: AES-256. |
+
+</details>
+
 > **Por qué MLflow va IMMUTABLE**: es un release oficial verificado. Si alguien sobrescribiera la tag `v3.12.0`, el ALB serviría una versión no auditada. **IMMUTABLE** = AWS rechaza cualquier push que reuse una tag existente, a nivel API — ni un admin puede sobrescribir.
->
-> **Por qué reports queda MUTABLE**: es código nuestro (nginx + entrypoint.sh) que iteramos seguido; re-pushear `:latest` es normal y no sirve tráfico crítico como MLflow.
 
 ```hcl
 resource "aws_ecr_repository" "mlflow" {
   name                 = "${var.project}-mlflow"
   image_tag_mutability = "IMMUTABLE" # v3.12.0 nunca cambia
-  force_delete         = true
-  image_scanning_configuration { scan_on_push = true }
-  encryption_configuration { encryption_type = "AES256" }
-}
-
-resource "aws_ecr_repository" "reports" {
-  name                 = "${var.project}-reports"
-  image_tag_mutability = "MUTABLE" # iteramos nginx.conf seguido
   force_delete         = true
   image_scanning_configuration { scan_on_push = true }
   encryption_configuration { encryption_type = "AES256" }
@@ -1879,7 +1865,6 @@ output "artifacts_bucket_arn" { value = aws_s3_bucket.artifacts.arn }
 
 output "ecr_trainer_url" { value = aws_ecr_repository.trainer.repository_url }
 output "ecr_mlflow_url" { value = aws_ecr_repository.mlflow.repository_url }
-output "ecr_reports_url" { value = aws_ecr_repository.reports.repository_url }
 output "ecr_api_url" { value = aws_ecr_repository.api.repository_url }
 output "ecr_ui_url" { value = aws_ecr_repository.ui.repository_url }
 ```
@@ -1891,8 +1876,8 @@ output "ecr_ui_url" { value = aws_ecr_repository.ui.repository_url }
 >   AES256, Block public access ON.
 > - S3 → Bucket `ml-training-artifacts-...` → Management → Lifecycle
 >   rule → "expira versiones non-current a los 90 dias".
-> - ECR → Repositories → 5: `ml-training`, `ml-training-mlflow`,
->   `ml-training-reports`, `ml-training-api`, `ml-training-ui` (vacios
+> - ECR → Repositories → 4: `ml-training`, `ml-training-mlflow`,
+>   `ml-training-api`, `ml-training-ui` (vacios
 >   hasta Ola B). Cada uno con scan-on-push y lifecycle policy (keep
 >   last 10 tags + borrar untagged >7 dias); solo `ml-training-mlflow`
 >   es IMMUTABLE.
@@ -1928,7 +1913,7 @@ normaliza JSON, asi que `terraform plan` queda no-op.
 
 **Archivos a crear en este paso** (los contenidos completos estan en #3.4.5.1):
 
-- `infra/modules/_shared/assume-ecs-tasks.json`      — Fargate / ECS task roles (mlflow, reports, batch job role)
+- `infra/modules/_shared/assume-ecs-tasks.json`      — Fargate / ECS task roles (mlflow, api, ui, batch job role)
 - `infra/modules/_shared/assume-lambda.json`         — Lambda execution roles (dispatcher, notifier, scheduler)
 - `infra/modules/_shared/assume-ec2.json`            — EC2 instance profile (batch compute env)
 - `infra/modules/_shared/assume-batch-service.json`  — AWS Batch service role
@@ -2073,17 +2058,20 @@ Este modulo es el mas pesado: arma el backend de tracking (RDS Postgres),
 el server MLflow en Fargate y el ALB que expone todo. Aca lockean dos
 contratos criticos del codigo del trainer:
 
-- `--allowed-hosts` enumera el DNS del ALB y el nombre interno de Cloud Map.
-  El DNS del ALB es un atributo conocido durante `apply`, igual que el origen
-  CORS; no hace falta abrir un wildcard.
+- `--allowed-hosts` enumera el DNS del ALB, el nombre de Cloud Map **y los hosts de los dos health
+  checks** (`localhost` para el del container, `10.*` para el del ALB, que manda la IP de la task
+  como `Host`). Pasar el flag **reemplaza** los defaults de MLflow, que traían justamente esos dos;
+  si los omitís, la task nunca queda healthy y el apply muere en `timeout waiting for steady state`.
 - El usuario Postgres se llama `mlflow` y la DB se llama `mlflow`
   (igual que en docker-compose local, para que el trainer no tenga que
   cambiar la connection string entre local y prod).
 
 #### 3.5.0 Decisiones de arquitectura (rationale para experto)
 
-Tres elecciones marcan el caracter de este modulo y vale la pena
-justificarlas antes de leer el HCL:
+*(Solo lectura. Si querés avanzar, saltá a #3.5.1 — no hay nada que hacer acá.)*
+
+<details>
+<summary>Fargate vs EC2 · RDS single-AZ vs Aurora · ALB público vs interno</summary>
 
 **Fargate vs EC2 para el server MLflow.** El server MLflow es una
 aplicación Python con varios workers y throughput modesto (decenas de
@@ -2123,6 +2111,8 @@ hardening**: una vez que tenes VPN corporativa o AWS Client VPN
 configurada, pasar a `internal = true` + Route53 record privado es
 una operacion de 30 min (hardening, futuro). La promesa de
 "ALB interno-only" se cumple **entonces**, no antes.
+
+</details>
 
 #### 3.5.1 `modules/mlflow/variables.tf`
 
@@ -2278,21 +2268,24 @@ protegido, de modo que un `terraform destroy` corrido a mano igual deja copia.
 `rds_skip_final_snapshot=true`, porque ellos ya tomaron un **backup verificado
 antes** de empezar a destruir (#8.5).
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `random_password.rds` | **(local Terraform)** | No es un recurso AWS — Terraform genera un string aleatorio en memoria. En Console serias VOS quien tipea un password en el wizard de RDS. |
-> | `aws_secretsmanager_secret` + `_version` | **Secrets Manager** | `Secrets Manager > Secrets > Store a new secret > Other type`. **Key/value**: pega el password. **Name**: `ml-training-rds-password`. Encryption: `aws/secretsmanager` (default). |
-> | `aws_db_subnet_group.mlflow` | **RDS** | `RDS > Subnet groups > Create DB subnet group`. **Name**: `ml-training-rds-subnets`. **VPC**: la tuya. **AZs**: las 2 que tenes. **Subnets**: las 2 private. |
-> | `aws_db_instance.mlflow` | **RDS** | `RDS > Databases > Create database`. **Standard create > PostgreSQL > 15.x**. **Templates**: Production (o Dev/Test si querés single-AZ). **DB identifier**: `ml-training-mlflow`. **Master username**: `mlflow`. **Master password**: pega el secret. **Instance class**: `db.t4g.small`. **Storage**: 20 GB gp3. **Connectivity > VPC**: la tuya. **Subnet group**: el creado arriba. **VPC SGs**: `sg-rds`. **Public access**: No. **Backup retention**: 7 days. |
->
-> **Conceptualmente**:
-> - **RDS** = Postgres **managed** (backups, parches, replicación a cargo de AWS); vos solo usás la endpoint que te da.
-> - **Por qué Postgres acá**: MLflow lo usa como **backend store** (metadata de runs: params, metrics, tags). Los artifacts pesados (`.joblib`, `.html`) van a **S3**, no a Postgres — así la DB no crece a TB.
-> - **Por qué Secrets Manager y no env var**: el password queda **rotable** sin re-deploy y no aparece en plano en `terraform.tfstate` (solo el ARN).
-> - **`skip_final_snapshot` + `deletion_protection`**: variables con defaults protectivos (`deletion_protection=true`, `skip_final_snapshot=false`) → el RDS arranca protegido y un destroy manual igual deja copia. No hay que tocarlos: `task teardown`/`task destroy` levantan la protección por CLI (`lift_rds_protection`) y pasan `rds_skip_final_snapshot=true` porque ya respaldaron antes de destruir.
-> - **`snapshot_identifier`** (restauración): vacío = instancia nueva y vacía; con valor, el RDS **se crea a partir de ese backup**. Lo inyectan `task deploy` y `task ops:rebuild` vía `resolve_restore_snapshot()`. Lleva `ignore_changes` **obligatorio** porque es *ForceNew*: sin él, un apply posterior sin el mismo `-var` recrearía la instancia y perdería lo restaurado. Ver #8.5.
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `random_password.rds` | **(local Terraform)** | No es un recurso AWS — Terraform genera un string aleatorio en memoria. En Console serias VOS quien tipea un password en el wizard de RDS. |
+| `aws_secretsmanager_secret` + `_version` | **Secrets Manager** | `Secrets Manager > Secrets > Store a new secret > Other type`. **Key/value**: pega el password. **Name**: `ml-training-rds-password`. Encryption: `aws/secretsmanager` (default). |
+| `aws_db_subnet_group.mlflow` | **RDS** | `RDS > Subnet groups > Create DB subnet group`. **Name**: `ml-training-rds-subnets`. **VPC**: la tuya. **AZs**: las 2 que tenes. **Subnets**: las 2 private. |
+| `aws_db_instance.mlflow` | **RDS** | `RDS > Databases > Create database`. **Standard create > PostgreSQL > 15.x**. **Templates**: Production (o Dev/Test si querés single-AZ). **DB identifier**: `ml-training-mlflow`. **Master username**: `mlflow`. **Master password**: pega el secret. **Instance class**: `db.t4g.small`. **Storage**: 20 GB gp3. **Connectivity > VPC**: la tuya. **Subnet group**: el creado arriba. **VPC SGs**: `sg-rds`. **Public access**: No. **Backup retention**: 7 days. |
+
+**Conceptualmente**:
+- **RDS** = Postgres **managed** (backups, parches, replicación a cargo de AWS); vos solo usás la endpoint que te da.
+- **Por qué Postgres acá**: MLflow lo usa como **backend store** (metadata de runs: params, metrics, tags). Los artifacts pesados (`.joblib`, `.html`) van a **S3**, no a Postgres — así la DB no crece a TB.
+- **Por qué Secrets Manager y no env var**: el password queda **rotable** sin re-deploy y no aparece en plano en `terraform.tfstate` (solo el ARN).
+- **`skip_final_snapshot` + `deletion_protection`**: variables con defaults protectivos (`deletion_protection=true`, `skip_final_snapshot=false`) → el RDS arranca protegido y un destroy manual igual deja copia. No hay que tocarlos: `task teardown`/`task destroy` levantan la protección por CLI (`lift_rds_protection`) y pasan `rds_skip_final_snapshot=true` porque ya respaldaron antes de destruir.
+- **`snapshot_identifier`** (restauración): vacío = instancia nueva y vacía; con valor, el RDS **se crea a partir de ese backup**. Lo inyectan `task deploy` y `task ops:rebuild` vía `resolve_restore_snapshot()`. Lleva `ignore_changes` **obligatorio** porque es *ForceNew*: sin él, un apply posterior sin el mismo `-var` recrearía la instancia y perdería lo restaurado. Ver #8.5.
+
+</details>
 
 ```hcl
 data "aws_region" "current" {}
@@ -2340,23 +2333,26 @@ resource "aws_db_instance" "mlflow" {
 
 > 📂 **Pegar este bloque en**: `infra/modules/mlflow/alb.tf`
 
-Un solo ALB sirve MLflow y reports — el listener default va a MLflow,
-reports agrega una `listener_rule` desde #3.6. `idle_timeout=60` es
+Un solo ALB sirve MLflow, API y UI — el listener default va a MLflow,
+que agregan sus `listener_rule` por prefijo desde #3.12. `idle_timeout=60` es
 suficiente para ML training UI; subir si subis dashboards pesados.
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_lb.main` | **EC2 > Load Balancers** | `Create Load Balancer > Application Load Balancer`. **Name**: `ml-training-alb`. **Scheme**: Internet-facing. **VPC**: la tuya. **Mappings**: ambas public subnets. **SGs**: `sg-alb`. **Listener**: HTTP :80 (HTTPS: hardening, futuro). |
-> | `aws_lb_target_group.mlflow` | **EC2 > Target Groups** | `Create target group > IP addresses` (no Instances — Fargate usa IPs, no EC2 IDs). **Name**: `ml-training-tg-mlflow`. **Protocol/port**: HTTP/5000. **VPC**: la tuya. **Health check**: HTTP path `/health`, port 5000, healthy=2, unhealthy=5. |
-> | `aws_lb_listener.http` | **EC2 > Load Balancers > [tu ALB] > Listeners** | `Add listener`. **Protocol/port**: HTTP/80. **Default action**: Forward to → target group `ml-training-tg-mlflow`. |
->
-> **Conceptualmente**:
-> - **ALB** = el portero público: recibe HTTP :80 desde Internet y lo enruta a un target group según reglas (path, host, query).
-> - **Target Group** = lista de IPs con **health check** propio (`/health` cada 30s; 5 fallos → unhealthy). Por eso un scale-up tarda ~3 min: el ALB manda tráfico recién cuando el check pasa 2 veces.
-> - **Listener** = qué hacer con el tráfico de un puerto. El default forwarea todo a MLflow; en #3.6 se agregan **listener rules** por path (`/reports/*` → otro TG). Así UN ALB sirve varios services.
-> - **Por qué un solo ALB**: ~$16/mes base; con reglas por path sirve varios services. Multi-ALB solo si necesitás aislamiento total.
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_lb.main` | **EC2 > Load Balancers** | `Create Load Balancer > Application Load Balancer`. **Name**: `ml-training-alb`. **Scheme**: Internet-facing. **VPC**: la tuya. **Mappings**: ambas public subnets. **SGs**: `sg-alb`. **Listener**: HTTP :80 (HTTPS: hardening, futuro). |
+| `aws_lb_target_group.mlflow` | **EC2 > Target Groups** | `Create target group > IP addresses` (no Instances — Fargate usa IPs, no EC2 IDs). **Name**: `ml-training-tg-mlflow`. **Protocol/port**: HTTP/5000. **VPC**: la tuya. **Health check**: HTTP path `/health`, port 5000, healthy=2, unhealthy=5. |
+| `aws_lb_listener.http` | **EC2 > Load Balancers > [tu ALB] > Listeners** | `Add listener`. **Protocol/port**: HTTP/80. **Default action**: Forward to → target group `ml-training-tg-mlflow`. |
+
+**Conceptualmente**:
+- **ALB** = el portero público: recibe HTTP :80 desde Internet y lo enruta a un target group según reglas (path, host, query).
+- **Target Group** = lista de IPs con **health check** propio (`/health` cada 30s; 5 fallos → unhealthy). Por eso un scale-up tarda ~3 min: el ALB manda tráfico recién cuando el check pasa 2 veces.
+- **Listener** = qué hacer con el tráfico de un puerto. El default forwarea todo a MLflow; en #3.12 se agregan **listener rules** por path (`/api/*`, `/app/*` → otros TG). Así UN ALB sirve varios services.
+- **Por qué un solo ALB**: ~$16/mes base; con reglas por path sirve varios services. Multi-ALB solo si necesitás aislamiento total.
+
+</details>
 
 ```hcl
 resource "aws_lb" "main" {
@@ -2408,24 +2404,27 @@ resource "aws_lb_listener" "http" {
 > task def + service— viene en #3.5.2.e y se pega **a continuacion**
 > en el mismo `ecs.tf`).
 
-Cluster compartido por MLflow y reports (un cluster, dos services).
+Cluster compartido por MLflow, API y UI (un cluster, tres services).
 `containerInsights=disabled` ahorra ~$2/mes (logs custom-metricas a
 CloudWatch); activar si necesitas tracing detallado. Service Discovery
 publica `mlflow.ml-training.local:5000` internamente para que el trainer en Batch
 no tenga que conocer el ALB DNS.
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_ecs_cluster.main` | **ECS** | `ECS > Clusters > Create cluster`. **Name**: `ml-training-cluster`. **Infrastructure**: AWS Fargate (no EC2). **Monitoring > Container Insights**: disabled (Off). |
-> | `aws_service_discovery_private_dns_namespace.main` | **Cloud Map** | `AWS Cloud Map > Namespaces > Create namespace`. **Name**: `ml-training.local`. **Type**: API calls and DNS queries in VPC. **VPC**: la tuya. |
-> | `aws_service_discovery_service.mlflow` | **Cloud Map** | Dentro del namespace: `Create service`. **Name**: `mlflow`. **DNS records**: A record, TTL 10s. **Routing policy**: MULTIVALUE. |
->
-> **Conceptualmente**:
-> - **ECS Cluster** = entidad organizadora de services + tasks. Aunque sea Fargate (sin EC2), igual necesitás un cluster. Es gratis: pagás las tasks, no el cluster.
-> - **Cloud Map / Service Discovery** = DNS interno automático de la VPC. El service `mlflow` (3.5.2.e) registra solo la IP de cada task, así otro container resuelve `mlflow.ml-training.local` sin importar los re-deploys.
-> - **Por qué no el ALB DNS directo**: clientes EXTERNOS (browser, GHA) → ALB; clientes INTERNOS (trainer en Batch) → Cloud Map, conexión task-to-task más barata y rápida (sin roundtrip por el ALB).
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_ecs_cluster.main` | **ECS** | `ECS > Clusters > Create cluster`. **Name**: `ml-training-cluster`. **Infrastructure**: AWS Fargate (no EC2). **Monitoring > Container Insights**: disabled (Off). |
+| `aws_service_discovery_private_dns_namespace.main` | **Cloud Map** | `AWS Cloud Map > Namespaces > Create namespace`. **Name**: `ml-training.local`. **Type**: API calls and DNS queries in VPC. **VPC**: la tuya. |
+| `aws_service_discovery_service.mlflow` | **Cloud Map** | Dentro del namespace: `Create service`. **Name**: `mlflow`. **DNS records**: A record, TTL 10s. **Routing policy**: MULTIVALUE. |
+
+**Conceptualmente**:
+- **ECS Cluster** = entidad organizadora de services + tasks. Aunque sea Fargate (sin EC2), igual necesitás un cluster. Es gratis: pagás las tasks, no el cluster.
+- **Cloud Map / Service Discovery** = DNS interno automático de la VPC. El service `mlflow` (3.5.2.e) registra solo la IP de cada task, así otro container resuelve `mlflow.ml-training.local` sin importar los re-deploys.
+- **Por qué no el ALB DNS directo**: clientes EXTERNOS (browser, GHA) → ALB; clientes INTERNOS (trainer en Batch) → Cloud Map, conexión task-to-task más barata y rápida (sin roundtrip por el ALB).
+
+</details>
 
 ```hcl
 resource "aws_ecs_cluster" "main" {
@@ -2467,18 +2466,21 @@ ECS Fargate distingue dos roles:
   artifacts. Por que separados: si el container es comprometido, el
   atacante solo obtiene los perms del task role (no ECR/Secrets).
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_iam_role.mlflow_exec` + attachment + inline policy | **IAM** | `IAM > Roles > Create role`. **Trusted entity**: AWS service > **Elastic Container Service Task**. **Permissions**: `AmazonECSTaskExecutionRolePolicy` (managed) + inline policy custom para `secretsmanager:GetSecretValue` sobre el secret RDS. **Role name**: `ml-training-mlflow-exec`. |
-> | `aws_iam_role.mlflow_task` + inline policy | **IAM** | Mismo wizard. **Role name**: `ml-training-mlflow-task`. **Permissions**: inline policy con `s3:GetObject/PutObject/DeleteObject/ListBucket` sobre el bucket `ml-training-artifacts-*`. |
->
-> **Conceptualmente — exec role vs task role es defense-in-depth**:
-> - **Exec role**: lo usa el agente Fargate ANTES de tu código — `docker pull` de ECR, `kms:Decrypt` del secret, logs a CloudWatch. El código de MLflow nunca ve esas creds.
-> - **Task role**: lo usa **tu container** corriendo (creds temporales vía metadata endpoint). Un `boto3.client('s3')` adentro usa estas.
-> - **El ataque que bloquea**: un RCE en MLflow **solo** obtiene el task role (S3 artifacts), **no** Secrets Manager ni ECR (esos son del exec role, fuera del container).
-> - **Trust policy `ecs-tasks.amazonaws.com`**: solo ECS Fargate puede asumir el rol (no usuarios ni otros services).
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_iam_role.mlflow_exec` + attachment + inline policy | **IAM** | `IAM > Roles > Create role`. **Trusted entity**: AWS service > **Elastic Container Service Task**. **Permissions**: `AmazonECSTaskExecutionRolePolicy` (managed) + inline policy custom para `secretsmanager:GetSecretValue` sobre el secret RDS. **Role name**: `ml-training-mlflow-exec`. |
+| `aws_iam_role.mlflow_task` + inline policy | **IAM** | Mismo wizard. **Role name**: `ml-training-mlflow-task`. **Permissions**: inline policy con `s3:GetObject/PutObject/DeleteObject/ListBucket` sobre el bucket `ml-training-artifacts-*`. |
+
+**Conceptualmente — exec role vs task role es defense-in-depth**:
+- **Exec role**: lo usa el agente Fargate ANTES de tu código — `docker pull` de ECR, `kms:Decrypt` del secret, logs a CloudWatch. El código de MLflow nunca ve esas creds.
+- **Task role**: lo usa **tu container** corriendo (creds temporales vía metadata endpoint). Un `boto3.client('s3')` adentro usa estas.
+- **El ataque que bloquea**: un RCE en MLflow **solo** obtiene el task role (S3 artifacts), **no** Secrets Manager ni ECR (esos son del exec role, fuera del container).
+- **Trust policy `ecs-tasks.amazonaws.com`**: solo ECS Fargate puede asumir el rol (no usuarios ni otros services).
+
+</details>
 
 ```hcl
 resource "aws_iam_role" "mlflow_exec" {
@@ -2530,7 +2532,7 @@ resource "aws_iam_role_policy" "mlflow_task_s3" {
 > **Nota — assume policy centralizada**: los trust policies (`ecs-tasks`, `ec2`,
 > `lambda`, `batch-service`, GHA-OIDC) viven como JSON estático en
 > `infra/modules/_shared/`; cada módulo hace `file("${path.module}/../_shared/<archivo>.json")`.
-> Antes se redeclaraban copy-paste en mlflow/reports/batch — ahora una sola fuente, sin drift.
+> Antes se redeclaraban copy-paste en mlflow/api/batch — ahora una sola fuente, sin drift.
 
 ##### 3.5.2.e — `ecs.tf` (parte 2/2) — Log group + Task Definition + Service
 
@@ -2544,19 +2546,22 @@ healthcheck, secrets). El service mantiene N replicas corriendo
 = [desired_count]` permite al scheduler bajar a 0 sin que el siguiente
 `terraform apply` lo vuelva a subir.
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_cloudwatch_log_group.mlflow` | **CloudWatch** | `CloudWatch > Log groups > Create log group`. **Name**: `/ecs/ml-training/mlflow`. **Retention**: 30 days (var.log_retention_days). |
-> | `aws_ecs_task_definition.mlflow` | **ECS** | `ECS > Task definitions > Create new task definition (JSON)`. **Family**: `ml-training-mlflow`. **Launch type**: Fargate. **OS/Arch**: Linux/x86_64. **CPU/Memory**: 1 vCPU / 3 GB (rightsizing de #9.4.2; antes 2 vCPU / 4 GB). **Task role**: el `mlflow_task` que creaste. **Task exec role**: el `mlflow_exec`. **Container**: name `mlflow`, image `<ecr-url>:v3.12.0`, port 5000, command `mlflow server ...`, env vars + secret `RDS_PASSWORD` desde Secrets Manager, log config awslogs, healthcheck `python urllib /health`. |
-> | `aws_ecs_service.mlflow` | **ECS** | `Cluster > Create service`. **Launch type**: Fargate. **Task definition**: el de arriba (latest revision). **Service name**: `mlflow`. **Desired tasks**: 1. **Networking > VPC**: la tuya, **subnets**: private, **SG**: `sg-mlflow`, **Public IP**: Disabled. **Load balancing**: enable, target group: `ml-training-tg-mlflow`. **Service discovery**: enable, namespace `ml-training.local`, service `mlflow`. |
->
-> **Conceptualmente — la trinidad ECS**:
-> - **Log group**: los stdout/stderr del container en CloudWatch (un stream por task, 30 días). Para debug post-mortem.
-> - **Task definition**: la "receta" inmutable (imagen, recursos, network, env). Cada cambio crea una revisión (`:1`, `:2`…); rollback = apuntar el service a una anterior.
-> - **Service**: el "manager" que mantiene N tasks vivas (self-healing) y hace **rolling deployment** (arranca la nueva, espera healthcheck, recién mata la vieja).
-> - **`ignore_changes = [desired_count]`**: clave — el scheduler (#3.10) baja a `0`/sube a `1`; sin esto, el próximo `terraform apply` lo re-encendería deshaciendo el scheduler.
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_cloudwatch_log_group.mlflow` | **CloudWatch** | `CloudWatch > Log groups > Create log group`. **Name**: `/ecs/ml-training/mlflow`. **Retention**: 30 days (var.log_retention_days). |
+| `aws_ecs_task_definition.mlflow` | **ECS** | `ECS > Task definitions > Create new task definition (JSON)`. **Family**: `ml-training-mlflow`. **Launch type**: Fargate. **OS/Arch**: Linux/x86_64. **CPU/Memory**: 1 vCPU / 3 GB (rightsizing de #9.4.2; antes 2 vCPU / 4 GB). **Task role**: el `mlflow_task` que creaste. **Task exec role**: el `mlflow_exec`. **Container**: name `mlflow`, image `<ecr-url>:v3.12.0`, port 5000, command `mlflow server ...`, env vars + secret `RDS_PASSWORD` desde Secrets Manager, log config awslogs, healthcheck `python urllib /health`. |
+| `aws_ecs_service.mlflow` | **ECS** | `Cluster > Create service`. **Launch type**: Fargate. **Task definition**: el de arriba (latest revision). **Service name**: `mlflow`. **Desired tasks**: 1. **Networking > VPC**: la tuya, **subnets**: private, **SG**: `sg-mlflow`, **Public IP**: Disabled. **Load balancing**: enable, target group: `ml-training-tg-mlflow`. **Service discovery**: enable, namespace `ml-training.local`, service `mlflow`. |
+
+**Conceptualmente — la trinidad ECS**:
+- **Log group**: los stdout/stderr del container en CloudWatch (un stream por task, 30 días). Para debug post-mortem.
+- **Task definition**: la "receta" inmutable (imagen, recursos, network, env). Cada cambio crea una revisión (`:1`, `:2`…); rollback = apuntar el service a una anterior.
+- **Service**: el "manager" que mantiene N tasks vivas (self-healing) y hace **rolling deployment** (arranca la nueva, espera healthcheck, recién mata la vieja).
+- **`ignore_changes = [desired_count]`**: clave — el scheduler (#3.10) baja a `0`/sube a `1`; sin esto, el próximo `terraform apply` lo re-encendería deshaciendo el scheduler.
+
+</details>
 
 ```hcl
 resource "aws_cloudwatch_log_group" "mlflow" {
@@ -2584,7 +2589,8 @@ resource "aws_ecs_task_definition" "mlflow" {
         join(" ", [
           "mlflow server",
           "--host 0.0.0.0 --port 5000",
-          "--allowed-hosts ${aws_lb.main.dns_name},${aws_lb.main.dns_name}:*,mlflow.${var.project}.local,mlflow.${var.project}.local:*",
+          # localhost = healthcheck del container; 10.* = healthcheck del ALB (Host = IP de la task).
+          "--allowed-hosts ${aws_lb.main.dns_name},${aws_lb.main.dns_name}:*,mlflow.${var.project}.local,mlflow.${var.project}.local:*,localhost,localhost:*,127.0.0.1,127.0.0.1:*,10.*",
           "--cors-allowed-origins http://${aws_lb.main.dns_name}",
           "--backend-store-uri postgresql://mlflow:$RDS_PASSWORD@${aws_db_instance.mlflow.address}:5432/mlflow",
           "--artifacts-destination s3://${var.artifacts_bucket}/artifacts",
@@ -2624,6 +2630,9 @@ resource "aws_ecs_service" "mlflow" {
   desired_count   = 1
   launch_type     = "FARGATE"
   propagate_tags  = "SERVICE"
+
+  # El ALB no chequea hasta que MLflow conecto con el RDS (frio tras un rebuild).
+  health_check_grace_period_seconds = 120
 
   network_configuration {
     subnets          = var.private_subnet_ids
@@ -2695,7 +2704,7 @@ output "rds_address" {
 > - ECS → Task Definitions → `ml-training-mlflow:N` (imagen custom de
 >   ECR, env vars MLFLOW_BACKEND_STORE_URI + ARTIFACT_STORE).
 > - Cloud Map (Service Discovery) → Namespaces → `<project>.local`
->   (interno, para que reports/batch resuelvan `mlflow.ml-training.local:5000`).
+>   (interno, para que api/batch resuelvan `mlflow.ml-training.local:5000`).
 > - Secrets Manager → `ml-training-rds-password` (con KMS aws/secretsmanager).
 > - CloudWatch → Log groups → `/ecs/ml-training/mlflow` (logs Fargate).
 
@@ -2751,303 +2760,27 @@ module "mlflow" {
 
 ---
 
-### 3.6 `modules/reports/` — Fargate nginx sirviendo S3
+### 3.6 — RETIRADO (`modules/reports/`)
 
-Sirve `s3://artifacts/{reports,artifacts}/` como sitio estatico bajo
-`http://<ALB>/reports/*` y `http://<ALB>/artifacts/*`. Usa el mismo ALB
-listener via `path-pattern` rules.
+El módulo `reports` (Fargate nginx + sidecar `aws s3 sync` que servía
+`s3://artifacts/{reports,artifacts}/` bajo `http://<ALB>/reports/*` y
+`/artifacts/*`) **se eliminó el 2026-08-11**; ver
+[ADR-006](adr/ADR-006-ruteo-alb-por-prefijos.md).
 
-Mecanismo: container = nginx + sidecar de `aws s3 sync` que copia el
-bucket a `/usr/share/nginx/html/` cada 60s. Costo: $0.50/mes Fargate +
-trafico S3 GET despreciable.
+Servía HTML que ya vive en dos lugares: el reporte del campeón es un artifact
+del run (`winner_dashboard/Winner_<VARIETY>.html`) que la UI embebe vía
+`GET /api/varieties/{variety}/dashboard`, y MLflow —que corre con
+`--serve-artifacts` en el mismo ALB— ya expone los artifacts de cualquier run.
+Mantenerlo costaba un repo ECR, un target group + 2 listener rules, un service
+Fargate, dos IAM roles, un log group y ~$1.70/mes.
 
-#### 3.6.1 `modules/reports/variables.tf`
+El número de sección **no se recicla**: las referencias `#3.6` que sobrevivan en
+otros documentos caen acá a propósito. La numeración de #3.7 en adelante queda
+como estaba.
 
-```hcl
-variable "project" { type = string }
-variable "vpc_id" { type = string }
-variable "private_subnet_ids" { type = list(string) }
-variable "sg_mlflow_id" { type = string } # SG con ingress :80 desde sg-alb; reports lo reusa
-variable "ecs_cluster_id" { type = string }
-variable "alb_listener_arn" { type = string }
-variable "artifacts_bucket" { type = string }
-variable "artifacts_bucket_arn" { type = string }
-variable "reports_image" { type = string }
-variable "log_retention_days" { type = number }
-```
-
-> **Por qué reusa `sg_mlflow_id` y no `sg_alb_id`**: el task de reports necesita
-> ingress :80 desde el ALB, y `sg_mlflow` ya abre :80 desde `sg_alb`. Pasarle
-> `sg_alb_id` directo haría que aceptara :80 desde `0.0.0.0/0` (la regla de
-> `sg_alb`) — peligroso y no coincide con lo que el ALB realmente envía.
-
-#### 3.6.2 `modules/reports/main.tf`
-
-> **Equivalente en AWS Console — vista general del modulo reports**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_lb_target_group.reports` | **EC2 > Target Groups** | `Create target group > IP addresses`. **Name**: `ml-training-tg-reports`. HTTP/80. Health check path: `/healthz`. |
-> | `aws_lb_listener_rule.reports_path` | **EC2 > Load Balancers > [ALB] > Listeners > HTTP:80 > Manage rules** | `Insert rule`. **Priority**: 100 (menor = mas prioritario). **IF Path is `/reports/*` OR `/reports` OR `/artifacts/*` OR `/artifacts`** → **THEN Forward to** `ml-training-tg-reports`. Los 4 paths son necesarios: el `/*` matchea `/reports/foo.html` pero NO matchea el listado raw `/reports` (sin slash final); por eso se incluyen ambas variantes. Default action (forward a MLflow TG) queda como fallback. |
-> | `aws_iam_role.reports_exec` + `reports_task` | **IAM** | Mismo wizard que MLflow exec/task roles, pero el task role tiene `s3:GetObject + ListBucket` solo (no PUT — reports es read-only sobre artifacts). |
-> | `aws_cloudwatch_log_group.reports` | **CloudWatch** | `Create log group`. Name: `/ecs/ml-training/reports`. |
-> | `aws_ecs_task_definition.reports` | **ECS > Task definitions** | Mismo wizard. CPU/Mem: 0.5 vCPU / 1 GB (es solo nginx). Image: `<ecr-url>/ml-training-reports:latest`. Env: `S3_BUCKET=<artifacts-bucket>`. |
-> | `aws_ecs_service.reports` | **ECS > Cluster > Services** | Mismo wizard. **Cluster**: el `ml-training-cluster` ya existente (NO crear otro). **Service name**: `reports`. **Target group**: el de reports. |
->
-> **Conceptualmente — el patrón "Fargate sidecar de S3"**:
-> - Reports es nginx sirviendo HTML estático que viene de S3. Tres formas: (1) **CloudFront + S3** (más barato, pero dashboards públicos u OAC); (2) **API GW + Lambda + S3** (serverless, $$$$ por request); (3) **Fargate nginx + sidecar `aws s3 sync`** (este — $4-5/mes, reusa el ALB y mantiene los reports privados tras el SG).
-> - **El truco**: reusa el ALB (ahorra $16/mes), el cluster ECS y el SG `sg_mlflow`.
-> - **Listener rules ORDENADAS por priority**: el ALB evalúa de menor a mayor; `priority=100` corre antes del default action (siempre último).
-
-```hcl
-data "aws_region" "current" {}
-
-resource "aws_lb_target_group" "reports" {
-  name        = "${var.project}-tg-reports"
-  port        = 80
-  protocol    = "HTTP"
-  target_type = "ip"
-  vpc_id      = var.vpc_id
-
-  health_check {
-    path                = "/healthz"
-    interval            = 30
-    timeout             = 10
-    healthy_threshold   = 2
-    unhealthy_threshold = 5
-    matcher             = "200"
-  }
-}
-
-resource "aws_lb_listener_rule" "reports_path" {
-  listener_arn = var.alb_listener_arn
-  priority     = 100
-
-  action {
-    type             = "forward"
-    target_group_arn = aws_lb_target_group.reports.arn
-  }
-  condition {
-    path_pattern { values = ["/reports/*", "/reports", "/artifacts/*", "/artifacts"] }
-  }
-}
-
-resource "aws_iam_role" "reports_exec" {
-  name               = "${var.project}-reports-exec"
-  assume_role_policy = file("${path.module}/../_shared/assume-ecs-tasks.json")
-}
-
-resource "aws_iam_role_policy_attachment" "reports_exec" {
-  role       = aws_iam_role.reports_exec.name
-  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
-}
-
-resource "aws_iam_role" "reports_task" {
-  name               = "${var.project}-reports-task"
-  assume_role_policy = file("${path.module}/../_shared/assume-ecs-tasks.json")
-}
-
-resource "aws_iam_role_policy" "reports_task_s3" {
-  role = aws_iam_role.reports_task.id
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect   = "Allow"
-      Action   = ["s3:GetObject", "s3:ListBucket"]
-      Resource = [var.artifacts_bucket_arn, "${var.artifacts_bucket_arn}/*"]
-    }]
-  })
-}
-
-resource "aws_cloudwatch_log_group" "reports" {
-  name              = "/ecs/${var.project}/reports"
-  retention_in_days = var.log_retention_days
-}
-
-resource "aws_ecs_task_definition" "reports" {
-  family                   = "${var.project}-reports"
-  network_mode             = "awsvpc"
-  requires_compatibilities = ["FARGATE"]
-  cpu                      = "512"  # 0.5 vCPU
-  memory                   = "1024" # 1 GB
-  execution_role_arn       = aws_iam_role.reports_exec.arn
-  task_role_arn            = aws_iam_role.reports_task.arn
-
-  container_definitions = jsonencode([
-    {
-      name         = "reports"
-      image        = var.reports_image
-      essential    = true
-      portMappings = [{ containerPort = 80, protocol = "tcp" }]
-      environment = [
-        { name = "S3_BUCKET", value = var.artifacts_bucket },
-        { name = "AWS_DEFAULT_REGION", value = data.aws_region.current.region }
-      ]
-      logConfiguration = {
-        logDriver = "awslogs"
-        options = {
-          awslogs-group         = aws_cloudwatch_log_group.reports.name
-          awslogs-region        = data.aws_region.current.region
-          awslogs-stream-prefix = "reports"
-        }
-      }
-    }
-  ])
-}
-
-resource "aws_ecs_service" "reports" {
-  name            = "reports"
-  cluster         = var.ecs_cluster_id
-  task_definition = aws_ecs_task_definition.reports.arn
-  desired_count   = 1
-  launch_type     = "FARGATE"
-
-  network_configuration {
-    subnets          = var.private_subnet_ids
-    security_groups  = [var.sg_mlflow_id]
-    assign_public_ip = false
-  }
-
-  load_balancer {
-    target_group_arn = aws_lb_target_group.reports.arn
-    container_name   = "reports"
-    container_port   = 80
-  }
-
-  lifecycle {
-    ignore_changes = [desired_count]
-  }
-}
-```
-
-#### 3.6.3 `modules/reports/outputs.tf`
-
-```hcl
-output "service_name" { value = aws_ecs_service.reports.name }
-```
-
-> **En consola AWS veras**:
-> - EC2 → Load Balancers → `ml-training-alb` → Listeners → HTTP:80 →
->   Rules: 2 nuevas con `path-pattern=/reports/*` y `/artifacts/*` que
->   ruteo al target group `ml-training-tg-reports`. Default (/) sigue
->   yendo al de MLflow.
-> - EC2 → Target Groups → `ml-training-tg-reports` (health=200 en
->   `/healthz`).
-> - ECS → Cluster `ml-training-cluster` → Services → `reports` (segundo
->   service, mismo cluster que MLflow). Task definition con imagen
->   custom de ECR `ml-training-reports`.
-> - CloudWatch → Log groups → `/ecs/ml-training/reports`.
-
-#### 3.6.4 `docker/reports/Dockerfile`
-
-Imagen custom: nginx + `aws s3 sync` cada 60s en background.
-
-> **NO usar `nginx:*-alpine` + `apk add aws-cli`** aqui: en esas imagenes el
-> `pyexpat`/`expat` esta desalineado y tumba CUALQUIER invocacion de `aws` (el
-> `aws s3 sync` del entrypoint falla en silencio y `/reports` queda vacio). El
-> porque esta en el comentario del propio Dockerfile. (El compose local en
-> #4.5.2 SI usa `nginx:alpine` porque ahi se montan dirs del host y NO hay
-> aws-cli.)
-
-```dockerfile
-FROM nginx:1.27
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-         curl unzip ca-certificates dumb-init \
-    && curl -sSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip \
-    && unzip -q /tmp/awscliv2.zip -d /tmp \
-    && /tmp/aws/install \
-    && rm -rf /tmp/aws /tmp/awscliv2.zip \
-    && apt-get purge -y unzip \
-    && apt-get autoremove -y \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY docker/reports/nginx.conf /etc/nginx/conf.d/default.conf
-COPY docker/reports/entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
-
-EXPOSE 80
-ENTRYPOINT ["/usr/bin/dumb-init", "--", "/entrypoint.sh"]
-```
-
-#### 3.6.5 `docker/reports/nginx.conf`
-
-```nginx
-server {
-  listen 80 default_server;
-  server_name _;
-
-  location = /healthz {
-    access_log off;
-    return 200 "ok\n";
-    add_header Content-Type text/plain;
-  }
-
-  location / {
-    root /usr/share/nginx/html;
-    autoindex on;
-    autoindex_exact_size off;
-    autoindex_localtime on;
-    add_header Cache-Control "no-store";
-  }
-}
-```
-
-#### 3.6.6 `docker/reports/entrypoint.sh`
-
-```bash
-#!/bin/bash
-set -e
-
-: "${S3_BUCKET:?S3_BUCKET requerido}"
-: "${AWS_DEFAULT_REGION:?AWS_DEFAULT_REGION requerido}"
-
-mkdir -p /usr/share/nginx/html/reports /usr/share/nginx/html/artifacts
-
-aws s3 sync "s3://${S3_BUCKET}/reports/"   /usr/share/nginx/html/reports/   --no-progress || true
-aws s3 sync "s3://${S3_BUCKET}/artifacts/" /usr/share/nginx/html/artifacts/ --no-progress || true
-
-(
-  while true; do
-    sleep 60
-    aws s3 sync "s3://${S3_BUCKET}/reports/"   /usr/share/nginx/html/reports/   --delete --no-progress >/dev/null 2>&1 || true
-    aws s3 sync "s3://${S3_BUCKET}/artifacts/" /usr/share/nginx/html/artifacts/ --delete --no-progress >/dev/null 2>&1 || true
-  done
-) &
-
-exec nginx -g 'daemon off;'
-```
-
-#### 3.6.7 Apendear `module "reports"` en `infra/envs/prod/main.tf`
-
-Pegar AL FINAL de `infra/envs/prod/main.tf` (despues de
-`module "mlflow"` de #3.5.4):
-
-```hcl
-module "reports" {
-  source = "../../modules/reports"
-
-  project              = var.project
-  vpc_id               = module.network.vpc_id
-  private_subnet_ids   = module.network.private_subnet_ids
-  sg_mlflow_id         = module.network.sg_mlflow_id
-  ecs_cluster_id       = module.mlflow.cluster_id
-  alb_listener_arn     = module.mlflow.alb_listener_arn
-  artifacts_bucket     = module.storage.artifacts_bucket
-  artifacts_bucket_arn = module.storage.artifacts_bucket_arn
-  reports_image        = "${module.storage.ecr_reports_url}:${var.reports_image_tag}"
-  log_retention_days   = var.log_retention_days
-}
-```
-
-> **Checkpoint**: `reports` reusa el `cluster_id` y `alb_listener_arn`
-> de `module.mlflow` — por eso #3.5.4 **tiene que estar antes**. Si
-> intentas validar sin haber pegado mlflow, vas a ver "Reference to
-> undeclared module module.mlflow".
-
-> **Gotcha #3.6**: la imagen `reports` requiere `docker/reports/{Dockerfile,nginx.conf,entrypoint.sh}` (#3.6.4-3.6.6). Si no los creaste, `task ecr:build` fallará luego con "Cannot locate specified Dockerfile" (`terraform validate` pasa porque no toca Docker).
+**Si necesitás recuperarlo**, el contenido íntegro (Terraform + Dockerfile +
+nginx.conf + entrypoint.sh) está en el historial:
+`git show <commit>^:docs/02-produccion-aws.md`.
 
 ---
 
@@ -3093,21 +2826,25 @@ variable "log_retention_days" { type = number }
 > 📂 **Pegar este bloque en**: `infra/modules/batch/iam.tf`
 > (el `main.tf` del mismo modulo lo cubrimos en #3.7.3 a continuacion).
 >
-> **Equivalente en AWS Console — los 4 roles IAM del modulo batch**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_iam_role.batch_instance` + `aws_iam_instance_profile.batch` | **IAM** | `IAM > Roles > Create role`. **Trusted entity**: AWS service > **EC2**. **Permissions**: `AmazonEC2ContainerServiceforEC2Role` (managed). **Name**: `ml-training-batch-instance`. Despues `IAM > Instance Profiles` (deprecated en Console moderna — el wizard de role crea el instance profile automaticamente). |
-> | `aws_iam_role.job` + 2 inline policies (S3 + CloudWatch) | **IAM** | `Create role`. **Trusted entity**: AWS service > **Elastic Container Service Task**. **Permissions**: 2 inline policies — (a) S3: Get/Put/List sobre buckets data y artifacts; (b) CloudWatch: PutMetricData. **Name**: `ml-training-job-role`. |
-> | `aws_iam_role.exec` | **IAM** | Mismo wizard. **Permissions**: `AmazonECSTaskExecutionRolePolicy` (managed). **Name**: `ml-training-job-exec`. |
-> | `aws_iam_role.batch_service` | **IAM** | `Create role`. **Trusted entity**: AWS service > **AWS Batch**. **Permissions**: `AWSBatchServiceRole` (managed). **Name**: `ml-training-batch-service`. |
->
-> **Conceptualmente — por qué CUATRO roles distintos**:
-> - **instance**: lo asume **la EC2** que Batch arranca; le deja reportar al cluster ECS subyacente.
-> - **job (task role)**: lo asume **tu container** (el trainer). Permisos S3 read/write + CloudWatch PutMetric — lo único que tu código Python ve.
-> - **exec**: lo asume **el agente ECS** ANTES del container; pull de ECR + logs.
-> - **batch_service**: lo asume **AWS Batch** para gestionar los compute environments (crear/destruir/escalar EC2s).
-> - **Por qué tanta separación**: **least privilege**. Comprometer el trainer (job role) no da destruir EC2s (batch_service), modificar el cluster (instance) ni leer secrets.
+
+<details>
+<summary><strong>Equivalente en AWS Console</strong> — los 4 roles IAM del modulo batch y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_iam_role.batch_instance` + `aws_iam_instance_profile.batch` | **IAM** | `IAM > Roles > Create role`. **Trusted entity**: AWS service > **EC2**. **Permissions**: `AmazonEC2ContainerServiceforEC2Role` (managed). **Name**: `ml-training-batch-instance`. Despues `IAM > Instance Profiles` (deprecated en Console moderna — el wizard de role crea el instance profile automaticamente). |
+| `aws_iam_role.job` + 2 inline policies (S3 + CloudWatch) | **IAM** | `Create role`. **Trusted entity**: AWS service > **Elastic Container Service Task**. **Permissions**: 2 inline policies — (a) S3: Get/Put/List sobre buckets data y artifacts; (b) CloudWatch: PutMetricData. **Name**: `ml-training-job-role`. |
+| `aws_iam_role.exec` | **IAM** | Mismo wizard. **Permissions**: `AmazonECSTaskExecutionRolePolicy` (managed). **Name**: `ml-training-job-exec`. |
+| `aws_iam_role.batch_service` | **IAM** | `Create role`. **Trusted entity**: AWS service > **AWS Batch**. **Permissions**: `AWSBatchServiceRole` (managed). **Name**: `ml-training-batch-service`. |
+
+**Conceptualmente — por qué CUATRO roles distintos**:
+- **instance**: lo asume **la EC2** que Batch arranca; le deja reportar al cluster ECS subyacente.
+- **job (task role)**: lo asume **tu container** (el trainer). Permisos S3 read/write + CloudWatch PutMetric — lo único que tu código Python ve.
+- **exec**: lo asume **el agente ECS** ANTES del container; pull de ECR + logs.
+- **batch_service**: lo asume **AWS Batch** para gestionar los compute environments (crear/destruir/escalar EC2s).
+- **Por qué tanta separación**: **least privilege**. Comprometer el trainer (job role) no da destruir EC2s (batch_service), modificar el cluster (instance) ni leer secrets.
+
+</details>
 
 ```hcl
 resource "aws_iam_role" "batch_instance" {
@@ -3212,18 +2949,21 @@ resource "aws_cloudwatch_log_group" "batch" {
 total fuera de horario). `ignore_changes = desired_vcpus` evita
 drift cuando Batch scaling lo cambia entre apply y apply.
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_batch_compute_environment.spot` | **AWS Batch** | `Batch > Compute environments > Create`. **Type**: Managed. **Name**: `ml-training-ce-spot`. **Provisioning model**: **Spot** (importante). **Bid percentage**: 70 (paga max 70% del precio On-Demand, default de `var.spot_bid_percentage`). **Allocation strategy**: SPOT_CAPACITY_OPTIMIZED. **Min/Max vCPUs**: 0 / 16. **Instance types**: `c6i.2xlarge`. **VPC**: la tuya, **Subnets**: las private, **SG**: `sg-batch`. **Instance role**: `ml-training-batch-instance`. **Service role**: `ml-training-batch-service`. |
-> | `aws_batch_compute_environment.ondemand` | **AWS Batch** | Mismo wizard pero **Provisioning model**: **On-Demand** (EC2). **Allocation strategy**: BEST_FIT_PROGRESSIVE. Resto igual. |
->
-> **Conceptualmente — Compute Environment = "pool autoscaleable de EC2s"**:
-> - Al submitear un job, Batch mira la queue → su CE → si no hay capacidad **arranca una EC2** del tipo configurado, y la **apaga** al terminar (escala a `min_vcpus=0`). Pagás EC2 solo durante el job (~$0.03/h c6i.2xlarge Spot).
-> - **Spot vs On-Demand**: Spot = EC2 sobrantes a 60-90% off, pero AWS puede **interrumpir** con 2 min de aviso (Batch re-encola según `retry_strategy`). On-Demand = precio full, sin interrupción. Jobs cortos (<30 min) → Spot; largos (>4h) o HPO costoso → On-Demand. El dispatcher (#3.9) elige según `tuning`.
-> - **`min_vcpus=0`**: escala a cero sin jobs (sin esto, EC2s idle cuestan $$$).
-> - **`ignore_changes = desired_vcpus`**: Batch lo ajusta según carga; Terraform no debe "arreglarlo" en cada apply.
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_batch_compute_environment.spot` | **AWS Batch** | `Batch > Compute environments > Create`. **Type**: Managed. **Name**: `ml-training-ce-spot`. **Provisioning model**: **Spot** (importante). **Bid percentage**: 70 (paga max 70% del precio On-Demand, default de `var.spot_bid_percentage`). **Allocation strategy**: SPOT_CAPACITY_OPTIMIZED. **Min/Max vCPUs**: 0 / 16. **Instance types**: `c6i.2xlarge`. **VPC**: la tuya, **Subnets**: las private, **SG**: `sg-batch`. **Instance role**: `ml-training-batch-instance`. **Service role**: `ml-training-batch-service`. |
+| `aws_batch_compute_environment.ondemand` | **AWS Batch** | Mismo wizard pero **Provisioning model**: **On-Demand** (EC2). **Allocation strategy**: BEST_FIT_PROGRESSIVE. Resto igual. |
+
+**Conceptualmente — Compute Environment = "pool autoscaleable de EC2s"**:
+- Al submitear un job, Batch mira la queue → su CE → si no hay capacidad **arranca una EC2** del tipo configurado, y la **apaga** al terminar (escala a `min_vcpus=0`). Pagás EC2 solo durante el job (~$0.03/h c6i.2xlarge Spot).
+- **Spot vs On-Demand**: Spot = EC2 sobrantes a 60-90% off, pero AWS puede **interrumpir** con 2 min de aviso (Batch re-encola según `retry_strategy`). On-Demand = precio full, sin interrupción. Jobs cortos (<30 min) → Spot; largos (>4h) o HPO costoso → On-Demand. El dispatcher (#3.9) elige según `tuning`.
+- **`min_vcpus=0`**: escala a cero sin jobs (sin esto, EC2s idle cuestan $$$).
+- **`ignore_changes = desired_vcpus`**: Batch lo ajusta según carga; Terraform no debe "arreglarlo" en cada apply.
+
+</details>
 
 ```hcl
 resource "aws_batch_compute_environment" "spot" {
@@ -3288,16 +3028,19 @@ Una queue por CE. El Lambda dispatcher (#3.9.5) elige queue por
 `tuning`: `prod_xl → ondemand`, resto → spot. Priority=1 en ambas
 (no hay queueing entre ellas, son disjuntas).
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_batch_job_queue.spot` | **AWS Batch** | `Batch > Job queues > Create`. **Name**: `ml-training-job-queue-spot`. **State**: Enabled. **Priority**: 1. **Connected compute environments > Add**: `ml-training-ce-spot`, order 1. |
-> | `aws_batch_job_queue.ondemand` | **AWS Batch** | Mismo wizard, name `-ondemand`, conectado a `ml-training-ce-ondemand`. |
->
-> **Conceptualmente — Queue es donde "depositás" jobs**:
-> - El dispatcher hace `aws batch submit-job --job-queue …`; el job pasa `SUBMITTED → PENDING → RUNNABLE` y, cuando hay capacidad en el CE, `STARTING → RUNNING → SUCCEEDED/FAILED`.
-> - **Por qué 2 queues y no una con 2 CEs**: una queue multi-CE haría spillover (si CE-A se llena, usa CE-B). Con 2 queues separadas el dispatcher elige explícito — `prod_xl` SIEMPRE OD, resto SIEMPRE Spot, sin riesgo de spillover.
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_batch_job_queue.spot` | **AWS Batch** | `Batch > Job queues > Create`. **Name**: `ml-training-job-queue-spot`. **State**: Enabled. **Priority**: 1. **Connected compute environments > Add**: `ml-training-ce-spot`, order 1. |
+| `aws_batch_job_queue.ondemand` | **AWS Batch** | Mismo wizard, name `-ondemand`, conectado a `ml-training-ce-ondemand`. |
+
+**Conceptualmente — Queue es donde "depositás" jobs**:
+- El dispatcher hace `aws batch submit-job --job-queue …`; el job pasa `SUBMITTED → PENDING → RUNNABLE` y, cuando hay capacidad en el CE, `STARTING → RUNNING → SUCCEEDED/FAILED`.
+- **Por qué 2 queues y no una con 2 CEs**: una queue multi-CE haría spillover (si CE-A se llena, usa CE-B). Con 2 queues separadas el dispatcher elige explícito — `prod_xl` SIEMPRE OD, resto SIEMPRE Spot, sin riesgo de spillover.
+
+</details>
 
 ```hcl
 resource "aws_batch_job_queue" "spot" {
@@ -3330,17 +3073,20 @@ El campo `command = ["--varieties","POP","--tuning","smoke"]` es default
 solo reintenta cuando AWS Spot mata el host (no en error del trainer).
 `timeout = job_attempt_seconds` (default 28800 = 8h) corta jobs colgados.
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_batch_job_definition.trainer` | **AWS Batch** | `Batch > Job definitions > Create`. **Type**: Single-node. **Platform type**: EC2 (no Fargate — necesitamos c6i.2xlarge). **Name**: `ml-training-trainer`. **Container properties**: **Image**: `<ecr-url>/ml-training:v0.1.0`, **vCPUs**: 8, **Memory**: 14000 MiB, **Command**: `["--varieties","POP","--tuning","smoke"]` (default; el dispatcher lo sobreescribe). **Job role**: `ml-training-job-role`. **Execution role**: `ml-training-job-exec`. **Network**: sin `networkConfiguration` (assignPublicIp es solo Fargate; en EC2 la IP publica la define la subnet/compute environment). **Environment variables**: `MLFLOW_TRACKING_URI`, `S3_ARTIFACTS_BUCKET`, etc. **Log configuration**: awslogs, group `/aws/batch/ml-training`. **Timeout**: 28800 sec (8h). **Retry strategy**: attempts=2 con `evaluate_on_exit` para reintentar solo en interrupciones Spot. |
->
-> **Conceptualmente — Job Definition = "receta inmutable de cómo correr el trainer"**:
-> - Plantilla: al submitear, Batch lanza un container basado en ella; podés sobreescribir campos por submit (el dispatcher cambia `command` para variar `--varieties`).
-> - **Cada cambio crea una REVISION** (`:1`, `:2`…); rollback = apuntar a una anterior.
-> - **`retry_strategy` con `evaluate_on_exit`**: sin reglas, AWS reintenta cualquier fallo (incluido un bug) y gastás $$$. Con reglas: `Host EC2*` (Spot mató la EC2) → RETRY; `*` (cualquier otro, incl. exit code del trainer) → EXIT.
-> - **`timeout = 28800`** (8h): mata jobs colgados para no pagar EC2 de más.
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_batch_job_definition.trainer` | **AWS Batch** | `Batch > Job definitions > Create`. **Type**: Single-node. **Platform type**: EC2 (no Fargate — necesitamos c6i.2xlarge). **Name**: `ml-training-trainer`. **Container properties**: **Image**: `<ecr-url>/ml-training:v0.1.0`, **vCPUs**: 8, **Memory**: 14000 MiB, **Command**: `["--varieties","POP","--tuning","smoke"]` (default; el dispatcher lo sobreescribe). **Job role**: `ml-training-job-role`. **Execution role**: `ml-training-job-exec`. **Network**: sin `networkConfiguration` (assignPublicIp es solo Fargate; en EC2 la IP publica la define la subnet/compute environment). **Environment variables**: `MLFLOW_TRACKING_URI`, `S3_ARTIFACTS_BUCKET`, etc. **Log configuration**: awslogs, group `/aws/batch/ml-training`. **Timeout**: 28800 sec (8h). **Retry strategy**: attempts=2 con `evaluate_on_exit` para reintentar solo en interrupciones Spot. |
+
+**Conceptualmente — Job Definition = "receta inmutable de cómo correr el trainer"**:
+- Plantilla: al submitear, Batch lanza un container basado en ella; podés sobreescribir campos por submit (el dispatcher cambia `command` para variar `--varieties`).
+- **Cada cambio crea una REVISION** (`:1`, `:2`…); rollback = apuntar a una anterior.
+- **`retry_strategy` con `evaluate_on_exit`**: sin reglas, AWS reintenta cualquier fallo (incluido un bug) y gastás $$$. Con reglas: `Host EC2*` (Spot mató la EC2) → RETRY; `*` (cualquier otro, incl. exit code del trainer) → EXIT.
+- **`timeout = 28800`** (8h): mata jobs colgados para no pagar EC2 de más.
+
+</details>
 
 ```hcl
 resource "aws_batch_job_definition" "trainer" {
@@ -3373,8 +3119,6 @@ resource "aws_batch_job_definition" "trainer" {
     environment = [
       { name = "MLFLOW_TRACKING_URI", value = var.tracking_uri },
       { name = "S3_ARTIFACTS_BUCKET", value = var.artifacts_bucket },
-      { name = "S3_ARTIFACTS_PREFIX", value = "artifacts" },
-      { name = "S3_REPORTS_PREFIX", value = "reports" },
       { name = "AWS_DEFAULT_REGION", value = data.aws_region.current.region },
       { name = "PYTHONUNBUFFERED", value = "1" }
     ]
@@ -3431,7 +3175,7 @@ output "log_group_name" { value = aws_cloudwatch_log_group.batch.name }
 #### 3.7.5 Apendear `module "batch"` en `infra/envs/prod/main.tf`
 
 Pegar AL FINAL de `infra/envs/prod/main.tf` (despues de
-`module "reports"` de #3.6.7):
+`module "mlflow"` de #3.5.4):
 
 ```hcl
 module "batch" {
@@ -3495,22 +3239,25 @@ variable "mape_alarm_threshold" { type = number }
 
 #### 3.8.2 `modules/monitoring/main.tf`
 
-> **Equivalente en AWS Console — el patron SNS + CloudWatch Alarms**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_sns_topic.alerts` | **SNS** | `SNS > Topics > Create topic`. **Type**: Standard. **Name**: `ml-training-alerts`. |
-> | `aws_sns_topic_subscription.email` | **SNS** | Dentro del topic: `Create subscription`. **Protocol**: Email. **Endpoint**: `abantodca@gmail.com`. Status queda en **PendingConfirmation** hasta que clickees el mail "AWS Notification - Subscription Confirmation". |
-> | `aws_cloudwatch_metric_alarm.batch_failed` | **CloudWatch** | `CloudWatch > Alarms > Create alarm > Select metric > Batch > By Job Queue`. Selecciona la metrica `FailedJobs` con dim `JobQueue=ml-training-job-queue-spot`. Statistic: Sum. Period: 5 min. Threshold: `>= 1`. Notification: SNS topic `ml-training-alerts`. |
-> | `aws_cloudwatch_metric_alarm.mape_high` (1 por variedad) | **CloudWatch** | Mismo wizard pero `Custom namespace > ml-training/Training > MAPE`, dimension `variety=<X>`. Threshold: `> 20%`. **Treat missing data**: notBreaching (importante: si no hay datos, no dispares falsa alarma — por defecto Console pone "missing" que causa false positives). |
-> | `aws_cloudwatch_metric_alarm.alb_5xx` | **CloudWatch** | Mismo wizard, namespace `AWS/ApplicationELB > Per AppELB Metrics`, metric `HTTPCode_Target_5XX_Count`. Threshold: `> 10` en 2 periodos consecutivos de 5 min. |
->
-> **Conceptualmente — el pipeline de alertas**:
-> - **SNS Topic** = canal pub/sub central: todas las alarmas (CloudWatch, dispatcher, EventBridge) publican acá y un solo subscriber (tu email) recibe todo. Agregar Slack/PagerDuty después no toca las alarmas.
-> - **CloudWatch Alarm** = evalúa una métrica; al pasar `OK → ALARM` publica al SNS de `alarm_actions`.
-> - **`for_each` en mape_high**: una alarma POR variedad, así el mail dice "MAPE de POP superó 20%" (debug instantáneo).
-> - **`treat_missing_data = notBreaching`**: sin datos (no entrenaste hoy) queda en `INSUFFICIENT_DATA`, no dispara (el default de Console daría falsa alarma).
-> - **`evaluation_periods = 2` en ALB 5xx**: exige 2 periodos consecutivos para no disparar por un spike transient. MAPE usa 1 (el trainer publica 1 valor por run).
+<details>
+<summary><strong>Equivalente en AWS Console</strong> — el patron SNS + CloudWatch Alarms y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_sns_topic.alerts` | **SNS** | `SNS > Topics > Create topic`. **Type**: Standard. **Name**: `ml-training-alerts`. |
+| `aws_sns_topic_subscription.email` | **SNS** | Dentro del topic: `Create subscription`. **Protocol**: Email. **Endpoint**: `abantodca@gmail.com`. Status queda en **PendingConfirmation** hasta que clickees el mail "AWS Notification - Subscription Confirmation". |
+| `aws_cloudwatch_metric_alarm.batch_failed` | **CloudWatch** | `CloudWatch > Alarms > Create alarm > Select metric > Batch > By Job Queue`. Selecciona la metrica `FailedJobs` con dim `JobQueue=ml-training-job-queue-spot`. Statistic: Sum. Period: 5 min. Threshold: `>= 1`. Notification: SNS topic `ml-training-alerts`. |
+| `aws_cloudwatch_metric_alarm.mape_high` (1 por variedad) | **CloudWatch** | Mismo wizard pero `Custom namespace > ml-training/Training > MAPE`, dimension `variety=<X>`. Threshold: `> 20%`. **Treat missing data**: notBreaching (importante: si no hay datos, no dispares falsa alarma — por defecto Console pone "missing" que causa false positives). |
+| `aws_cloudwatch_metric_alarm.alb_5xx` | **CloudWatch** | Mismo wizard, namespace `AWS/ApplicationELB > Per AppELB Metrics`, metric `HTTPCode_Target_5XX_Count`. Threshold: `> 10` en 2 periodos consecutivos de 5 min. |
+
+**Conceptualmente — el pipeline de alertas**:
+- **SNS Topic** = canal pub/sub central: todas las alarmas (CloudWatch, dispatcher, EventBridge) publican acá y un solo subscriber (tu email) recibe todo. Agregar Slack/PagerDuty después no toca las alarmas.
+- **CloudWatch Alarm** = evalúa una métrica; al pasar `OK → ALARM` publica al SNS de `alarm_actions`.
+- **`for_each` en mape_high**: una alarma POR variedad, así el mail dice "MAPE de POP superó 20%" (debug instantáneo).
+- **`treat_missing_data = notBreaching`**: sin datos (no entrenaste hoy) queda en `INSUFFICIENT_DATA`, no dispara (el default de Console daría falsa alarma).
+- **`evaluation_periods = 2` en ALB 5xx**: exige 2 periodos consecutivos para no disparar por un spike transient. MAPE usa 1 (el trainer publica 1 valor por run).
+
+</details>
 
 ```hcl
 resource "aws_sns_topic" "alerts" {
@@ -3523,6 +3270,9 @@ resource "aws_sns_topic_subscription" "email" {
   endpoint  = var.alert_email
 }
 
+# Red de seguridad, NO el canal principal: AWS Batch no publica metricas de job
+# nativamente, asi que esta alarma solo vive si vos emitis FailedJobs. Lo que
+# realmente avisa de un job caido es la EventBridge rule -> notifier de #3.9.3.
 resource "aws_cloudwatch_metric_alarm" "batch_failed" {
   alarm_name          = "${var.project}-batch-job-failed"
   comparison_operator = "GreaterThanOrEqualToThreshold"
@@ -3675,22 +3425,26 @@ variable "lambdas_src_dir" { type = string }
 > (el modulo `lambdas/` esta split en 3 archivos: `dispatcher.tf`
 > (esta seccion) + `notifier.tf` (#3.9.3) + `outputs.tf` (#3.9.4)).
 >
-> **Equivalente en AWS Console — pieza por pieza del dispatcher**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `data "archive_file"` | **(local Terraform)** | NO es AWS — Terraform comprime localmente `dispatcher.py` → `dispatcher.zip`. En Console, vos tendrias que hacer el `zip` a mano antes de subir. |
-> | `aws_iam_role.dispatcher` + inline policy | **IAM** | `IAM > Roles > Create role > AWS service > Lambda`. **Permissions**: inline policy con `batch:SubmitJob`, `batch:DescribeJobs`, `batch:TagResource` sobre las 2 queues + job-def, y `logs:Create*/PutLogEvents` para CloudWatch. **Name**: `ml-training-dispatcher`. ⚠️ El ARN de la job-def debe ir **con y sin** `:revision` (`...trainer` y `...trainer:*`): SubmitJob por NAME autoriza contra el ARN sin revision, que no matchea el `:*`. Y `TagResource` es obligatorio porque `submit_job` pasa `tags={...}`. |
-> | `aws_cloudwatch_log_group.dispatcher` | **CloudWatch** | `Create log group`. Name: `/aws/lambda/ml-training-dispatcher`. (Lambda lo crea automaticamente la primera vez que loggeas, pero creandolo explicito te permite setear retention.) |
-> | `aws_lambda_function.dispatcher` | **λ Lambda** | `Lambda > Functions > Create function > Author from scratch`. **Name**: `ml-training-dispatcher`. **Runtime**: Python 3.12. **Architecture**: x86_64. **Execution role**: el creado arriba. **Upload from**: `.zip file` → subir `dispatcher.zip`. **Handler**: `dispatcher.handler` (formato `<filename>.<function>`). **Configuration > General**: Timeout 60s, Memory 256 MB. **Configuration > Environment variables**: agregar las 6 vars (PROJECT, JOB_QUEUE_SPOT, etc.). |
->
-> **Conceptualmente — Lambda como "REST endpoint para invocar Batch"**:
-> - Lambda es **serverless compute** — pagas SOLO por ejecucion (no por estar prendido). Cuando alguien la invoca, AWS arranca un container con tu codigo, corre tu funcion, devuelve resultado, y apaga el container. ~100ms cold-start, ~10ms warm.
-> - **Por que un dispatcher Lambda en vez de `aws batch submit-job` directo desde el cliente**:
->   - **Punto unico de validacion**: el dispatcher chequea que `varieties` esten en `VARIETIES_ALLOWED`, que `tuning` sea un preset valido, que `s3_data_key` exista. Si vos invocas batch directo, podrias submitir `--tuning xxx` sin querer y gastar EC2 corriendo basura.
->   - **Seleccion automatica de queue**: el dispatcher decide spot vs ondemand por `tuning`. Sin esto, cada caller tendria que conocer la regla.
->   - **Permission boundary**: el rol `gha-train` (Parte 3.11) tiene SOLO permiso de `lambda:InvokeFunction` sobre el dispatcher. No tiene `batch:SubmitJob` directo. Si comprometen GHA, el atacante solo puede invocar el dispatcher con payloads validos (no puede submitir jobs ad-hoc con imagenes raras).
-> - **`source_code_hash`**: cuando cambia el .zip, Terraform lo detecta via hash y dispara redeploy. Sin esto, Terraform veria "el filename no cambio" y no haria nada (el zip se reconstruiria pero Lambda seguiria con la version vieja).
+
+<details>
+<summary><strong>Equivalente en AWS Console</strong> — pieza por pieza del dispatcher y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `data "archive_file"` | **(local Terraform)** | NO es AWS — Terraform comprime localmente `dispatcher.py` → `dispatcher.zip`. En Console, vos tendrias que hacer el `zip` a mano antes de subir. |
+| `aws_iam_role.dispatcher` + inline policy | **IAM** | `IAM > Roles > Create role > AWS service > Lambda`. **Permissions**: inline policy con `batch:SubmitJob`, `batch:DescribeJobs`, `batch:TagResource` sobre las 2 queues + job-def, y `logs:Create*/PutLogEvents` para CloudWatch. **Name**: `ml-training-dispatcher`. ⚠️ El ARN de la job-def debe ir **con y sin** `:revision` (`...trainer` y `...trainer:*`): SubmitJob por NAME autoriza contra el ARN sin revision, que no matchea el `:*`. Y `TagResource` es obligatorio porque `submit_job` pasa `tags={...}`. |
+| `aws_cloudwatch_log_group.dispatcher` | **CloudWatch** | `Create log group`. Name: `/aws/lambda/ml-training-dispatcher`. (Lambda lo crea automaticamente la primera vez que loggeas, pero creandolo explicito te permite setear retention.) |
+| `aws_lambda_function.dispatcher` | **λ Lambda** | `Lambda > Functions > Create function > Author from scratch`. **Name**: `ml-training-dispatcher`. **Runtime**: Python 3.12. **Architecture**: x86_64. **Execution role**: el creado arriba. **Upload from**: `.zip file` → subir `dispatcher.zip`. **Handler**: `dispatcher.handler` (formato `<filename>.<function>`). **Configuration > General**: Timeout 60s, Memory 256 MB. **Configuration > Environment variables**: agregar las 6 vars (PROJECT, JOB_QUEUE_SPOT, etc.). |
+
+**Conceptualmente — Lambda como "REST endpoint para invocar Batch"**:
+- Lambda es **serverless compute** — pagas SOLO por ejecucion (no por estar prendido). Cuando alguien la invoca, AWS arranca un container con tu codigo, corre tu funcion, devuelve resultado, y apaga el container. ~100ms cold-start, ~10ms warm.
+- **Por que un dispatcher Lambda en vez de `aws batch submit-job` directo desde el cliente**:
+  - **Punto unico de validacion**: el dispatcher chequea que `varieties` esten en `VARIETIES_ALLOWED`, que `tuning` sea un preset valido, que `s3_data_key` exista. Si vos invocas batch directo, podrias submitir `--tuning xxx` sin querer y gastar EC2 corriendo basura.
+  - **Seleccion automatica de queue**: el dispatcher decide spot vs ondemand por `tuning`. Sin esto, cada caller tendria que conocer la regla.
+  - **Permission boundary**: el rol `gha-train` (Parte 3.11) tiene SOLO permiso de `lambda:InvokeFunction` sobre el dispatcher. No tiene `batch:SubmitJob` directo. Si comprometen GHA, el atacante solo puede invocar el dispatcher con payloads validos (no puede submitir jobs ad-hoc con imagenes raras).
+- **`source_code_hash`**: cuando cambia el .zip, Terraform lo detecta via hash y dispara redeploy. Sin esto, Terraform veria "el filename no cambio" y no haria nada (el zip se reconstruiria pero Lambda seguiria con la version vieja).
+
+</details>
 
 ```hcl
 data "aws_caller_identity" "current" {}
@@ -3713,8 +3467,9 @@ resource "aws_iam_role_policy" "dispatcher" {
     Version = "2012-10-17"
     Statement = [
       {
+        # Sin DescribeJobs: el dispatcher solo encola; el polling lo hace quien invoca.
         Effect = "Allow"
-        Action = ["batch:SubmitJob", "batch:DescribeJobs", "batch:TagResource"]
+        Action = ["batch:SubmitJob", "batch:TagResource"]
         Resource = [
           var.job_queue_spot_arn,
           var.job_queue_ondemand_arn,
@@ -3767,21 +3522,25 @@ resource "aws_lambda_function" "dispatcher" {
 > (archivo distinto al `dispatcher.tf` de #3.9.2; ambos coexisten en
 > el mismo modulo `lambdas/`).
 >
-> **Equivalente en AWS Console — Lambda + EventBridge trigger**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_iam_role.notifier` + inline policy | **IAM** | Wizard de Lambda role. **Permissions**: inline policy con `sns:Publish` (al topic), `batch:DescribeJobs`, `logs:*`. **Name**: `ml-training-notifier`. |
-> | `aws_lambda_function.notifier` | **λ Lambda** | Mismo wizard que dispatcher. **Name**: `ml-training-notifier`. **Timeout**: 30s. **Memory**: 128 MB. Env: `SNS_TOPIC_ARN` + `BATCH_LOG_GROUP` (nombre real del log group, ej. `/aws/batch/ml-training`, propagado desde el output del modulo batch — antes era construido inline con `f"/aws/batch/{PROJECT}"`, frágil si cambia el patron). |
-> | `aws_cloudwatch_event_rule.batch_failed` | **EventBridge** | `EventBridge > Rules > Create rule`. **Name**: `ml-training-batch-failed`. **Event bus**: default. **Rule type**: Rule with an event pattern. **Event source**: AWS services > AWS Batch > Batch Job State Change. **Specific status(es)**: FAILED. La consola te muestra un preview del JSON pattern. |
-> | `aws_cloudwatch_event_target.notifier` | **EventBridge** | Dentro de la rule: `Add target > Lambda function > ml-training-notifier`. |
-> | `aws_lambda_permission.notifier_eventbridge` | **λ Lambda** | NO existe en Console como recurso aparte — la consola lo crea **automaticamente** al asociar el target (te pide "Add permission"). En Terraform es explicito. |
->
-> **Conceptualmente — el patrón event-driven con EventBridge**:
-> - **EventBridge** = bus de eventos central de AWS; casi todo servicio publica eventos (Batch "Job State Change", S3 "Object Created"…). Publicar es gratis; pagás $1/M consumidos.
-> - **Rule** = filtro (`event_pattern`: `{source: aws.batch, detail-type: Batch Job State Change, status: FAILED}`) + `target` (Lambda, SNS, SQS…).
-> - **Por qué no Batch → SNS directo**: SNS no filtra/transforma el payload ni hace DescribeJobs. El notifier recibe el evento, hace `batch.describe_jobs` para sacar nombre/queue/log stream, arma un mensaje legible con link al log y `sns.publish`.
-> - **`aws_lambda_permission`**: Lambda no acepta invocaciones por default; cada source (EventBridge, S3, API GW) necesita una resource policy explícita. En Console es automático; en Terraform, recurso aparte.
+
+<details>
+<summary><strong>Equivalente en AWS Console</strong> — Lambda + EventBridge trigger y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_iam_role.notifier` + inline policy | **IAM** | Wizard de Lambda role. **Permissions**: inline policy con `sns:Publish` (al topic), `batch:DescribeJobs`, `logs:*`. **Name**: `ml-training-notifier`. |
+| `aws_lambda_function.notifier` | **λ Lambda** | Mismo wizard que dispatcher. **Name**: `ml-training-notifier`. **Timeout**: 30s. **Memory**: 128 MB. Env: `SNS_TOPIC_ARN` + `BATCH_LOG_GROUP` (nombre real del log group, ej. `/aws/batch/ml-training`, propagado desde el output del modulo batch — antes era construido inline con `f"/aws/batch/{PROJECT}"`, frágil si cambia el patron). |
+| `aws_cloudwatch_event_rule.batch_failed` | **EventBridge** | `EventBridge > Rules > Create rule`. **Name**: `ml-training-batch-failed`. **Event bus**: default. **Rule type**: Rule with an event pattern. **Event source**: AWS services > AWS Batch > Batch Job State Change. **Specific status(es)**: FAILED. La consola te muestra un preview del JSON pattern. |
+| `aws_cloudwatch_event_target.notifier` | **EventBridge** | Dentro de la rule: `Add target > Lambda function > ml-training-notifier`. |
+| `aws_lambda_permission.notifier_eventbridge` | **λ Lambda** | NO existe en Console como recurso aparte — la consola lo crea **automaticamente** al asociar el target (te pide "Add permission"). En Terraform es explicito. |
+
+**Conceptualmente — el patrón event-driven con EventBridge**:
+- **EventBridge** = bus de eventos central de AWS; casi todo servicio publica eventos (Batch "Job State Change", S3 "Object Created"…). Publicar es gratis; pagás $1/M consumidos.
+- **Rule** = filtro (`event_pattern`: `{source: aws.batch, detail-type: Batch Job State Change, status: FAILED}`) + `target` (Lambda, SNS, SQS…).
+- **Por qué no Batch → SNS directo**: SNS no filtra/transforma el payload ni hace DescribeJobs. El notifier recibe el evento, hace `batch.describe_jobs` para sacar nombre/queue/log stream, arma un mensaje legible con link al log y `sns.publish`.
+- **`aws_lambda_permission`**: Lambda no acepta invocaciones por default; cada source (EventBridge, S3, API GW) necesita una resource policy explícita. En Console es automático; en Terraform, recurso aparte.
+
+</details>
 
 ```hcl
 data "archive_file" "notifier" {
@@ -3804,11 +3563,6 @@ resource "aws_iam_role_policy" "notifier" {
         Effect   = "Allow"
         Action   = ["sns:Publish"]
         Resource = var.sns_topic_arn
-      },
-      {
-        Effect   = "Allow"
-        Action   = ["batch:DescribeJobs"]
-        Resource = "*"
       },
       {
         Effect   = "Allow"
@@ -4012,8 +3766,7 @@ import boto3
 log = logging.getLogger()
 log.setLevel(logging.INFO)
 
-sns   = boto3.client("sns")
-batch = boto3.client("batch")
+sns = boto3.client("sns")
 
 SNS_TOPIC_ARN = os.environ["SNS_TOPIC_ARN"]
 AWS_REGION = os.environ["AWS_REGION"]
@@ -4116,7 +3869,6 @@ el payload. Antes de stop, chequea Batch jobs RUNNING — si hay, posterga
 variable "project" { type = string }
 variable "ecs_cluster_name" { type = string }
 variable "ecs_service_name_mlflow" { type = string }
-variable "ecs_service_name_reports" { type = string }
 variable "ecs_service_name_api" { type = string }
 variable "ecs_service_name_ui" { type = string }
 variable "rds_instance_id" { type = string }
@@ -4148,18 +3900,21 @@ y Batch describe — todo `Resource="*"` porque los recursos del proyecto
 son los unicos en la cuenta con esos names; refinable a ARN especifico
 en hardening (futuro).
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_iam_role.scheduler` + inline policy | **IAM** | `IAM > Roles > Create role > Lambda`. **Permissions**: inline policy con `ecs:UpdateService/DescribeServices`, `rds:StartDBInstance/StopDBInstance/DescribeDBInstances`, `batch:ListJobs/DescribeJobs`, `logs:*`. **Name**: `ml-training-scheduler`. |
-> | `aws_lambda_function.scheduler` | **λ Lambda** | `Create function > Author from scratch`. **Name**: `ml-training-scheduler`. **Runtime**: Python 3.12. **Execution role**: el de arriba. Subir `scheduler.zip`. **Handler**: `scheduler.handler`. **Timeout**: 900s / 15 min (cubre RDS cold start ~5-8 min + espera a MLflow running). **Memory**: 256 MB. **Env vars**: PROJECT, ECS_CLUSTER, ECS_SVC_MLFLOW, ECS_SVC_REPORTS, ECS_SVC_API, ECS_SVC_UI, RDS_INSTANCE, JOB_QUEUE_SPOT, JOB_QUEUE_ONDEMAND. |
->
-> **Conceptualmente — por qué UN Lambda con payload `action`, no DOS**:
-> - Dos Lambdas (`start`/`stop`) duplicarían el código compartido (auth ECS, espera de healthy, errores).
-> - **El patrón**: una sola Lambda que recibe `{"action": "start|stop"}` y despacha adentro (`if action == "start": _start_all()`). Reusa helpers + 1 IAM + 1 log group.
-> - **`timeout=900`**: RDS cold start no es instantáneo — la Lambda espera a `available` (loop ~8 min) antes de arrancar Fargate; con 60s/300s timeoutearía.
-> - **`Resource="*"` en IAM**: laxo pero los nombres son únicos al proyecto; en hardening (futuro) → ARNs específicos.
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_iam_role.scheduler` + inline policy | **IAM** | `IAM > Roles > Create role > Lambda`. **Permissions**: inline policy con `ecs:UpdateService/DescribeServices`, `rds:StartDBInstance/StopDBInstance/DescribeDBInstances`, `batch:ListJobs/DescribeJobs`, `logs:*`. **Name**: `ml-training-scheduler`. |
+| `aws_lambda_function.scheduler` | **λ Lambda** | `Create function > Author from scratch`. **Name**: `ml-training-scheduler`. **Runtime**: Python 3.12. **Execution role**: el de arriba. Subir `scheduler.zip`. **Handler**: `scheduler.handler`. **Timeout**: 900s / 15 min (cubre RDS cold start ~5-8 min + espera a MLflow running). **Memory**: 256 MB. **Env vars**: PROJECT, ECS_CLUSTER, ECS_SVC_MLFLOW, ECS_SVC_API, ECS_SVC_UI, RDS_INSTANCE, JOB_QUEUE_SPOT, JOB_QUEUE_ONDEMAND. |
+
+**Conceptualmente — por qué UN Lambda con payload `action`, no DOS**:
+- Dos Lambdas (`start`/`stop`) duplicarían el código compartido (auth ECS, espera de healthy, errores).
+- **El patrón**: una sola Lambda que recibe `{"action": "start|stop"}` y despacha adentro (`if action == "start": _start_all()`). Reusa helpers + 1 IAM + 1 log group.
+- **`timeout=900`**: RDS cold start no es instantáneo — la Lambda espera a `available` (loop ~8 min) antes de arrancar Fargate; con 60s/300s timeoutearía.
+- **`Resource="*"` en IAM**: laxo pero los nombres son únicos al proyecto; en hardening (futuro) → ARNs específicos.
+
+</details>
 
 ```hcl
 locals {
@@ -4239,7 +3994,6 @@ resource "aws_lambda_function" "scheduler" {
       PROJECT            = var.project
       ECS_CLUSTER        = var.ecs_cluster_name
       ECS_SVC_MLFLOW     = var.ecs_service_name_mlflow
-      ECS_SVC_REPORTS    = var.ecs_service_name_reports
       ECS_SVC_API        = var.ecs_service_name_api
       ECS_SVC_UI         = var.ecs_service_name_ui
       RDS_INSTANCE       = var.rds_instance_id
@@ -4264,20 +4018,23 @@ PET→UTC se calcula en `locals` y se enchufa al `cron(0 H ? * WED,THU *)`.
 El `stop` usa `local.stop_days` (los tokens corridos un dia) porque con corte
 a las 20:00 PET la hora UTC cae al dia siguiente — ver el `locals` de #3.10.2.a.
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_cloudwatch_event_rule.start` | **EventBridge** | `EventBridge > Rules > Create rule`. **Name**: `ml-training-start`. **Event bus**: default. **Rule type**: Schedule. **Schedule pattern**: A fine-grained schedule that runs at a specific time. **Cron expression**: `cron(0 13 ? * WED,THU *)` (13 UTC = 08:00 PET; default workdays_cron). |
-> | `aws_cloudwatch_event_target.start` | **EventBridge** | Dentro de la rule: `Add target > Lambda function > ml-training-scheduler`. **Configure target input**: Constant (JSON text): `{"action": "start"}`. |
-> | `aws_cloudwatch_event_rule.stop` + target | **EventBridge** | Mismo wizard, name `-stop`, cron `cron(0 21 ? * WED,THU *)` (21 UTC = 16:00 PET, mismo dia), input `{"action":"stop"}`. Si movés el corte a ≥19:00 PET los días se corren solos vía `local.stop_days` — ver #3.10.2.a. |
-> | `aws_cloudwatch_event_rule.rds_keepstop` + target | **EventBridge** | Mismo wizard, name `-rds-keepstop`, **Schedule pattern**: A schedule that runs at a regular rate. **Rate expression**: `rate(6 hours)`. Input `{"action":"keepstop"}`. |
->
-> **Conceptualmente — por qué 3 rules y no 1 sola**:
-> - Una sola rule con 3 targets ejecutaría los 3 inputs en cada tick. Cada rule tiene 1 propósito y 1 cron.
-> - **Cron de EventBridge**: `cron(min hour day-of-month month day-of-week year)` (6 campos, no los 5 de Linux). El `?` = "no me importa" (mutuamente excluyente entre day-of-month y day-of-week).
-> - **`WED,THU`**: este repo opera 2 días; cualquier subset funciona. Usa lista por comas, no rangos — `local.stop_days` no expande `MON-FRI`.
-> - **`rate(6 hours)` para keepstop**: RDS dejado `stopped` >7 días lo enciende AWS solo "por mantenimiento" (~$15 sorpresa/mes). El keepstop lo re-apaga si lo encuentra `available` fuera de ventana.
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_cloudwatch_event_rule.start` | **EventBridge** | `EventBridge > Rules > Create rule`. **Name**: `ml-training-start`. **Event bus**: default. **Rule type**: Schedule. **Schedule pattern**: A fine-grained schedule that runs at a specific time. **Cron expression**: `cron(0 13 ? * WED,THU *)` (13 UTC = 08:00 PET; default workdays_cron). |
+| `aws_cloudwatch_event_target.start` | **EventBridge** | Dentro de la rule: `Add target > Lambda function > ml-training-scheduler`. **Configure target input**: Constant (JSON text): `{"action": "start"}`. |
+| `aws_cloudwatch_event_rule.stop` + target | **EventBridge** | Mismo wizard, name `-stop`, cron `cron(0 21 ? * WED,THU *)` (21 UTC = 16:00 PET, mismo dia), input `{"action":"stop"}`. Si movés el corte a ≥19:00 PET los días se corren solos vía `local.stop_days` — ver #3.10.2.a. |
+| `aws_cloudwatch_event_rule.rds_keepstop` + target | **EventBridge** | Mismo wizard, name `-rds-keepstop`, **Schedule pattern**: A schedule that runs at a regular rate. **Rate expression**: `rate(6 hours)`. Input `{"action":"keepstop"}`. |
+
+**Conceptualmente — por qué 3 rules y no 1 sola**:
+- Una sola rule con 3 targets ejecutaría los 3 inputs en cada tick. Cada rule tiene 1 propósito y 1 cron.
+- **Cron de EventBridge**: `cron(min hour day-of-month month day-of-week year)` (6 campos, no los 5 de Linux). El `?` = "no me importa" (mutuamente excluyente entre day-of-month y day-of-week).
+- **`WED,THU`**: este repo opera 2 días; cualquier subset funciona. Usa lista por comas, no rangos — `local.stop_days` no expande `MON-FRI`.
+- **`rate(6 hours)` para keepstop**: RDS dejado `stopped` >7 días lo enciende AWS solo "por mantenimiento" (~$15 sorpresa/mes). El keepstop lo re-apaga si lo encuentra `available` fuera de ventana.
+
+</details>
 
 ```hcl
 resource "aws_cloudwatch_event_rule" "start" {
@@ -4326,17 +4083,20 @@ EventBridge no puede invocar Lambdas por defecto; cada rule necesita
 su propia `lambda_permission` con `source_arn` matching. 3 rules =
 3 permissions.
 
-> **Equivalente en AWS Console**:
-> 
-> En Console, cuando agregas una rule como target de una Lambda, el wizard pregunta automaticamente "Add the necessary permissions for the target to be invoked by this rule?" → al hacer click en "Confirm", la consola agrega esta resource policy a la Lambda. Por eso en Console no ves recursos `aws_lambda_permission` aparte — son **invisibles, gestionados por el wizard**.
->
-> En Terraform es **explicito** porque Terraform no infiere ese tipo de "side effect" — necesita un recurso declarativo. Si te olvidas el `aws_lambda_permission`, EventBridge dispara la rule, pero Lambda devuelve `403 AccessDenied` y nunca corre.
->
-> **Conceptualmente — el modelo de permisos cruzados de AWS**: dos lados autorizan la invocación:
-> - **Invocador (EventBridge)**: tiene `lambda:InvokeFunction` implícito, no requiere tf.
-> - **Invocado (Lambda)**: una "resource policy" que permite a `events.amazonaws.com` (con `source_arn` matching) invocarla — **ESTE** es el `aws_lambda_permission`.
->
-> Sin ella, Lambda rechaza aunque el caller tenga IAM. Mismo patrón que `aws_lambda_permission.notifier_eventbridge` (#3.9.3).
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+En Console, cuando agregas una rule como target de una Lambda, el wizard pregunta automaticamente "Add the necessary permissions for the target to be invoked by this rule?" → al hacer click en "Confirm", la consola agrega esta resource policy a la Lambda. Por eso en Console no ves recursos `aws_lambda_permission` aparte — son **invisibles, gestionados por el wizard**.
+
+En Terraform es **explicito** porque Terraform no infiere ese tipo de "side effect" — necesita un recurso declarativo. Si te olvidas el `aws_lambda_permission`, EventBridge dispara la rule, pero Lambda devuelve `403 AccessDenied` y nunca corre.
+
+**Conceptualmente — el modelo de permisos cruzados de AWS**: dos lados autorizan la invocación:
+- **Invocador (EventBridge)**: tiene `lambda:InvokeFunction` implícito, no requiere tf.
+- **Invocado (Lambda)**: una "resource policy" que permite a `events.amazonaws.com` (con `source_arn` matching) invocarla — **ESTE** es el `aws_lambda_permission`.
+
+Sin ella, Lambda rechaza aunque el caller tenga IAM. Mismo patrón que `aws_lambda_permission.notifier_eventbridge` (#3.9.3).
+
+</details>
 
 ```hcl
 resource "aws_lambda_permission" "start" {
@@ -4380,7 +4140,7 @@ resource "aws_lambda_permission" "keepstop" {
 >   (`WED,THU`) y `_keepstop` usa `WORK_START_LOCAL`/`WORK_END_LOCAL`/`TZ_OFFSET_HOURS`
 >   (inyectados por el modulo, #3.10.2) en vez de tener la ventana hardcodeada.
 > - **Patch 13.3 — wake secuencial**: `_start` arranca **RDS → MLflow (con wait
->   hasta available/running) → Reports + API + UI**, no en paralelo. Asi el
+>   hasta available/running) → API + UI**, no en paralelo. Asi el
 >   container MLflow no falla el healthcheck por arrancar antes que RDS, y la API
 >   (lazy-load) tolera que MLflow todavia este cargando.
 > - **App stack (Capa 4.5)**: `_start`/`_stop` escalan tambien `api` + `ui`
@@ -4390,7 +4150,7 @@ resource "aws_lambda_permission" "keepstop" {
 """Lambda scheduler: start/stop RDS + Fargate.
 
 Acciones:
-- start:    arranca RDS + ECS services secuencialmente (RDS -> MLflow -> Reports)
+- start:    arranca RDS + ECS services secuencialmente (RDS -> MLflow -> API/UI)
 - stop:     baja ECS services a 0 + para RDS. Antes chequea Batch jobs RUNNING.
 - keepstop: cada 6h. Si RDS quedo RUNNING fuera de ventana, lo re-para.
             Ventana parametrizada via WORKDAYS_CRON + WORK_START_LOCAL +
@@ -4414,7 +4174,6 @@ batch = boto3.client("batch")
 
 ECS_CLUSTER        = os.environ["ECS_CLUSTER"]
 ECS_SVC_MLFLOW     = os.environ["ECS_SVC_MLFLOW"]
-ECS_SVC_REPORTS    = os.environ["ECS_SVC_REPORTS"]
 ECS_SVC_API        = os.environ.get("ECS_SVC_API", "api")
 ECS_SVC_UI         = os.environ.get("ECS_SVC_UI", "ui")
 RDS_INSTANCE       = os.environ["RDS_INSTANCE"]
@@ -4458,16 +4217,16 @@ def _set_desired(service: str, count: int) -> bool:
         return False
 
 def _start():
-    """Wake secuencial: RDS -> MLflow -> Reports (Patch 13.3).
+    """Wake secuencial: RDS -> MLflow -> API/UI (Patch 13.3).
 
     Por que serializar y no lanzar todo en paralelo:
     1. El container MLflow intenta conectar a RDS al arrancar. Si RDS
        no esta available, falla healthcheck startPeriod -> ECS lo
        reinicia. Costoso en tiempo.
-    2. Reports depende de S3 (no de RDS o MLflow) pero su UI vacia es
-       confusa si MLflow todavia esta cargando. Mejor secuencial.
+    2. La API hace lazy-load de los modelos desde MLflow: si arranca
+       antes, la UI muestra el stack vacio. Mejor secuencial.
     """
-    log.info("=== START (secuencial: RDS -> MLflow -> Reports) ===")
+    log.info("=== START (secuencial: RDS -> MLflow -> API/UI) ===")
 
     db = rds.describe_db_instances(DBInstanceIdentifier=RDS_INSTANCE)["DBInstances"][0]
     if db["DBInstanceStatus"] == "stopped":
@@ -4496,9 +4255,9 @@ def _start():
                 break
             time.sleep(10)
         else:
-            log.warning("MLflow no esta running tras 5 min, arrancamos reports igual")
+            log.warning("MLflow no esta running tras 5 min, arrancamos api/ui igual")
 
-    for svc in (ECS_SVC_REPORTS, ECS_SVC_API, ECS_SVC_UI):
+    for svc in (ECS_SVC_API, ECS_SVC_UI):
         _set_desired(svc, 1)
     log.info("=== START OK ===")
 
@@ -4512,7 +4271,7 @@ def _stop():
         )
         return
 
-    for svc in (ECS_SVC_MLFLOW, ECS_SVC_REPORTS, ECS_SVC_API, ECS_SVC_UI):
+    for svc in (ECS_SVC_MLFLOW, ECS_SVC_API, ECS_SVC_UI):
         _set_desired(svc, 0)
 
     db = rds.describe_db_instances(DBInstanceIdentifier=RDS_INSTANCE)["DBInstances"][0]
@@ -4582,20 +4341,19 @@ Pegar AL FINAL de `infra/envs/prod/main.tf` (despues de
 module "scheduler" {
   source = "../../modules/scheduler"
 
-  project                  = var.project
-  ecs_cluster_name         = module.mlflow.cluster_name
-  ecs_service_name_mlflow  = module.mlflow.service_name
-  ecs_service_name_reports = module.reports.service_name
-  ecs_service_name_api     = module.api.service_name
-  ecs_service_name_ui      = module.ui.service_name
-  rds_instance_id          = module.mlflow.rds_instance_id
-  job_queue_spot_name      = module.batch.job_queue_spot
-  job_queue_ondemand_name  = module.batch.job_queue_ondemand
-  work_start_hour_local    = var.work_start_hour_local
-  work_end_hour_local      = var.work_end_hour_local
-  workdays_cron            = var.workdays_cron
-  log_retention_days       = var.log_retention_days
-  lambdas_src_dir          = "${path.module}/../../lambdas"
+  project                 = var.project
+  ecs_cluster_name        = module.mlflow.cluster_name
+  ecs_service_name_mlflow = module.mlflow.service_name
+  ecs_service_name_api    = module.api.service_name
+  ecs_service_name_ui     = module.ui.service_name
+  rds_instance_id         = module.mlflow.rds_instance_id
+  job_queue_spot_name     = module.batch.job_queue_spot
+  job_queue_ondemand_name = module.batch.job_queue_ondemand
+  work_start_hour_local   = var.work_start_hour_local
+  work_end_hour_local     = var.work_end_hour_local
+  workdays_cron           = var.workdays_cron
+  log_retention_days      = var.log_retention_days
+  lambdas_src_dir         = "${path.module}/../../lambdas"
 }
 ```
 
@@ -4604,7 +4362,7 @@ module "scheduler" {
 > horario laboral. Igual que #3.9.7, depende de que `scheduler.py`
 > (#3.10.4) ya este pegado.
 
-> **Gotcha #3.10**: la guía muestra la versión **real de producción** de `scheduler.py` (paridad 1:1 con el repo): `WORKDAYS_CRON` + wake secuencial RDS→MLflow→Reports + app stack api/ui. Validar tras pegar con `python3 -m py_compile infra/lambdas/scheduler.py`.
+> **Gotcha #3.10**: la guía muestra la versión **real de producción** de `scheduler.py` (paridad 1:1 con el repo): `WORKDAYS_CRON` + wake secuencial RDS→MLflow→API/UI. Validar tras pegar con `python3 -m py_compile infra/lambdas/scheduler.py`.
 
 ---
 
@@ -4644,24 +4402,27 @@ variable "oidc_provider_arn" { type = string }
 
 #### 3.11.2 `modules/cicd/main.tf`
 
-> **Equivalente en AWS Console — los 2 IAM Roles con trust OIDC**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_iam_role.deploy` con trust OIDC | **IAM** | Crear rol Web identity para GitHub, audience `sts.amazonaws.com`, limitado a `main` y al environment `production`. Nunca dejar branch vacía ni usar `repo:*`. |
-> | `aws_iam_role.train` con mismo trust | **IAM** | Mismo wizard de Web identity. **Permissions**: SOLO `lambda:InvokeFunction` sobre el dispatcher + `batch:Describe/ListJobs` + `logs:GetLogEvents`. **Name**: `ml-training-gha-train`. |
->
-> **Conceptualmente — el flujo OIDC paso a paso**:
-> 1. GHA arranca un workflow con `permissions: id-token: write`.
-> 2. GH genera un **JWT** firmado con claims `iss`, `aud=sts.amazonaws.com`, `sub=repo:org/ml_training:ref:refs/heads/main`, etc.
-> 3. `aws-actions/configure-aws-credentials@v4` manda el JWT a STS (`sts:AssumeRoleWithWebIdentity`, `RoleArn=ml-training-gha-deploy`).
-> 4. STS valida firma, `aud` y un `sub` exacto de `main` o `environment:production`.
-> 5. STS devuelve credenciales temporales (~1h) con los permisos del rol.
-> 6. **No hay secrets de larga duración en GitHub** — la gran ventaja vs `AWS_ACCESS_KEY_ID`/`SECRET` eternos como GH Secrets.
-> - **Trust exacto**: limita repo y contexto. Restringir solo el repo todavía
->   permitiría que una PR o branch no protegida intentara asumir el rol.
-> - **`gha-deploy` es PODEROSO** (`iam:*`, `ec2:*`, `rds:*`): branch protection (#6.6) + Environments con approval (#6.5) son las únicas barreras entre `git push` y `terraform destroy`.
-> - **`gha-train` es MÍNIMO**: solo invoca el dispatcher; lo peor sería submitear un job (gasto acotado por `dispatcher.py`).
+<details>
+<summary><strong>Equivalente en AWS Console</strong> — los 2 IAM Roles con trust OIDC y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_iam_role.deploy` con trust OIDC | **IAM** | Crear rol Web identity para GitHub, audience `sts.amazonaws.com`, limitado a `main` y al environment `production`. Nunca dejar branch vacía ni usar `repo:*`. |
+| `aws_iam_role.train` con mismo trust | **IAM** | Mismo wizard de Web identity. **Permissions**: SOLO `lambda:InvokeFunction` sobre el dispatcher + `batch:Describe/ListJobs` + `logs:GetLogEvents`. **Name**: `ml-training-gha-train`. |
+
+**Conceptualmente — el flujo OIDC paso a paso**:
+1. GHA arranca un workflow con `permissions: id-token: write`.
+2. GH genera un **JWT** firmado con claims `iss`, `aud=sts.amazonaws.com`, `sub=repo:org/ml_training:ref:refs/heads/main`, etc.
+3. `aws-actions/configure-aws-credentials@v4` manda el JWT a STS (`sts:AssumeRoleWithWebIdentity`, `RoleArn=ml-training-gha-deploy`).
+4. STS valida firma, `aud` y un `sub` exacto de `main` o `environment:production`.
+5. STS devuelve credenciales temporales (~1h) con los permisos del rol.
+6. **No hay secrets de larga duración en GitHub** — la gran ventaja vs `AWS_ACCESS_KEY_ID`/`SECRET` eternos como GH Secrets.
+- **Trust exacto**: limita repo y contexto. Restringir solo el repo todavía
+  permitiría que una PR o branch no protegida intentara asumir el rol.
+- **`gha-deploy` es PODEROSO** (`iam:*`, `ec2:*`, `rds:*`): branch protection (#6.6) + Environments con approval (#6.5) son las únicas barreras entre `git push` y `terraform destroy`.
+- **`gha-train` es MÍNIMO**: solo invoca el dispatcher; lo peor sería submitear un job (gasto acotado por `dispatcher.py`).
+
+</details>
 
 ```hcl
 data "aws_caller_identity" "current" {}
@@ -4708,11 +4469,13 @@ resource "aws_iam_role_policy" "deploy" {
         ]
         Resource = "*" # ECR scoping necesita el endpoint para auth, * es estandar
       },
-      # Terraform: leer/escribir resources (scope intencionalmente amplio para que
+      # Terraform: scope amplio a proposito. El limite real es el trust OIDC
+      # (solo este repo, solo main/production), no la lista de acciones.
+      # Ojo: no existe el prefijo `vpc:` en IAM; VPC vive bajo `ec2:`.
       {
         Effect = "Allow"
         Action = [
-          "ec2:*", "vpc:*", "iam:*", "rds:*", "logs:*",
+          "ec2:*", "iam:*", "rds:*", "logs:*",
           "ecs:*", "elasticloadbalancing:*", "servicediscovery:*",
           "batch:*", "lambda:*", "events:*", "sns:*",
           "cloudwatch:*", "secretsmanager:*", "kms:*",
@@ -4745,9 +4508,16 @@ resource "aws_iam_role_policy" "train" {
         ]
       },
       {
+        # DescribeJobDefinitions: lo necesita el preflight assert_jobdef_image (#4.1.7).
         Effect   = "Allow"
-        Action   = ["batch:DescribeJobs", "batch:ListJobs"]
+        Action   = ["batch:DescribeJobs", "batch:ListJobs", "batch:DescribeJobDefinitions"]
         Resource = "*"
+      },
+      {
+        # La otra mitad del preflight: la tag existe en ECR.
+        Effect   = "Allow"
+        Action   = ["ecr:DescribeImages"]
+        Resource = "arn:aws:ecr:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:repository/${var.project}"
       },
       {
         Effect   = "Allow"
@@ -4760,8 +4530,9 @@ resource "aws_iam_role_policy" "train" {
         Resource = "*"
       },
       {
+        # `aws logs tail` usa FilterLogEvents; sin ella el tail sale vacio en CI.
         Effect   = "Allow"
-        Action   = ["logs:GetLogEvents", "logs:DescribeLogStreams"]
+        Action   = ["logs:FilterLogEvents", "logs:GetLogEvents", "logs:DescribeLogStreams"]
         Resource = "arn:aws:logs:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/batch/${var.project}*"
       }
     ]
@@ -4926,39 +4697,32 @@ module "consumer_iam" {
 
 ### 3.12 App stack — `modules/api` (FastAPI) + `modules/ui` (React) — Capa 4.5
 
-Esta capa levanta los **dos servicios de producto** que viven en el monorepo
-`ml_training`: la **API** (FastAPI, sirve los modelos `rnd-forest-*` y persiste
-pronosticos) y la **UI** (React 19 + Vite, bundle estatico servido por nginx,
-dashboard gerencial que consume la API).
-Ambos corren en el **mismo cluster ECS + ALB que MLflow** (no se crea infra
-nueva de red ni balanceador), siguiendo el mismo patron que `reports` (#3.6):
-Fargate + target group + listener rule por path.
+**Qué escribís acá**: los módulos Terraform de la **API** (FastAPI) y la **UI** (React + nginx), más
+sus dos Dockerfiles. **El código de la app ya existe** (`api/app/`, `ui-react/src/`) desde el Tramo I:
+no se re-pega nada de eso. Ambos servicios corren en el **mismo cluster ECS + ALB que MLflow** — no
+creás red ni balanceador nuevos.
 
-> **Por que "Capa 4.5"**: en orden de dependencias va **entre** reports (Capa 4)
-> y batch (Capa 5), porque reusa el cluster, el ALB, el RDS y el namespace de
-> service discovery que crea MLflow (Capa 3). En `main.tf` los `module` blocks
-> se pegan en ese orden por claridad, pero Terraform resuelve referencias por
-> el grafo de dependencias, no por orden textual.
+> **La regla que rompe la UI en prod si la ignorás**: el ruteo del ALB es **por prefijos
+> específicos** — `/api/health*`, `/api/forecasts*`, … y `/docs` → API; `/app/*` → UI; el resto →
+> MLflow. El navegador llama a la API contra el origen del ALB, así que cae en esa listener rule, no
+> en el proxy del contenedor. **Router nuevo en la API = prefijo nuevo en la regla**
+> ([ADR-006](adr/ADR-006-ruteo-alb-por-prefijos.md)).
 
-> **Decisiones de arquitectura (rationale para experto)**:
-> - **API y UI comparten ALB con MLflow/reports** (1 solo balanceador para todo
->   el stack → ahorra ~$16/mes vs un ALB por servicio). El ruteo es **por path**:
->   `/api/*` y `/docs` → API; `/app/*` → UI; el resto (default) → MLflow.
-> - **La API reusa el RDS de MLflow** (base `forecasts`, auto-creada al boot) en
->   vez de un RDS dedicado. A bajo trafico (showcase) una instancia hostea ambas
->   bases sin problema; ver #9.1 para el dimensionamiento (db.t4g.small).
-> - **La UI NO toca AWS** (sin task role): su contenedor solo sirve estaticos y,
->   si le llega un `/api/*`, lo proxea a la API por service discovery interno
->   (`api.<project>.local:8000`). La API SI tiene task role (lee artifacts de S3
->   al cargar modelos).
-> - **La UI React llama a la API desde el navegador**, contra su propio origen
->   (`/api/*` relativo, ver invariante #5 de `CLAUDE.md`). Detras del ALB ese
->   origen es el ALB, asi que **las llamadas caen en la listener rule 88** — no
->   en el proxy del contenedor. Endpoint nuevo en la API = prefijo nuevo en esa
->   regla, o la UI se rompe en prod ([ADR-006](adr/ADR-006-ruteo-alb-por-prefijos.md)).
-> - **App code ya existe** (`api/app/`, `ui-react/src/`, `src/`) del Tramo I local —
->   igual que `src/` del trainer, no se re-pega aca. Esta seccion paga **solo la
->   infra (Terraform) + los Dockerfiles** que faltaban para el deploy AWS.
+<details>
+<summary><strong>Por qué "Capa 4.5"</strong> y las otras decisiones de arquitectura (opcional)</summary>
+
+- **Capa 4.5**: va antes de batch (Capa 5) porque reusa el cluster, el ALB, el RDS y el namespace de
+  service discovery que crea MLflow (Capa 3). El orden en `main.tf` es por claridad; Terraform
+  resuelve por grafo de dependencias, no por orden textual.
+- **API y UI comparten ALB con MLflow**: un solo balanceador para todo el stack ahorra ~$16/mes vs
+  uno por servicio.
+- **La API reusa el RDS de MLflow** (base `forecasts`, auto-creada al boot) en vez de un RDS
+  dedicado. A bajo tráfico una instancia hostea ambas bases; dimensionamiento en #9.1.
+- **La UI no toca AWS** (sin task role): sirve estáticos y, si le llega un `/api/*` directo, lo
+  proxea por service discovery interno (`api.<project>.local:8000`). La API sí tiene task role
+  (lee artifacts de S3 al cargar modelos).
+
+</details>
 
 #### 3.12.1 `modules/api/variables.tf`
 
@@ -5026,22 +4790,25 @@ variable "log_retention_days" { type = number }
 
 #### 3.12.2 `modules/api/main.tf`
 
-La API es el patron espejo de `reports` + dos extras: **service discovery**
+La API es el patron espejo del service Fargate de MLflow (#3.5) + dos extras: **service discovery**
 (para que la UI la resuelva por DNS interno) y **secret del RDS** (inyecta el
 password al componer `DATABASE_URL` en runtime, sin persistirlo en la imagen).
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_cloudwatch_log_group.api` | **CloudWatch** | `Log groups > Create`. **Name**: `/ecs/ml-training/api`. Retention = 14 dias. |
-> | `aws_iam_role.api_exec` + `api_task` | **IAM** | Dos roles con trust `ecs-tasks.amazonaws.com`. **exec**: adjuntar `AmazonECSTaskExecutionRolePolicy` + inline `secretsmanager:GetSecretValue` sobre el secret del RDS. **task**: inline `s3:GetObject`+`s3:ListBucket` sobre el bucket de artifacts. |
-> | `aws_service_discovery_service.api` | **Cloud Map** | Dentro del namespace `ml-training.local`, `Create service` → **Name**: `api`. DNS A-record, TTL 10, routing MULTIVALUE. Resuelve `api.ml-training.local`. |
-> | `aws_lb_target_group.api` | **EC2 → Target Groups** | `Create` → target type **IP**, protocol HTTP :8000, VPC la tuya. Health check path `/api/health`, matcher 200. |
-> | `aws_lb_listener_rule.api_functional` + `api_docs` | **EC2 → Load Balancers → Listener :80 → Rules** | Dos reglas forward al TG api: prioridad 88 con paths `/api/health* /api/forecasts* /api/varieties* /api/history*`; prioridad 89 con `/docs /openapi.json /redoc`. |
-> | `aws_ecs_task_definition.api` | **ECS → Task definitions** | Fargate, `awsvpc`, cpu 1024 / mem 2048. Container `api` (imagen ECR), port 8000, secret `RDS_PASSWORD`, env MLFLOW_TRACKING_URI/EXPERIMENT_PREFIX/CORS_ORIGINS, logs a CloudWatch. |
-> | `aws_ecs_service.api` | **ECS → Services** | En el cluster `ml-training-cluster`: `Create` → launch type FARGATE, task def `ml-training-api`, desired 1, subnets privadas, SG `sg-api`, sin IP publica. Asociar al TG api + al service registry de Cloud Map. |
->
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_cloudwatch_log_group.api` | **CloudWatch** | `Log groups > Create`. **Name**: `/ecs/ml-training/api`. Retention = 14 dias. |
+| `aws_iam_role.api_exec` + `api_task` | **IAM** | Dos roles con trust `ecs-tasks.amazonaws.com`. **exec**: adjuntar `AmazonECSTaskExecutionRolePolicy` + inline `secretsmanager:GetSecretValue` sobre el secret del RDS. **task**: inline `s3:GetObject`+`s3:ListBucket` sobre el bucket de artifacts. |
+| `aws_service_discovery_service.api` | **Cloud Map** | Dentro del namespace `ml-training.local`, `Create service` → **Name**: `api`. DNS A-record, TTL 10, routing MULTIVALUE. Resuelve `api.ml-training.local`. |
+| `aws_lb_target_group.api` | **EC2 → Target Groups** | `Create` → target type **IP**, protocol HTTP :8000, VPC la tuya. Health check path `/api/health`, matcher 200. |
+| `aws_lb_listener_rule.api_functional` + `api_docs` | **EC2 → Load Balancers → Listener :80 → Rules** | Dos reglas forward al TG api: prioridad 88 con paths `/api/health* /api/forecasts* /api/varieties* /api/history*`; prioridad 89 con `/docs /openapi.json /redoc`. |
+| `aws_ecs_task_definition.api` | **ECS → Task definitions** | Fargate, `awsvpc`, cpu 1024 / mem 2048. Container `api` (imagen ECR), port 8000, secret `RDS_PASSWORD`, env MLFLOW_TRACKING_URI/EXPERIMENT_PREFIX/CORS_ORIGINS, logs a CloudWatch. |
+| `aws_ecs_service.api` | **ECS → Services** | En el cluster `ml-training-cluster`: `Create` → launch type FARGATE, task def `ml-training-api`, desired 1, subnets privadas, SG `sg-api`, sin IP publica. Asociar al TG api + al service registry de Cloud Map. |
+
+</details>
+
 > **Por que ruteo por prefijos especificos (no `/api/*` a secas)**: MLflow es el
 > default del ALB y con `--serve-artifacts` expone `/api/2.0/mlflow-artifacts/*`.
 > Un `/api/*` generico le robaria esa ruta y rompe el preview de artifacts del
@@ -5214,6 +4981,9 @@ resource "aws_ecs_service" "api" {
   launch_type     = "FARGATE"
   propagate_tags  = "SERVICE"
 
+  # Primer boot: crea la DB `forecasts` y puede cargar modelos.
+  health_check_grace_period_seconds = 120
+
   network_configuration {
     subnets          = var.private_subnet_ids
     security_groups  = [var.sg_api_id]
@@ -5378,17 +5148,20 @@ la API por service discovery).
 > Es la diferencia con Streamlit, que lo resolvia con
 > `STREAMLIT_SERVER_BASE_URL_PATH` en caliente.
 
-> **Equivalente en AWS Console**:
->
-> | Recurso Terraform | Servicio | Que harias click-a-click |
-> |---|---|---|
-> | `aws_cloudwatch_log_group.ui` | **CloudWatch** | `Log groups > Create`. **Name**: `/ecs/ml-training/ui`. Retention 14 dias. |
-> | `aws_iam_role.ui_exec` | **IAM** | Un solo rol (exec) con trust `ecs-tasks` + `AmazonECSTaskExecutionRolePolicy`. **Sin task role** (la UI no accede a AWS). |
-> | `aws_lb_target_group.ui` | **EC2 → Target Groups** | target type IP, HTTP :80. Health check path `/healthz`, matcher 200. |
-> | `aws_lb_listener_rule.ui` | **EC2 → Listener :80 → Rules** | prioridad 70, forward al TG ui, paths `/app` y `/app/*`. |
-> | `aws_ecs_task_definition.ui` | **ECS → Task definitions** | Fargate, cpu 512 / mem 1024. Container `ui` (imagen ECR), port 80, env `API_URL` (= service discovery de la API) + `UI_BASE_PATH=/app/`. |
-> | `aws_ecs_service.ui` | **ECS → Services** | cluster `ml-training-cluster`, FARGATE, desired 1, subnets privadas, SG `sg-ui`, sin IP publica, asociado al TG ui. |
->
+<details>
+<summary><strong>Equivalente en AWS Console</strong> y concepto (opcional)</summary>
+
+| Recurso Terraform | Servicio | Que harias click-a-click |
+|---|---|---|
+| `aws_cloudwatch_log_group.ui` | **CloudWatch** | `Log groups > Create`. **Name**: `/ecs/ml-training/ui`. Retention 14 dias. |
+| `aws_iam_role.ui_exec` | **IAM** | Un solo rol (exec) con trust `ecs-tasks` + `AmazonECSTaskExecutionRolePolicy`. **Sin task role** (la UI no accede a AWS). |
+| `aws_lb_target_group.ui` | **EC2 → Target Groups** | target type IP, HTTP :80. Health check path `/healthz`, matcher 200. |
+| `aws_lb_listener_rule.ui` | **EC2 → Listener :80 → Rules** | prioridad 70, forward al TG ui, paths `/app` y `/app/*`. |
+| `aws_ecs_task_definition.ui` | **ECS → Task definitions** | Fargate, cpu 512 / mem 1024. Container `ui` (imagen ECR), port 80, env `API_URL` (= service discovery de la API) + `UI_BASE_PATH=/app/`. |
+| `aws_ecs_service.ui` | **ECS → Services** | cluster `ml-training-cluster`, FARGATE, desired 1, subnets privadas, SG `sg-ui`, sin IP publica, asociado al TG ui. |
+
+</details>
+
 > **Por que health check en `/healthz` y no bajo `/app/`**: el
 > `location = /healthz` del nginx (`ui-react/nginx/default.conf.template`) vive
 > **fuera** del base-path a proposito, para que el target group no dependa del
@@ -5602,7 +5375,7 @@ CMD ["nginx", "-g", "daemon off;"]
 #### 3.12.9 Apendear `module "api"` + `module "ui"` en `infra/envs/prod/main.tf`
 
 Pegar AL FINAL de `infra/envs/prod/main.tf`. Logicamente es **Capa 4.5** (va
-entre reports y batch); como el orden textual no afecta a Terraform, podes
+antes de batch); como el orden textual no afecta a Terraform, podes
 pegarlo al final y queda igual de valido.
 
 ```hcl
@@ -5667,8 +5440,8 @@ module "ui" {
 > **Cierre Parte 3.**
 >
 > Estado actual: el repo tiene escritos `infra/envs/prod/` (6 archivos),
-> 12 módulos en `infra/modules/` (incluye `api` + `ui` de la Capa 4.5),
-> 3 archivos Python en `infra/lambdas/`, 3 archivos en `docker/reports/`
+> 11 módulos en `infra/modules/` (incluye `api` + `ui` de la Capa 4.5),
+> 3 archivos Python en `infra/lambdas/`
 > y los 2 Dockerfiles de app (`api/Dockerfile`, `ui-react/Dockerfile`). Todo
 > lockeado al contrato real del trainer (env vars S3, command `--varieties X --tuning Y`, variedades
 > válidas, custom metric MAPE con dimension `variety`). La verificación
@@ -5679,32 +5452,27 @@ module "ui" {
 
 ## Parte 4 — Apply incremental + smoke test
 
-> **Filosofia de la Parte 4**: aplicar Terraform en 3 olas en vez de un
-> `terraform apply` monolitico. Esto te da puntos de rollback claros y
-> evita el dolor de "el apply de 25 min fallo en el ultimo recurso y
-> ahora no se en que estado quedo todo".
->
-> Las olas:
->
-> | Ola | Modulos | Tiempo | Sirve para |
-> |---|---|---|---|
-> | A | `storage` (S3 + ECR) | ~1 min | Tener ECR donde pushear las imagenes |
-> | B | build + push de las 5 imagenes (trainer + mlflow + reports + api + ui) | 5-15 min (10-30 min en cache frio) | Imagenes disponibles para Fargate / Batch |
-> | C | resto (`network`, `mlflow`, `reports`, `batch`, `monitoring`, `lambdas`, `scheduler`, `cicd`, `consumer_iam`) | ~15-20 min | Infra operativa, ALB con health checks 200 |
->
-> Si haces apply monolitico (Ola A+C juntas), Fargate intenta arrancar
-> MLflow con la imagen que todavia no esta pusheada → bucle de retries
-> hasta que el deployment timeout te mata.
+> **En esta Parte: EJECUTAR, 40-60 min. Acá se crea la infra y empezás a pagar.**
+> **Orden fijo, sin saltos**: pegar `tasks/` (#4.1) → validar (#4.2) → Ola A (#4.3) → Ola B (#4.4) →
+> Ola C (#4.5) → smoke (#4.6) → confirmar SNS (#4.7).
+> **Antes de empezar**: `source scripts/prod.env` y tener la Parte 3 completa.
+> **No hagas** un `terraform apply` monolítico en el stand-up: Fargate arrancaría MLflow con una
+> imagen que todavía no está en ECR y se muere en el timeout del deployment.
+
+| Ola | Qué aplica | Tiempo |
+|---|---|---|
+| **A** (#4.3) | `storage` (S3 + ECR) — para tener dónde pushear | ~1 min |
+| **B** (#4.4) | build + push de las 4 imágenes | 5-15 min (hasta 30 en frío) |
+| **C** (#4.5) | el resto, en 4 sub-olas con checkpoint | ~15-20 min |
 
 ### 4.1 Setup Task (orquestador local)
 
-[Task](https://taskfile.dev) es un task runner single-binary (Go, ~10 MB)
-que orquesta Terraform + Docker + Lambda + Batch desde una sola lista
-descubrible (`task --list`). Si conocés Make, lo leés en 5 min.
+**Qué hacés acá**: crear los 5 archivos `tasks/*.yml` + los helpers `lib/*.sh`. Es puro copy-paste;
+no toca AWS todavía. Sin esto, ningún comando `task` del resto de la guía existe.
 
-Cada task es **idempotente y composable**: si falla en el paso 5/10, lo
-corres de nuevo y empieza donde quedo (Terraform mismo es idempotente;
-los hash de `sources:` evitan re-buildear imagenes ya construidas).
+[Task](https://taskfile.dev) es un task runner single-binary (Go, ~10 MB) que orquesta Terraform +
+Docker + Lambda + Batch desde una lista descubrible (`task --list`). Las tasks son **idempotentes**:
+si algo falla a mitad, lo volvés a correr y sigue donde quedó.
 
 #### 4.1.1 Verificar / instalar Task
 
@@ -5729,7 +5497,7 @@ Despues de seguir sección 4.1.3 a sección 4.1.8, tu proyecto va a tener:
 Taskfile.yml                    # raiz: tasks LOCALES (Docker) + atajos AWS high-level
 tasks/
 ├── infra.yml                   # infra:*    terraform wrapper + bootstrap
-├── ecr.yml                     # ecr:*      build + push 5 imagenes
+├── ecr.yml                     # ecr:*      build + push 4 imagenes
 ├── batch.yml                   # batch:*    submit (via Lambda dispatcher) + smoke + status + cancel
 ├── ops.yml                     # ops:*      lifecycle cluster + MLflow registry (Dia 2)
 ├── local.yml                   # local:*    sandbox dev (ensure-buckets, bucket-name)
@@ -5737,7 +5505,8 @@ tasks/
     ├── batch_wait.sh           # polling Batch jobs
     ├── wake.sh                 # wake idempotente del cluster
     ├── mlflow_uri.sh           # resolver ALB DNS
-    └── nuke.sh                 # helpers para destroy/nuke
+    ├── nuke.sh                 # helpers para destroy/nuke
+    └── snapshot.sh             # backup/restore del RDS (codigo en #8.5.a)
 ```
 
 **Por que 5 archivos `tasks/*.yml` (4 AWS + `local`) + helpers en `lib/`**:
@@ -5758,6 +5527,8 @@ tasks/
 version: "3"
 
 vars:
+  TF_DIR: '{{.TF_DIR | default "infra/envs/prod"}}'
+  RDS_ID: '{{.RDS_ID | default (printf "%s-mlflow" .PROJECT)}}'
 
 tasks:
 
@@ -5970,9 +5741,9 @@ tasks:
            API (Swagger)              http://$ALB/docs
            MLflow runs                http://$ALB/
            MLflow Model Registry      http://$ALB/
-           Reports (campeon HTML)     http://$ALB/reports/
-           Artifacts                  http://$ALB/artifacts/
         ────────────────────────────────────────────────────────────────────
+         El reporte del campeon se ve en la UI (Reporte por variedad) o como
+         artifact del run en MLflow: no hay ruta /reports/ (ADR-006).
          Todo cuelga del :80 del ALB por paths (a diferencia de local, que usa
          un puerto por servicio). El DNS del ALB cambia si recreas el LB.
         ════════════════════════════════════════════════════════════════════
@@ -6025,6 +5796,20 @@ tasks:
       - terraform -chdir={{.TF_DIR}} force-unlock -force {{.LOCK_ID}}
 ```
 
+**Enganchar en el `Taskfile.yml` raiz** — cada namespace que pegas agrega solo su `includes:`
+y las vars que consume. Nada se borra.
+
+```yaml
+includes:                 # bloque nuevo, entre `dotenv:` y `env:`
+  infra:
+    taskfile: ./tasks/infra.yml
+    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}', TF_DIR: '{{.TF_DIR}}', RDS_ID: '{{.RDS_ID}}' }
+
+vars:                     # junto a las locales (VARIETIES, PROJECT, ...)
+  TF_DIR: '{{.TF_DIR | default "infra/envs/prod"}}'
+  RDS_ID: '{{.RDS_ID | default (printf "%s-mlflow" (.PROJECT | default "ml-training"))}}'
+```
+
 `_init` es `internal: true` (no aparece en `task --list`) y se dispara via `deps:` cuando hace falta. `SUFFIX` se resuelve dinamicamente con `aws sts get-caller-identity` — si cambias de cuenta AWS, el backend bucket name cambia con vos.
 
 > **`validate-docs` — la que valida ESTA guía.** `infra/` no está versionado, así que
@@ -6045,9 +5830,9 @@ tasks:
 > atrapado, en el primer push, una variable usada sin declarar o un `module.X.y`
 > apuntando a un output inexistente.
 
-#### 4.1.4 `tasks/ecr.yml` — build + push 5 imagenes
+#### 4.1.4 `tasks/ecr.yml` — build + push 4 imagenes
 
-Cinco imagenes: `trainer` + `mlflow` + `reports` (training stack) + `api` + `ui`
+Cuatro imagenes: `trainer` + `mlflow` (training stack) + `api` + `ui`
 (App stack, Capa 4.5). El switch `IMG` resuelve nombre, Dockerfile, contexto y
 tag por imagen. **Ojo con el contexto de build**: `api` usa la **raiz** del repo
 (necesita `src/` para des-picklear modelos), `ui` usa la carpeta `ui-react/`; el
@@ -6059,7 +5844,6 @@ version: "3"
 vars:
   TAG_TRAINER: '{{.TAG_TRAINER | default "latest"}}'
   TAG_MLFLOW:  '{{.TAG_MLFLOW  | default "v3.12.0"}}'
-  TAG_REPORTS: '{{.TAG_REPORTS | default "stable"}}'
   TAG_API:     '{{.TAG_API     | default "latest"}}'
   TAG_UI:      '{{.TAG_UI      | default "latest"}}'
 
@@ -6076,11 +5860,11 @@ tasks:
         | docker login --username AWS --password-stdin {{.ACCOUNT}}.dkr.ecr.{{.REGION}}.amazonaws.com
 
   build:
-    desc: "Build + push UNA imagen. Vars: IMG=trainer|mlflow|reports|api|ui (REQ), TAG=<override>"
+    desc: "Build + push UNA imagen. Vars: IMG=trainer|mlflow|api|ui (REQ), TAG=<override>"
     requires:
       vars:
         - name: IMG
-          enum: [trainer, mlflow, reports, api, ui]
+          enum: [trainer, mlflow, api, ui]
     deps: [login]
     vars:
       ACCOUNT:
@@ -6091,12 +5875,12 @@ tasks:
       BUILD_DATE:
         sh: date -u +%Y-%m-%dT%H:%M:%SZ
       IMAGE_NAME: '{{if eq .IMG "trainer"}}{{.PROJECT}}{{else}}{{.PROJECT}}-{{.IMG}}{{end}}'
-      DOCKERFILE: '{{if eq .IMG "trainer"}}Dockerfile{{else if or (eq .IMG "mlflow") (eq .IMG "reports")}}docker/{{.IMG}}/Dockerfile{{else if eq .IMG "ui"}}ui-react/Dockerfile{{else}}{{.IMG}}/Dockerfile{{end}}'
+      DOCKERFILE: '{{if eq .IMG "trainer"}}Dockerfile{{else if eq .IMG "mlflow"}}docker/mlflow/Dockerfile{{else if eq .IMG "ui"}}ui-react/Dockerfile{{else}}{{.IMG}}/Dockerfile{{end}}'
       CONTEXT: '{{if eq .IMG "ui"}}ui-react{{else}}.{{end}}'
       # La UI React hornea el sub-path del ALB en el bundle (base de Vite):
       # sin este build-arg los assets salen apuntando a la raiz y /app/ da 404.
       EXTRA_BUILD_ARGS: '{{if eq .IMG "ui"}}--build-arg UI_BASE_PATH={{.UI_BASE_PATH | default "/app/"}}{{end}}'
-      RESOLVED_TAG: '{{if eq .IMG "trainer"}}{{.TAG | default .TAG_TRAINER}}{{else if eq .IMG "mlflow"}}{{.TAG | default .TAG_MLFLOW}}{{else if eq .IMG "reports"}}{{.TAG | default .TAG_REPORTS}}{{else if eq .IMG "api"}}{{.TAG | default .TAG_API}}{{else}}{{.TAG | default .TAG_UI}}{{end}}'
+      RESOLVED_TAG: '{{if eq .IMG "trainer"}}{{.TAG | default .TAG_TRAINER}}{{else if eq .IMG "mlflow"}}{{.TAG | default .TAG_MLFLOW}}{{else if eq .IMG "api"}}{{.TAG | default .TAG_API}}{{else}}{{.TAG | default .TAG_UI}}{{end}}'
     cmds:
       - 'echo ">>> Build {{.IMAGE_NAME}}:{{.RESOLVED_TAG}}  (sha-{{.GIT_SHA}})"'
       - docker build
@@ -6124,7 +5908,7 @@ tasks:
         push_tag "sha-{{.GIT_SHA}}"
 
   build-all:
-    desc: "Build + push de las 5 imagenes (trainer + mlflow + reports + api + ui)"
+    desc: "Build + push de las 4 imagenes (trainer + mlflow + api + ui)"
     deps: [login]
     vars:
       TRAINER_TFVARS_TAG:
@@ -6135,18 +5919,16 @@ tasks:
       - task: build
         vars: { IMG: mlflow }
       - task: build
-        vars: { IMG: reports }
-      - task: build
         vars: { IMG: api }
       - task: build
         vars: { IMG: ui }
 
   list:
-    desc: "Listar las 5 imagenes con tag default presente en cada repo ECR"
+    desc: "Listar las 4 imagenes con tag default presente en cada repo ECR"
     silent: true
     cmds:
       - |
-        for spec in "{{.PROJECT}}:{{.TAG_TRAINER}}" "{{.PROJECT}}-mlflow:{{.TAG_MLFLOW}}" "{{.PROJECT}}-reports:{{.TAG_REPORTS}}" "{{.PROJECT}}-api:{{.TAG_API}}" "{{.PROJECT}}-ui:{{.TAG_UI}}"; do
+        for spec in "{{.PROJECT}}:{{.TAG_TRAINER}}" "{{.PROJECT}}-mlflow:{{.TAG_MLFLOW}}" "{{.PROJECT}}-api:{{.TAG_API}}" "{{.PROJECT}}-ui:{{.TAG_UI}}"; do
           repo="${spec%:*}"; tag="${spec##*:}"
           echo "=== $repo ($tag) ==="
           aws ecr list-images --repository-name "$repo" \
@@ -6156,6 +5938,15 @@ tasks:
 ```
 
 Cada imagen se pushea con **dos tags**: el movil (`latest`/`v3.12.0`/`stable`) que CI/CD persigue, y `sha-<git-sha>` que da rollback determinista (`task ecr:build IMG=trainer TAG=sha-<commit-anterior>`).
+
+**Enganchar en el raiz** — solo el include; los tags viven en `ecr.yml`:
+
+```yaml
+includes:
+  ecr:
+    taskfile: ./tasks/ecr.yml
+    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}' }
+```
 
 #### 4.1.5 `tasks/batch.yml` — submit via Lambda dispatcher
 
@@ -6247,6 +6038,19 @@ tasks:
           && echo ">>> terminate enviado a job=$JOB_ID"
 ```
 
+**Enganchar en el raiz** — los nombres de las dos queues los fija `module.batch` (#3.7.3):
+
+```yaml
+includes:
+  batch:
+    taskfile: ./tasks/batch.yml
+    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}', QUEUE_SPOT: '{{.QUEUE_SPOT}}', QUEUE_OD: '{{.QUEUE_OD}}' }
+
+vars:
+  QUEUE_SPOT: '{{.QUEUE_SPOT | default (printf "%s-job-queue-spot" (.PROJECT | default "ml-training"))}}'
+  QUEUE_OD:   '{{.QUEUE_OD   | default (printf "%s-job-queue-ondemand" (.PROJECT | default "ml-training"))}}'
+```
+
 Una sola via de submit (el Lambda dispatcher) — valida que la variety exista en `data/training/DB-HISTORICA.xlsx` antes de encolar y maneja hydrate desde S3. El path raw con `aws batch submit-job` queda disponible si alguna vez lo necesitas.
 
 #### 4.1.6 `tasks/ops.yml` — lifecycle cluster + MLflow registry (Dia 2)
@@ -6258,7 +6062,9 @@ vars:
   SCHEDULER_FN: '{{.SCHEDULER_FN | default (printf "%s-scheduler" .PROJECT)}}'
   MAX_MAPE:     '{{.MAX_MAPE     | default "20"}}'
   SNAPSHOT_KEEP: '{{.SNAPSHOT_KEEP | default "6"}}'
-  VOLATILE_MODULES: "module.scheduler module.lambdas module.monitoring module.batch module.reports module.api module.ui module.mlflow module.cicd"
+  # Reusa un backup mas nuevo que N minutos en vez de tomar otro (#8.5).
+  BACKUP_MAX_AGE_MIN: '{{.BACKUP_MAX_AGE_MIN | default "0"}}'
+  VOLATILE_MODULES: "module.scheduler module.lambdas module.monitoring module.batch module.api module.ui module.mlflow module.cicd"
 
 tasks:
 
@@ -6273,7 +6079,7 @@ tasks:
       - 'echo ""'
       - 'echo "=== ECS Services ==="'
       - aws ecs describe-services --cluster {{.PROJECT}}-cluster
-        --services mlflow reports api ui
+        --services mlflow api ui
         --query 'services[].[serviceName,desiredCount,runningCount,pendingCount]'
         --output table 2>/dev/null || echo "  (ECS no existe o servicios no creados)"
       - 'echo ""'
@@ -6383,6 +6189,8 @@ tasks:
         fi
         source tasks/lib/wake.sh
         PROJECT={{.PROJECT}} TF_DIR={{.TF_DIR}} SCHEDULER_FN={{.SCHEDULER_FN}} wake_cluster
+      # El ALB recreado tiene otro DNS: republicar la var que consume el CI.
+      - task: publish-alb-var
 
   down:
     desc: "Apagar stack + liberar ALB y NAT (aborta si Batch RUNNING). Vars: COOLDOWN=N, RELEASE_NET=false (mantiene red, wake instantaneo)"
@@ -6419,7 +6227,7 @@ tasks:
         terraform -chdir={{.TF_DIR}} destroy -target=module.mlflow.aws_lb.main -auto-approve
         echo ">>> Liberando NAT gateway + EIP (enable_nat=false)..."
         terraform -chdir={{.TF_DIR}} apply -target=module.network -var enable_nat=false -auto-approve
-        echo "OK stack hibernado (piso ~\$4/mes: storage + Route53). Volver: task wake"
+        echo "OK stack hibernado (piso ~\$4/mes: S3 + ECR + snapshots). Volver: task wake"
         echo "AVISO: hibernacion >7 dias -> RDS auto-arranca (keepstop hibernado); usar teardown para idle largo"
 
   teardown:
@@ -6490,6 +6298,24 @@ tasks:
         vars: { SNAPSHOT: '{{.SNAPSHOT}}' }
       - task: up
 
+  publish-alb-var:
+    desc: "Republica vars.MLFLOW_ALB_DNS con el ALB actual (el DNS cambia en cada rebuild)"
+    silent: true
+    cmds:
+      - |
+        # Best-effort: no debe romper el rebuild si falta gh.
+        ALB=$(terraform -chdir={{.TF_DIR}} output -raw alb_dns 2>/dev/null) || true
+        if [ -z "${ALB:-}" ]; then
+          echo "  aviso: sin alb_dns, salteo publish-alb-var" >&2
+          exit 0
+        fi
+        if ! command -v gh >/dev/null 2>&1 || ! gh auth status >/dev/null 2>&1; then
+          echo "  aviso: sin 'gh'. El CI apuntara al ALB viejo hasta que corras:" >&2
+          echo "         gh variable set MLFLOW_ALB_DNS -b \"$ALB\"" >&2
+          exit 0
+        fi
+        gh variable set MLFLOW_ALB_DNS -b "$ALB" && echo "  vars.MLFLOW_ALB_DNS -> $ALB"
+
   backups:
     desc: "Listar los backups del RDS (los que pueden consumir `deploy`/`rebuild`)"
     aliases: [snapshots]
@@ -6536,6 +6362,21 @@ tasks:
       vars: [MODEL_NAME, VERSION]
     cmds:
       - python scripts/promote_model.py {{.MODEL_NAME}} {{.VERSION}} --max-mape {{.MAX_MAPE}}
+```
+
+**Enganchar en el raiz** — reusa `TF_DIR`/`RDS_ID` (#4.1.3) y `QUEUE_*` (#4.1.5), y suma
+`BACKUP_MAX_AGE_MIN`. El include solo pasa las vars que lista, por eso el default se declara
+en los dos lados: si cambias uno, cambia el otro.
+
+```yaml
+includes:
+  ops:
+    taskfile: ./tasks/ops.yml
+    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}', QUEUE_SPOT: '{{.QUEUE_SPOT}}', QUEUE_OD: '{{.QUEUE_OD}}',
+            TF_DIR: '{{.TF_DIR}}', RDS_ID: '{{.RDS_ID}}', BACKUP_MAX_AGE_MIN: '{{.BACKUP_MAX_AGE_MIN}}' }
+
+vars:
+  BACKUP_MAX_AGE_MIN: '{{.BACKUP_MAX_AGE_MIN | default "0"}}'
 ```
 
 **Decisiones clave** (resumidas — el codigo es la fuente):
@@ -6885,96 +6726,52 @@ delete_oidc() {
 }
 ```
 
-#### 4.1.8 Root `Taskfile.yml` — `includes` + atajos high-level
+**`tasks/lib/snapshot.sh`** — backup/restore del RDS. Lo sourcean `ops:teardown`,
+`ops:apply-restore`, las tres tasks de backup y el `destroy` raiz: pegalo antes de correr
+cualquiera. Codigo en #8.5 (a).
 
-**Punto de partida: el `Taskfile.yml` committeado, que es 100% local** — ver
-[`01-local.md` #4.6.1](01-local.md). No menciona AWS por ningun lado: no trae
-`includes:`, ni `SUFFIX`, ni `data:upload`, ni comentarios que anticipen este
-tramo. Esta seccion **le agrega** una capa encima; nada se borra salvo las dos
-claves marcadas como REEMPLAZA abajo.
+#### 4.1.8 Root `Taskfile.yml` — atajos high-level
 
-Delta exacto sobre ese archivo:
+Los `includes:` y sus vars ya se agregaron en #4.1.3-#4.1.6 (y `local:` en
+[`01-local.md` #4.6.2](01-local.md)). Falta la ultima capa: los **atajos de runbook** que
+encadenan namespaces, `data:upload` (#4.1.8.2) y el menu `default` (#4.1.8.1).
 
-| | Accion | Que |
-|---|---|---|
-| 1 | **AGREGA** | El bloque `includes:` con los 4 namespaces AWS (`infra`, `ecr`, `batch`, `ops`) **mas** `local:`. Va entre `dotenv:` y `env:`. Si ya pegaste `tasks/local.yml` (#4.6.2) vas a tener solo el `local:` y aca le sumas los otros cuatro. **Todos** los `tasks/*.yml` que declares tienen que existir en disco antes (go-task resuelve `includes:` antes de despachar; ver 4.1.9). |
-| 2 | **CONSERVA** | Las vars compartidas (`PROJECT`, `REGION`, `HOST_UID`, `HOST_GID`, `DC_PY`) y el bloque `env:` tal cual. `SUFFIX` **no** se agrega al top-level (se computa lazy, ver callout). |
-| 3 | **AGREGA** | Los atajos high-level (`deploy`, `smoke`, `wake`, `sleep`, `teardown`, `rebuild`, `destroy`, `nuke`) — encadenan tasks de los namespaces. |
-| 4 | **AGREGA** | La task `data:upload` (4.1.8.2): sube el Excel acumulado a S3 para que el hydrate del trainer corra local igual que en Batch. Es paridad con produccion, por eso no vive en el Taskfile local. |
-| 5 | **REEMPLAZA** | `status`. La local (`docker compose ps` + URLs) y la de este tramo (outputs de Terraform + estado del cluster + URLs del ALB) son **la misma clave YAML**: pega la de aca y **borra la local**, o el Taskfile no parsea (`duplicate key`). |
-| 6 | **REEMPLAZA** | `default`. El menu local se expande con las cuatro secciones AWS (Bootstrap / Primer stand-up EN ORDEN / Operacion dia-2 / Teardown-Recovery-Destroy), para que `task` sin args sea el menu unico local + AWS con la secuencia numerada 0→7 del stand-up (mapa del camino 4.1.10). El bloque de 4.1.8.1 ya trae las secciones locales portadas: no lo dejes sin ellas. |
+**Nada del Tramo I se borra.** Los dos atajos que chocarian con una clave local van
+namespaced (**`prod:status`**, **`prod:urls`**): el `status` de docker compose y el de
+Terraform son distintos y se usan el mismo dia. La unica clave que cambia es `default`.
 
-Todo lo demas del Taskfile local (`setup`, `build`, `up`, `data:split`, `eda`,
-`train`, `urls`, `down`, `lint`, `mlflow:reconcile` y las internas
-`_up`/`_ensure_dirs`/`_print_urls`) **queda intacto**: el ciclo local sigue
-funcionando igual despues de este paso.
+> **SUFFIX lazy** — Task evalua las vars `sh:` del `vars:` raiz en **cada** invocacion,
+> incluso `task --list`. Poner ahi el sufijo de Account ID exigiria credenciales AWS para
+> listar tasks, asi que se computa por-tarea, dentro de `destroy` y `nuke`.
 
-> **SUFFIX lazy (no top-level)** — el sufijo de Account ID que nombra buckets y
-> repos ECR **no** va como var `sh:` en el `vars:` raiz. Task evalua TODAS las
-> vars `sh:` al **cargar** el Taskfile —en cada invocacion, incluso `task` solo
-> o `task --list`—, lo que dispararia `aws sts get-caller-identity` siempre:
-> exige credenciales configuradas y agrega latencia hasta para listar tasks.
-> Solo `destroy` y `nuke` lo necesitan → se computa **por-tarea** (lazy) dentro
-> de sus `cmds:`. Mismo patron que documenta `tasks/local.yml` en
-> [`01-local.md` #4.6.2](01-local.md).
+Vars que agrega esta capa — el inventario que vacia `destroy`, en un solo lugar:
 
 ```yaml
-version: "3"
-
-dotenv: [ ".env" ]
-
-includes:
-  infra:
-    taskfile: ./tasks/infra.yml
-    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}', TF_DIR: '{{.TF_DIR}}', RDS_ID: '{{.RDS_ID}}' }
-  ecr:
-    taskfile: ./tasks/ecr.yml
-    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}' }
-  batch:
-    taskfile: ./tasks/batch.yml
-    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}', QUEUE_SPOT: '{{.QUEUE_SPOT}}', QUEUE_OD: '{{.QUEUE_OD}}' }
-  ops:
-    taskfile: ./tasks/ops.yml
-    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}', QUEUE_SPOT: '{{.QUEUE_SPOT}}', QUEUE_OD: '{{.QUEUE_OD}}',
-            TF_DIR: '{{.TF_DIR}}', RDS_ID: '{{.RDS_ID}}', BACKUP_MAX_AGE_MIN: '{{.BACKUP_MAX_AGE_MIN}}' }
-  local:
-    taskfile: ./tasks/local.yml
-    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}' }
-
-# Se CONSERVA del Tramo I (#4.6.1): sin este bloque, `docker compose` no puede
-# interpolar el `user:` del servicio trainer y vuelve el PermissionError sobre
-# los bind-mounts (data/ logs/ artifacts/ reports/).
-env:
-  HOST_UID: '{{.HOST_UID}}'
-  HOST_GID: '{{.HOST_GID}}'
-
 vars:
-  VARIETIES: '{{.VARIETIES | default "POP"}}'
-  PARALLEL:  '{{.PARALLEL  | default "1"}}'
-  PROJECT:   '{{.PROJECT   | default "ml-training"}}'
-  REGION:    '{{.AWS_DEFAULT_REGION | default "us-east-1"}}'
-  HOST_UID:  { sh: id -u }
-  HOST_GID:  { sh: id -g }
-  DC_PY: docker compose run --rm --no-deps --user "{{.HOST_UID}}:{{.HOST_GID}}" -e MPLCONFIGDIR=/tmp --entrypoint python trainer
+  S3_BUCKETS: "data artifacts"
+  ECR_REPOS: '{{.PROJECT}} {{.PROJECT}}-mlflow {{.PROJECT}}-api {{.PROJECT}}-ui'
+```
 
-# NOTA: abajo van SOLO las tasks que agrega el Tramo II. Las locales de #4.6.1
-# (setup, build, up, data:split, eda, train, urls, down, lint, mlflow:reconcile
-# y las internas _up/_ensure_dirs/_print_urls) se mantienen TAL CUAL.
-# Las dos excepciones: `status` y `default` son la misma clave YAML que las
-# locales -> al pegar las de aca, BORRA las locales o el Taskfile no parsea.
-tasks:
+Y las tasks, al final del bloque `tasks:`:
+
+```yaml
+  # ── AWS · atajos high-level (encadenan infra:/ecr:/batch:/ops:) ───────────
 
   deploy:
-    desc: "AWS: stand-up completo (storage -> 5 imagenes -> resto) + imprime URLs"
+    desc: "AWS: stand-up completo (storage -> 4 imagenes -> resto) + imprime URLs. Var: SNAPSHOT=<id>|none"
+    vars:
+      SNAPSHOT: '{{.SNAPSHOT | default ""}}'
     cmds:
       - task: ops:state-drift
       - 'echo ">>> Oleada A: apply module.storage (S3 + ECR)..."'
       - task: infra:apply
         vars: { TARGET: module.storage }
-      - 'echo ">>> Oleada B: build + push 5 imagenes..."'
+      - 'echo ">>> Oleada B: build + push 4 imagenes..."'
       - task: ecr:build-all
       - 'echo ">>> Oleada C: apply resto (network, mlflow, batch, ...)..."'
-      - task: infra:apply
+      - task: ops:apply-restore
+        vars: { SNAPSHOT: '{{.SNAPSHOT}}' }
+      - task: ops:publish-alb-var
       - 'echo ""'
       - 'echo "Deploy completo. URLs publicas:"'
       - task: infra:urls
@@ -6991,11 +6788,11 @@ tasks:
       - task: ops:up
 
   sleep:
-    desc: "AWS: apagar stack"
+    desc: "AWS: apagar stack (pausa corta 1-2 noches; para idle largo usar teardown)"
     cmds:
       - task: ops:down
 
-  status:
+  prod:status:
     desc: "AWS: outputs de Terraform + estado del cluster + URLs publicas"
     cmds:
       - 'echo "=== Terraform outputs ==="'
@@ -7005,40 +6802,46 @@ tasks:
       - task: ops:status
       - task: infra:urls
 
-  urls:
+  prod:urls:
     desc: "AWS: imprime las URLs publicas de produccion (derivadas del ALB)"
     cmds:
       - task: infra:urls
 
+  backups:
+    desc: "AWS: lista los backups del RDS que pueden consumir deploy/rebuild"
+    cmds:
+      - task: ops:backups
+
   teardown:
-    desc: "AWS: down + destroy volatiles (preserva storage + network)"
+    desc: "AWS: backup + destroy volatiles (preserva storage + network). EL ciclo semanal"
     cmds:
       - task: ops:teardown
 
   rebuild:
-    desc: "AWS: re-apply tras teardown + up"
+    desc: "AWS: re-apply tras teardown + restaura el RDS del backup + up"
     cmds:
       - task: ops:rebuild
 
   destroy:
-    desc: "AWS DESTRUCTIVO: drena Batch, vacia S3/ECR, terraform destroy total"
-    prompt: "Destruira envs/prod (S3 + ECR + RDS + ...). Irreversible. Continuar?"
+    desc: "AWS DESTRUCTIVO: backup del RDS, drena Batch, vacia S3/ECR, terraform destroy total"
+    prompt: "Destruira envs/prod (S3 + ECR + RDS + ...). Los artifacts de S3 NO se recuperan. Continuar?"
     vars:
       SUFFIX:
         sh: bash scripts/aws-suffix.sh
     cmds:
       - task: ops:down
+      - 'echo ">>> Backup del RDS antes de destruir..."'
+      - |
+        set -euo pipefail
+        source tasks/lib/snapshot.sh
+        ensure_backup "{{.RDS_ID}}" "predestroy" "{{.BACKUP_MAX_AGE_MIN}}" >/dev/null \
+          || echo "AVISO el RDS no existe -> nada que respaldar."
       - 'echo ">>> Vaciando buckets S3 versionados + purgando ECR..."'
       - |
         set -e
         source tasks/lib/nuke.sh
-        empty_bucket "{{.PROJECT}}-data-{{.SUFFIX}}"
-        empty_bucket "{{.PROJECT}}-artifacts-{{.SUFFIX}}"
-        purge_ecr    "{{.PROJECT}}"
-        purge_ecr    "{{.PROJECT}}-mlflow"
-        purge_ecr    "{{.PROJECT}}-reports"
-        purge_ecr    "{{.PROJECT}}-api"
-        purge_ecr    "{{.PROJECT}}-ui"
+        for b in {{.S3_BUCKETS}}; do empty_bucket "{{.PROJECT}}-${b}-{{.SUFFIX}}"; done
+        for r in {{.ECR_REPOS}}; do purge_ecr "$r"; done
       - 'echo ">>> terraform destroy total..."'
       - task: infra:destroy
 
@@ -7062,87 +6865,93 @@ tasks:
 
 ##### 4.1.8.1 Expandir el `default` (menu unico local + AWS)
 
-El `default` de Tramo I sección 4.6 lista solo el pipeline local. En Tramo II se expande con cuatro secciones AWS para que `task` (sin args) sea **el unico comando** que el usuario nuevo necesita conocer:
+El `default` de Tramo I ([`01-local.md` #4.6.1](01-local.md)) lista solo el pipeline local.
+Aca **se conservan sus secciones tal cual** y se le agregan las cuatro de AWS, ordenadas por
+ciclo de vida (bootstrap / primer stand-up / dia a dia / semanal-limpieza), para que `task`
+sin args siga siendo el unico comando que hay que recordar:
 
 ```yaml
   default:
-    desc: "Menu de comandos: local (docker compose) + AWS (Terraform/Batch/MLflow)"
+    desc: "Menu: quickstart local (4 comandos) + ciclo AWS. Catalogo completo: task --list"
     silent: true
     cmds:
+      # Menu curado para alguien que llega nuevo: primero la secuencia exacta que
+      # lleva de un clone a un modelo entrenado, despues la referencia. El
+      # catalogo completo y exacto vive en `task --list`.
       - |
         cat <<'EOF'
 
-        ml_training — predice productividad de cosecha (KG/JR_H)
-        ═════════════════════════════════════════════════════════
+          ml_training · pronostico de productividad de cosecha (KG/JR_H) por variedad
+          Entrena XGBoost + LightGBM por variedad y elige un campeon por variedad.
 
-        ▸ LOCAL  (docker compose: postgres[mlflow+forecasts] + mlflow + reports + api + ui-react + trainer)
-            task build              1a vez o tras cambiar codigo/Dockerfile (build + up stack completo)
-            task up                 levanta db + mlflow + reports + api + ui-react (sin rebuild)
-            task data:split         genera data/training/DB-HISTORICA.xlsx
-            task data:upload        (opcional) sube el Excel acumulado a S3 (hydrate paritario con Batch)
-            task eda                (opcional) EDA estadistico standalone
-            task train              entrena + registra modelo + genera HTML en reports/
-            task down               apaga servicios
+          ── PRIMERA VEZ · corre estos 4 comandos EN ORDEN (~15 min) ───────────────
+            1  task setup                             .env + bucket S3 (una sola vez)
+            2  task build                             imagenes + stack arriba (~5 min)
+            3  task data:split                        genera el Excel de entrenamiento
+            4  task train VARIETIES=POP TUNING=smoke  entrenamiento de prueba (~1 min)
+            5  abri http://localhost:3000             la UI, ya con el resultado
 
-        ▸ AWS — Bootstrap  (UNA VEZ por cuenta+region, antes del stand-up)
-            task infra:bootstrap          backend tfstate (lock nativo S3)
-            task infra:bootstrap-oidc     rol IAM para GitHub Actions
-            task local:ensure-buckets     (opcional) buckets data + artifacts dev
+            Cada comando termina en OK o te dice exactamente que falta. Antes del
+            paso 1 necesitas: Docker corriendo, `aws configure` hecho y el archivo
+            data/BD_HISTORICO_ACUMULADO.xlsx (`task setup` verifica los tres).
 
-        ▸ AWS — Primer stand-up  (correr EN ORDEN; ~45 min, ~10 de atencion activa)
-            0  source scripts/prod.env       -> carga DATA_BUCKET, ACCOUNT_SUFFIX...
-            1  task infra:validate           -> fmt + validate HCL (~10s)
-            2  task infra:apply TARGET=module.storage
-                                             -> Ola A: 2 S3 + 3 ECR vacios (~1m)
-                                             si falla BucketAlreadyExists -> `task ops:state-drift`
-                                             muestra el `terraform import` exacto (recovery
-                                             tras nuke parcial o re-bootstrap del tfstate)
-            3  aws s3 cp data/BD_HISTORICO_ACUMULADO.xlsx s3://$DATA_BUCKET/
-                                             -> sube el Excel al bucket data
-            4  task ecr:build-all            -> Ola B: build+push 5 imagenes (~12m)
-            5  task infra:apply              -> Ola C: red+RDS+ALB+Fargate(mlflow/reports/api/ui)+Batch+lambda (~18m)
-            6  task batch:smoke              -> 1 job Batch POP smoke (~12m)
-            7  open http://$ALB/app/  +  http://$ALB/docs  -> UI + API arriba = fin del stand-up
-            atajos:  task deploy = pasos 2+4+5   |   task smoke = deploy + paso 6
+          ── DIA A DIA ────────────────────────────────────────────────────────────
+            task up                   levanta el stack (sin rebuild)
+            task down                 lo apaga (Postgres conserva sus datos)
+            task build                rebuild: solo si cambiaste codigo o Dockerfile
+            task eda VARIETIES=POP    opcional: calidad de datos, sin entrenar
+            task lint                 ruff sobre src/ main.py scripts/ api/
 
-        ▸ AWS — Operacion dia-2
-            task status             outputs terraform + estado del cluster + URLs
-            task urls               URLs publicas de prod (UI/API/MLflow/registry/reports via ALB)
-            task wake / task sleep  encender / apagar stack (idempotente)
-            task batch:train VARIETIES=POP             entrenamiento en AWS Batch
-            task batch:eda   VARIETIES=POP             (opcional) EDA exploratorio on-demand
-            task ops:promote MODEL_NAME=... VERSION=N  mover alias @champion
+          ── ENTRENAR · task train VARIETIES=<var> TUNING=<perfil> ────────────────
+            TUNING=smoke   ~1 min    prueba de humo; NO registra modelo
+            TUNING=dev     ~30 min   perfil de trabajo local · DEFAULT si omitis TUNING
+            smoke y dev son los dos perfiles que corren en una laptop.
+            VARIETIES=POP (default) | POP,VENTURA | all
+            PARALLEL=3   variedades en paralelo — nunca mas que tus vCPU
+            SEED=42      semilla de reproducibilidad
 
-        ▸ AWS — Teardown / Recovery / Destroy
-            task teardown           backup + destroy volatiles (preserva storage + network)
-            task rebuild            restaura el RDS del backup + up  (recovery, no destructivo)
-            task backups            listar los backups del RDS restaurables
-            task ops:backup-now     backup manual sin destruir nada
-            task ops:state-drift    detecta buckets S3 en AWS ausentes en tfstate
-                                    (causa BucketAlreadyExists en apply; corre auto en deploy)
-            task destroy            DESTRUCTIVO: S3 + ECR + RDS + todo lo demas
-                                    respalda el RDS, pero VACIA S3: los artifacts no vuelven
-            task nuke               DESTRUCTIVO + borra tfstate + OIDC (irreversible)
+          ── VER COMO VA ──────────────────────────────────────────────────────────
+            task status   que servicio corre + URLs + como leer los logs
+            task urls     solo las URLs (UI, API, MLflow)
+            task --list   catalogo completo de tareas
 
-        ▸ Variables  (override por CLI: VAR=valor)
-            VARIETIES   POP (default) | POP,VENTURA,... | all
-            TUNING      smoke ~1m | dev ~20m | prod ~2h | prod_xl ~4-6h (default)
-            PARALLEL    1 (default) | N variedades en paralelo
-            SEED        42 (default)
+          ══ AWS / PRODUCCION ═════════════════════════════════════════════════════
+            Requiere infra/ pegado desde docs/02-produccion-aws.md (Partes 2 y 3)
+            y `source scripts/prod.env` en cada terminal nueva.
 
-        ▸ URLs locales  (con servicios up)
-            http://localhost:3000             UI React (dashboard gerencial)
-            http://localhost:8000/docs        API FastAPI (Swagger)
-            http://localhost:5000             MLflow UI (tracking + runs)
-            http://localhost:8080/reports/    dashboards HTML por variedad
-            http://localhost:8080/artifacts/  joblib + best_params
+          ── BOOTSTRAP · una vez por cuenta+region ────────────────────────────────
+            task infra:bootstrap        backend tfstate en S3
+            task infra:bootstrap-oidc   rol IAM para GitHub Actions
 
-        Mas detalle:  task --list           (todas las tasks: incluye infra:*, ecr:*, batch:*, ops:*, local:*)
-                      docs/02-produccion-aws.md  (guia paso a paso AWS)
+          ── PRIMER STAND-UP · en orden (~45 min) ─────────────────────────────────
+            1  task infra:validate                      fmt + validate HCL
+            2  task infra:apply TARGET=module.storage   Ola A: S3 + ECR
+            3  task infra:upload-raw                    sube el Excel al bucket data
+            4  task ecr:build-all                       Ola B: 4 imagenes (~12 min)
+            5  task infra:apply                         Ola C: red+RDS+ALB+Batch
+            6  task batch:smoke                         1 job POP smoke
+            atajos:  task deploy = 2+4+5   |   task smoke = deploy + 6
+
+          ── DIA A DIA EN AWS ─────────────────────────────────────────────────────
+            task prod:status        outputs terraform + cluster + URLs
+            task prod:urls          solo las URLs publicas del ALB
+            task wake / task sleep  encender / apagar (pausas de 1-2 noches)
+            task batch:train VARIETIES=POP    entrenar en Batch
+            task batch:watch / task batch:logs FOLLOW=true
+            task ops:promote MODEL_NAME=rnd-forest-POP VERSION=N
+
+          ── CICLO SEMANAL Y LIMPIEZA ─────────────────────────────────────────────
+            task teardown   miercoles/jueves: backup + destruye lo volatil
+            task rebuild    vuelve a levantar restaurando el backup
+            task backups    lista los backups del RDS
+            task destroy    DESTRUCTIVO: borra todo, incluido S3 (artifacts)
+            task nuke       DESTRUCTIVO + tfstate + OIDC (irreversible)
+
         EOF
 ```
 
-> **Por qué cuatro secciones AWS y no una** — separa por ciclo de vida (bootstrap / primer stand-up / operación día-2 / destroy) para mostrar el **orden temporal**, no un listado plano. "Primer stand-up" embebe la secuencia 0→7 del mapa del camino (#4.1.10), así quien corre `task` ve qué ejecutar y en qué orden. "Teardown / Recovery / Destroy" agrupa los 4 comandos de ciclo de vida (los labels `DESTRUCTIVO` van por línea — rebuild **no** lo es).
+> **Por que ordenado por ciclo de vida** — "primer stand-up" repite la secuencia numerada de
+> #4.1.10, asi que `task` muestra que ejecutar y en que orden; los atajos van al pie como resumen.
 
 ##### 4.1.8.2 `data:upload` — paridad del hydrate con Batch
 
@@ -7188,7 +6997,7 @@ task --dry nuke   | head -10
 
 > **Gotcha #4.1.9**: si `task` falla con `open ./tasks/X.yml: no such file`, falta crear el archivo del `includes:` correspondiente — comentar el include hasta crear el yml. Commit: `feat(tasks): refactor AWS namespacing — 4 archivos + lib/`.
 
-#### 4.1.10 Mapa del camino: del plan a `/reports/POP/` visible
+#### 4.1.10 Mapa del camino: del plan al dashboard de POP visible
 
 Tenés código, infra y taskfile listos. Acá arranca la ejecución real.
 
@@ -7203,13 +7012,13 @@ Tenés código, infra y taskfile listos. Acá arranca la ejecución real.
 ```mermaid
 flowchart TD
     P0["0. source scripts/prod.env<br/><i>vars del shell cargadas</i>"]
-    P1["1. task infra:plan<br/><i>preview, no toca AWS</i>"]
-    P2["2. task infra:apply TARGET=module.storage<br/><i>Ola A: 2 S3 + 3 ECR vacíos (~1 min)</i>"]
-    P3["3. aws s3 cp data/BD_*.xlsx s3://...<br/><i>Excel en bucket data</i>"]
-    P4["4. task ecr:build-all<br/><i>Ola B: 5 imágenes pusheadas (~12 min)</i>"]
+    P1["1. task infra:validate → task infra:plan<br/><i>fmt+validate y preview; no toca AWS</i>"]
+    P2["2. task infra:apply TARGET=module.storage<br/><i>Ola A: 2 S3 + 4 ECR vacíos (~1 min)</i>"]
+    P3["3. task infra:upload-raw<br/><i>Excel en bucket data</i>"]
+    P4["4. task ecr:build-all<br/><i>Ola B: 4 imágenes pusheadas (~12 min)</i>"]
     P5["5. task infra:apply<br/><i>Ola C: red+RDS+ALB+Fargate+Batch+λ (~17 min)</i>"]
     P6["6. task batch:smoke<br/><i>1 job Batch POP smoke (~12 min)</i>"]
-    P7["7. open http://$ALB/reports/POP/<br/><b>✅ Gate Tramo II: dashboard visible</b>"]
+    P7["7. open http://$ALB/app/ → Reporte por variedad<br/><b>✅ Gate Tramo II: dashboard visible</b>"]
     P8["8. (opcional) terraform plan -destroy<br/><i>dry-run de la bajada, no destruye</i>"]
 
     P0 --> P1 --> P2 --> P3 --> P4 --> P5 --> P6 --> P7
@@ -7222,7 +7031,7 @@ flowchart TD
 **Notas clave:**
 
 - Los pasos 2 y 5 son ambos `task infra:apply`, pero el 2 usa `TARGET=module.storage` (solo S3+ECR) y el 5 es full. Esa separación es el corazón de Ola A → B → C.
-- El paso 1 (`plan` sin TARGET) es informativo. Real apply parcial corre en paso 2.
+- El paso 1 son dos comandos: `infra:validate` (fmt + validate, ~10 s) y despues `infra:plan` sin TARGET, informativo. El apply parcial real corre en el paso 2.
 - Paso 8 es opcional y NO destructivo: `plan -destroy` muestra el grafo sin ejecutarlo. Distinto a `task infra:destroy` (ese sí borra todo).
 - Tiempo total primer stand-up: ~45 min wall-clock, ~10 min de atención activa.
 - Si falla el paso N, NO saltes a N+1. Cada subsección tiene su bloque de recovery.
@@ -7230,8 +7039,7 @@ flowchart TD
 **Referencias por paso** (sección donde está el detalle):
 
 - Paso 0 → Capítulo 3, sección 3.5
-- Paso 1 → Parte 4, secciones 4.1.9 y 4.5
-- Paso 1.5 → Parte 4, sección 4.2 (verificación sintáctica `task infra:validate`)
+- Paso 1 → Parte 4, sección 4.2 (`task infra:validate`) y sección 4.5 (`task infra:plan`)
 - Pasos 2-3 → Parte 4, sección 4.3
 - Paso 4 → Parte 4, sección 4.4
 - Paso 5 → Parte 4, sección 4.5
@@ -7243,13 +7051,16 @@ flowchart TD
 
 ### 4.2 Verificación sintáctica previa al apply
 
-Antes del primer `task infra:apply` (Ola A), una sola verificación: que el HCL parsea y formatea. Esto cuesta ~10 s y atrapa typos antes de un apply de varios minutos. La validación se hace **acá, no en Parte 3**, porque entre que terminás de pegar los módulos y arrancás el deploy pueden pasar días — re-validar justo antes del apply es lo único que importa.
+**Corré esto y no avances hasta que diga "Success".** Cuesta ~10 s y atrapa typos antes de un apply
+de varios minutos.
 
 ```bash
 task infra:validate
 ```
 
-> **Qué hace la task**: `_init` (descarga providers + backend S3) → `terraform fmt -check -recursive` → `terraform validate`. Si falla `fmt -check`, correr `terraform fmt -recursive infra/` para auto-arreglar. Si falla `validate`, el error indica archivo y línea — fijar y re-correr. **No avanzar a 4.3 hasta que diga "Success"**.
+> Hace `_init` (providers + backend S3) → `terraform fmt -check -recursive` → `terraform validate`.
+> Si falla `fmt -check`: `terraform fmt -recursive infra/`. Si falla `validate`: el error trae
+> archivo y línea.
 
 > **Gotcha #4.2**: `validate` cold (sin `.terraform/`) funciona porque la task lleva `deps: [_init]`. Si igual falla con "Module not installed", correr `task infra:plan` una vez para forzar el init.
 
@@ -7257,18 +7068,20 @@ task infra:validate
 
 ### 4.3 Ola A — apply storage solo
 
-Crea los 2 buckets S3 (con versioning + AES256 + public-access-block) + 5 repos ECR (trainer, mlflow, reports, api, ui). Tiempo: ~1 min.
+Crea los 2 buckets S3 (con versioning + AES256 + public-access-block) + 4 repos ECR (trainer, mlflow, api, ui). Tiempo: ~1 min.
 
 ```bash
 task infra:apply TARGET=module.storage
 ```
 
-> **Alternativa para sandbox local sin Terraform**: si solo necesitas los 2 buckets S3 (sin ECR, sin versioning, sin Terraform state — caso tipico de Tramo I), usa `task local:ensure-buckets` (definida en sección 4.6 del Tramo I). Crea los buckets con el mismo `ACCOUNT_SUFFIX` pero **sin versioning**, asi local y prod comparten nombres sin colisionar. Para el stand-up de prod (esta seccion), seguir con `task infra:apply` — el hardening (versioning + encryption) viene en el modulo storage.
+> **No uses `task local:ensure-buckets` acá.** Esa task es para el sandbox del Tramo I (crea los 2
+> buckets sin versioning ni Terraform state). En el stand-up de prod va `task infra:apply`, que trae
+> el hardening del módulo storage.
 
 #### Verificacion Ola A
 
 ```bash
-terraform -chdir=infra/envs/prod output
+task infra:output
 
 source scripts/prod.env   # define PROJECT/ACCOUNT_SUFFIX y llama a ensure-env.sh
 for kind in data artifacts; do
@@ -7282,11 +7095,9 @@ done
 Antes del primer training real, el bucket `data` necesita el Excel:
 
 ```bash
+task infra:upload-raw     # deriva el bucket del output data_bucket; no hay que tipear nombres
+
 source scripts/prod.env   # define PROJECT/ACCOUNT_SUFFIX y llama a ensure-env.sh
-
-aws s3 cp data/BD_HISTORICO_ACUMULADO.xlsx \
-    "s3://${DATA_BUCKET}/BD_HISTORICO_ACUMULADO.xlsx"
-
 aws s3 ls "s3://${DATA_BUCKET}/" --human-readable
 ```
 
@@ -7294,30 +7105,28 @@ aws s3 ls "s3://${DATA_BUCKET}/" --human-readable
 > - S3 → Buckets → `ml-training-data-<suffix>` (con
 >   `BD_HISTORICO_ACUMULADO.xlsx` adentro) y `ml-training-artifacts-<suffix>`
 >   (vacio).
-> - ECR → Repositories → **5** (`ml-training`, `ml-training-mlflow`,
->   `ml-training-reports`, `ml-training-api`, `ml-training-ui`), los 5 vacios —
->   el push viene en Ola B.
+> - ECR → Repositories → **4** (`ml-training`, `ml-training-mlflow`,
+>   `ml-training-api`, `ml-training-ui`), los 4 vacíos — el push viene en Ola B.
 
 > **Gotcha #4.3**: si Ola A falla con `BucketAlreadyExists`, hay dos escenarios:
 > 1. **Drift de tfstate** (el más común): los buckets `*-data-*` / `*-artifacts-*` existen en AWS pero no en tfstate — pasa tras un `task nuke` parcial (los buckets con versiones sobreviven porque `force_destroy=false`), tras re-bootstrapear el backend, o tras borrar el state a mano. **Diagnóstico + fix**: `task ops:state-drift` lista qué buckets faltan e imprime el `terraform import` exacto. Después re-correr `task infra:apply TARGET=module.storage` (los `versioning/SSE/PAB/lifecycle` se crean encima sin tocar los objetos). `task deploy` ya corre este check como pre-step. Tiempo: ~30 s.
 > 2. **Colisión real de nombre**: el `ACCOUNT_SUFFIX` choca con otra cuenta o con un bucket recién borrado que aún retiene el nombre. Revisar #3.5 (cálculo del suffix) y re-correr `source scripts/prod.env`. Tiempo: ~2 min.
 
-### 4.4 Ola B — build + push 5 imagenes a ECR
+### 4.4 Ola B — build + push 4 imagenes a ECR
 
-Las 5 imagenes son:
+Las 4 imagenes son:
 
 | Imagen | Dockerfile | Contexto | Tag | Para que |
 |---|---|---|---|---|
 | `ml-training` | `./Dockerfile` (raiz, ya existe) | raiz | `latest` + `sha-<git-sha>` | Trainer en AWS Batch |
 | `ml-training-mlflow` | `./docker/mlflow/Dockerfile` (ya existe en local) | raiz | `v3.12.0` | MLflow server en Fargate |
-| `ml-training-reports` | `./docker/reports/Dockerfile` (creado en 3.6.4) | raiz | `stable` | Nginx que sirve S3 |
 | `ml-training-api` | `./api/Dockerfile` (#3.12.4) | **raiz** (necesita `src/`) | `latest` + `sha-<git-sha>` | API FastAPI en Fargate |
 | `ml-training-ui` | `./ui-react/Dockerfile` (#3.12.8) | **`ui-react/`** | `latest` + `sha-<git-sha>` | UI React en Fargate (build-arg `UI_BASE_PATH=/app/`) |
 
 #### 4.4.1 Como funciona
 
-La task `ecr:build-all` (definida en sección 4.1.4) encadena 5 invocaciones de
-`ecr:build` con `IMG=trainer/mlflow/reports/api/ui`. Cada una hace
+La task `ecr:build-all` (definida en sección 4.1.4) encadena 4 invocaciones de
+`ecr:build` con `IMG=trainer/mlflow/api/ui`. Cada una hace
 `docker build` con build args (`GIT_SHA`, `BUILD_DATE`, `VERSION`) y
 pushea 2 tags: el solicitado (`latest`/`v3.12.0`/`stable`) y
 `sha-<git-sha-corto>` para rollback determinista. El **contexto** de build lo
@@ -7343,11 +7152,7 @@ task ecr:build-all
 #### Verificacion Ola B
 
 ```bash
-for pair in "ml-training:latest" "ml-training-mlflow:v3.12.0" "ml-training-reports:stable" "ml-training-api:latest" "ml-training-ui:latest"; do
-  repo="${pair%:*}"; tag="${pair#*:}"
-  aws ecr list-images --repository-name "$repo" \
-      --query "imageIds[?imageTag=='${tag}']" --output text
-done
+task ecr:list     # los 4 repos con su tag default: si alguno sale vacio, ese build fallo
 ```
 
 > **En consola AWS veras** despues de Ola B:
@@ -7355,7 +7160,6 @@ done
 >   (`latest` + `sha-<12chars>`) con `imageSizeInBytes` >0 y
 >   `imagePushedAt` reciente.
 > - ECR → `ml-training-mlflow` → Images: 2 tags (`v3.12.0` + `sha-...`).
-> - ECR → `ml-training-reports` → Images: 2 tags (`stable` + `sha-...`).
 > - Cada imagen muestra el resultado del scan-on-push (vulnerabilities
 >   findings: usualmente "No findings" en imagenes oficiales, algunos
 >   MEDIUM/LOW en `ml-training` por las deps de Python).
@@ -7364,16 +7168,12 @@ done
 
 ### 4.5 Ola C — apply full (en 4 sub-olas con checkpoint)
 
-Ahora todo el resto (`network`, `mlflow`, `reports`, `batch`,
-`monitoring`, `lambdas`, `scheduler`, `cicd`). Tiempo total: ~15-20
-min. El que mas demora: RDS create (~8 min) + ALB warmup + Fargate
-task launch (~3 min).
+**Corré las 4 sub-olas en orden (C1 → C4) y verificá el checkpoint de cada una antes de seguir.**
+Total ~15-20 min; lo que más demora es el RDS (~8 min) más el warmup del ALB y las tasks Fargate
+(~3 min).
 
-**Por que se parte en 4 sub-olas**: un `terraform apply` monolitico
-falla "en silencio" — si el modulo 5 de 8 explota, te enteras 18 min
-despues. Partiendo por capa de dependencia, cada checkpoint da
-feedback en 2-5 min y el error es localizable. Tambien permite saltar
-a la siguiente sub-ola sin re-planear las anteriores.
+**Por qué no de un saque**: si el módulo 5 de 8 explota en un apply monolítico, te enterás 18 min
+después y sin saber dónde. Por capas, el feedback llega en 2-5 min y el error es localizable.
 
 #### 4.5.1 Sub-ola C1 — `network` (red base, ~1-2 min)
 
@@ -7387,20 +7187,16 @@ task infra:apply TARGET=module.network
 > Security Groups → 6 (`ml-training-sg-alb`, `-sg-mlflow`, `-sg-batch`,
 > `-sg-rds`, `-sg-api`, `-sg-ui`).
 
-#### 4.5.2 Sub-ola C2 — `mlflow` + `reports` + `api` + `ui` (RDS + ALB + 4 Fargate, ~12 min)
+#### 4.5.2 Sub-ola C2 — `mlflow` + `api` + `ui` (RDS + ALB + 3 Fargate, ~12 min)
 
 ```bash
 task infra:plan TARGET=module.mlflow
 task infra:apply TARGET=module.mlflow
 
-task infra:plan TARGET=module.reports
-task infra:apply TARGET=module.reports
-
 task infra:apply TARGET=module.api
 task infra:apply TARGET=module.ui
-export ALB="$(terraform -chdir=infra/envs/prod output -raw alb_dns)"
+export ALB="$(task infra:output-raw NAME=alb_dns)"
 curl -sI "http://${ALB}/" | head -1          # MLflow   -> HTTP/1.1 200 OK
-curl -sI "http://${ALB}/reports/" | head -1  # Reports  -> HTTP/1.1 200 OK
 curl -sI "http://${ALB}/app/" | head -1      # UI       -> HTTP/1.1 200 OK
 curl -s  "http://${ALB}/api/health" | head -c 200; echo  # API -> JSON {"status":...}
 ```
@@ -7413,7 +7209,7 @@ curl -s  "http://${ALB}/api/health" | head -c 200; echo  # API -> JSON {"status"
 
 > **En consola AWS**: RDS → Databases → `ml-training-mlflow`
 > (status=Available); ECS → Clusters → `ml-training-cluster` → Services
-> (mlflow + reports + **api + ui**, runningCount=1 cada uno); EC2 → Load
+> (mlflow + **api + ui**, runningCount=1 cada uno); EC2 → Load
 > Balancers → `ml-training-alb` → Listener :80 → Rules (reglas nuevas:
 > prio 70 `/app/*` → tg-ui; prio 88/89 `/api/*`+`/docs` → tg-api); EC2 →
 > Target Groups → `ml-training-tg-api` + `ml-training-tg-ui` (healthy);
@@ -7456,17 +7252,13 @@ task infra:apply TARGET=module.cicd
 
 #### 4.5.5 Apply full alternativo (cuando ya pasaste por C1-C4 una vez)
 
-Para re-applies idempotentes (despues de algun cambio menor), una vez
-validado que todo arriba existe, podes usar:
+**No uses esto en el primer stand-up.** Es para re-deploys posteriores, cuando ya sabés que todo
+existe y solo cambiaste algo menor:
 
 ```bash
 task infra:plan
 task infra:apply
 ```
-
-> **Cuando usar el apply monolitico**: re-deploys post-stand-up. NUNCA
-> en el primer stand-up — si algun modulo falla, debug es mucho mas
-> caro.
 
 #### Recovery comun durante Ola C
 
@@ -7481,17 +7273,17 @@ task infra:apply
 #### Verificacion Ola C
 
 ```bash
-terraform -chdir=infra/envs/prod output
+task prod:status          # outputs de Terraform + RDS/ECS + URLs publicas, de una
 
-export ALB="$(terraform -chdir=infra/envs/prod output -raw alb_dns)"
-curl -sf "http://${ALB}/" > /dev/null         && echo "MLflow OK"
-curl -sf "http://${ALB}/reports/" > /dev/null && echo "reports OK"
+export ALB="$(task infra:output-raw NAME=alb_dns)"
+curl -sf "http://${ALB}/" > /dev/null          && echo "MLflow OK"
+curl -sf "http://${ALB}/app/" > /dev/null      && echo "UI OK"
+curl -sf "http://${ALB}/api/health" > /dev/null && echo "API OK"
 
-aws rds describe-db-instances --db-instance-identifier ml-training-mlflow \
-    --query 'DBInstances[0].DBInstanceStatus' --output text   # Esperado: available
+# El estado del RDS y de los 3 servicios ECS ya los imprime `task prod:status`.
 ```
 
-Si los 3 chequeos pasan, la infra esta arriba. Lambdas + EventBridge rules no se
+Si los 4 chequeos pasan, la infra esta arriba. Lambdas + EventBridge rules no se
 verifican aca: si el apply termino sin error, existen — `task infra:apply` aborta
 en el primer recurso roto.
 
@@ -7502,25 +7294,14 @@ en el primer recurso roto.
 
 ### 4.6 Smoke test — entrenar 1 variedad end-to-end
 
-> [!TIP]
-> Este es el **gate de aceptación del Tramo II**: si pasa, la infra AWS
-> está bien armada y podés avanzar a Parte 5 (CloudWatch metric) y Parte 6
-> (CI/CD). Si falla, **no parches workarounds** — volvé a las olas de sección 4.5
-> y verificá los checkpoints. El costo del smoke es centavos (~10 min de
-> EC2 Spot c6i.xlarge).
+> [!IMPORTANT]
+> **Gate de salida del Tramo II.** Si pasa, avanzás a las Partes 5-7. Si falla, **no parches
+> workarounds**: volvé a los checkpoints de #4.5. Cuesta centavos (~10 min de Spot `c6i.xlarge`).
 
-Esto verifica:
-
-1. Lambda dispatcher recibe y valida payload (variety whitelist + hydrate S3).
-2. Batch submit funciona (dispatcher → `submit-job`).
-3. EC2 Spot arranca + corre el container.
-4. El trainer hydrate-a la data desde S3.
-5. Logs llegan a CloudWatch.
-6. MLflow registra el run.
-7. Outputs syncan a S3.
-8. Dashboards visibles en `/reports/`.
-9. Custom metric MAPE publicada (despues de Parte 5; en este smoke
-   no se valida todavia).
+Un solo comando ejercita la cadena entera: dispatcher valida el payload → Batch encola → Spot
+arranca el container → el trainer hidrata la data de S3 → logs a CloudWatch → MLflow registra el run
+→ artifacts a S3 → reporte visible en la UI. (La métrica MAPE a CloudWatch recién existe tras la
+Parte 5; acá no se valida.)
 
 #### 4.6.1 Como funciona la task `batch:smoke`
 
@@ -7552,7 +7333,7 @@ Breakdown:
 ```bash
 source scripts/prod.env   # define PROJECT/ACCOUNT_SUFFIX y llama a ensure-env.sh
 
-export ALB="$(terraform -chdir=infra/envs/prod output -raw alb_dns)"
+export ALB="$(task infra:output-raw NAME=alb_dns)"
 export ARTIFACTS_BUCKET="${PROJECT}-artifacts-${ACCOUNT_SUFFIX}"
 
 curl "http://${ALB}/api/2.0/mlflow/experiments/search" \
@@ -7561,14 +7342,15 @@ curl "http://${ALB}/api/2.0/mlflow/experiments/search" \
 
 aws s3 ls "s3://${ARTIFACTS_BUCKET}/artifacts/" --recursive --human-readable | grep POP
 
-aws s3 ls "s3://${ARTIFACTS_BUCKET}/reports/" --recursive | grep POP
-
-curl "http://${ALB}/reports/POP/"   # esperado: HTML del dashboard
+# El reporte gerencial, servido desde el artifact del run (lo mismo que embebe la UI)
+curl -sI "http://${ALB}/api/varieties/POP/dashboard" | head -1   # esperado: HTTP/1.1 200 OK
 ```
 
-Si (1) y (2) salen OK, **el smoke pasa**. (3) y (4) tambien deberian
-salir OK porque `main.py:scripts.s3_sync.sync_to_s3` ya sube reports
-si `S3_ARTIFACTS_BUCKET` esta seteado (ya esta, via job-def).
+Si (1) y (2) salen OK, **el smoke pasa**. El (3) tambien deberia salir OK: el
+cliente MLflow sube los artifacts del run al `--artifacts-destination` del server
+(`artifacts/<exp>/<run>/artifacts/`), sin que el trainer toque S3 directamente.
+El (4) exige ademas que el smoke haya **registrado** el modelo: con
+`--tuning smoke` no registra (invariante #2), asi que ahi devuelve 503 — esperado.
 
 > **Gotcha #4.6**: si el job queda en `RUNNABLE` eternamente → #8.3.1 (típicamente Spot bid bajo, sin capacity en la AZ del CE, o role Batch sin `ec2:RunInstances`). Tiempo: ~8 min (spin-up Spot + pull 3 GB + Optuna 5 iter).
 
@@ -7576,21 +7358,19 @@ si `S3_ARTIFACTS_BUCKET` esta seteado (ya esta, via job-def).
 
 ### 4.7 Confirmar suscripcion SNS
 
-SNS manda un email de confirmacion cuando creas la suscripcion (Parte
-3.8). Tenes que clickear el link para activarla.
+**Andá a tu mail y clickeá "Confirm subscription".** SNS lo mandó al crear la suscripción (#3.8) y
+hasta que lo confirmes **no recibís ninguna alerta**. Verificá con:
 
 ```bash
-export TOPIC_ARN="$(terraform -chdir=infra/envs/prod output -raw sns_topic_arn)"
+export TOPIC_ARN="$(task infra:output-raw NAME=sns_topic_arn)"
 
 aws sns list-subscriptions-by-topic \
     --topic-arn "${TOPIC_ARN}" \
     --query 'Subscriptions[].[Endpoint,SubscriptionArn]' --output table
 ```
 
-Si `SubscriptionArn` dice `PendingConfirmation`, revisa el mail
-(`abantodca@gmail.com`) y clickea "Confirm subscription".
-
-Test:
+Mientras diga `PendingConfirmation`, la suscripción no está activa. Una vez confirmada, probá que
+llega:
 
 ```bash
 aws sns publish \
@@ -7630,7 +7410,7 @@ task batch:cancel
 
 El EDA es una necesidad **aparte y opcional** del entrenamiento: lo corres cuando querés inspeccionar la calidad/drift de los datos de una variedad, tantas veces como haga falta. No forma parte del pipeline de `batch:train` — es standalone y repetible.
 
-Mismo camino que `batch:train` (dispatcher → Batch → hydrate de S3), pero el dispatcher recibe `mode=eda` y arma `command=["--eda", "--varieties", ...]`. El trainer, con `--eda`, corre `src.diagnostics.eda.run_eda` por variedad en vez de entrenar y sincroniza los HTML a S3 — quedan visibles en `http://$ALB/reports/EDA_<variety>_<ts>.html`.
+Mismo camino que `batch:train` (dispatcher → Batch → hydrate de S3), pero el dispatcher recibe `mode=eda` y arma `command=["--eda", "--varieties", ...]`. El trainer, con `--eda`, corre `src.diagnostics.eda.run_eda` por variedad en vez de entrenar y sincroniza los HTML a S3 — quedan como artifact `eda/` del run (`run_type=eda`) en la MLflow UI y en `s3://<artifacts>/reports/`.
 
 ```bash
 task batch:eda VARIETIES=POP
@@ -7649,7 +7429,7 @@ task wake
 task sleep
 task ops:down COOLDOWN=600
 
-task status
+task prod:status
 task ops:status
 task teardown
 task rebuild
@@ -7672,7 +7452,7 @@ task nuke
 | Smoke E2E      | `task smoke`                   |
 | Encender       | `task wake`                    |
 | Apagar         | `task sleep`                   |
-| Estado         | `task status`                  |
+| Estado         | `task prod:status`             |
 | Teardown       | `task teardown`                |
 | Rebuild        | `task rebuild`                 |
 | Destroy / Nuke | `task destroy` / `task nuke`   |
@@ -7689,19 +7469,25 @@ task nuke
 
 ## Parte 5 — Patch del trainer (emitir MAPE a CloudWatch)
 
-> **STATUS: APLICADO** (auditoria 2026-05-18). El patch esta integrado en `src/orchestration/variety_runner.py` (import + llamada `emit_mape_metric(variety=variety, mape_value=champion.oof_mape)` despues del bloque mape_ok/gap_ok). `trainer_image_tag` bumpeado a `v0.2.0` en `infra/envs/prod/terraform.tfvars`. La proxima vez que rebuiledes con `task ecr:build IMG=trainer` la imagen llevara el patch.
+> [!NOTE]
+> **El código de esta Parte YA ESTÁ en el repo** (`src/utils/cloudwatch_metrics.py` +
+> la llamada en `src/orchestration/variety_runner.py:114`), y `trainer_image_tag` ya está en
+> `v0.2.0`. **Lo único que te queda por hacer es #5.5** (build + push del tag y verificar que llegan
+> datapoints). Leé #5.1-#5.4 solo si vas a tocar ese código.
 
-Sin este patch, las alarmas de `module.monitoring` (Parte 3 sección 3.8) que escuchan el namespace `ml-training/Training` con dimension `variety` nunca disparan — el namespace esta vacio y un MAPE alto pasa silencioso.
+Sin este patch, las alarmas de `module.monitoring` (#3.8) escuchan un namespace vacío
+(`ml-training/Training`, dimensión `variety`) y un MAPE alto pasa silencioso.
 
 ### Mapa del camino — Parte 5
 
-Parte 5 agrega 1 capa de código (emitir MAPE a CloudWatch) sobre un sistema que ya funciona. Saltarla no rompe nada — solo perdés la señal de alarma.
+**En esta Parte: ~15 min** (10 de rebuild+push+apply+smoke, 5 de edición si tocás código).
+**Saltarla no rompe nada** — solo perdés la señal de alarma.
 
-**Prerrequisitos:**
+**Antes de empezar, los 3 prerrequisitos**:
 
-- Smoke de Parte 4 verde: `task batch:smoke` corrió SUCCEEDED.
-- Alarmas creadas en Ola C4 (Parte 4, sección 4.5.4): `aws cloudwatch describe-alarms --alarm-name-prefix ml-training-mape-` lista N alarmas.
-- Trainer corre en local: `docker compose run --rm --user "$(id -u):$(id -g)" -e MPLCONFIGDIR=/tmp trainer --varieties POP --tuning smoke` termina exit 0 (el `--user` evita el `PermissionError` en los bind-mounts; en Batch no hace falta porque no hay bind-mount).
+- Smoke de la Parte 4 verde (`task batch:smoke` → SUCCEEDED).
+- Alarmas creadas en la Ola C4: `aws cloudwatch describe-alarms --alarm-name-prefix ml-training-mape-` lista N alarmas.
+- El trainer corre en local: `task train VARIETIES=POP TUNING=smoke` termina en exit 0.
 
 ```mermaid
 flowchart TD
@@ -7717,14 +7503,15 @@ flowchart TD
     style GATE fill:#d4edda,stroke:#155724
 ```
 
-**Notas clave:**
+**Reglas de esta Parte:**
 
-- Pasos 2-3 son edición de código. NO toques infra hasta pasar paso 4 (verify local). Un patch mal-importado se ve en 2 segundos con `python3 -m py_compile`, no en 12 min de un Batch fallido.
-- Gate por `AWS_BATCH_JOB_ID` es deliberado: docker compose siempre tiene `S3_ARTIFACTS_BUCKET`, gatear por bucket contaminaría el namespace prod con runs locales.
-- El bump de tag (`v0.2.0`) NO es opcional. Si dejás `latest`, ECR sobrescribe el digest y perdés rollback rápido.
-- Tiempo total: ~15 min (10 min son rebuild+push+apply+smoke, 5 min de edición).
+- **No toques infra hasta pasar el paso 4** (verify local). Un patch mal importado se ve en 2 s con
+  `python3 -m py_compile`, no en 12 min de Batch fallido.
+- **No dejes el tag en `latest`**: ECR sobrescribe el digest y perdés el rollback rápido.
+- El gate por `AWS_BATCH_JOB_ID` (y no por `S3_ARTIFACTS_BUCKET`) es a propósito: compose siempre
+  tiene el bucket seteado y los runs locales contaminarían el namespace de prod.
 
-**Referencias:** paso 1 → 5.1 · paso 2 → 5.2 · paso 3 → 5.3 · paso 4 → 5.4 · paso 5 → 5.5.
+**Dónde está cada paso:** 1 → #5.1 · 2 → #5.2 · 3 → #5.3 · 4 → #5.4 · 5 → #5.5.
 
 > **Gotcha Parte 5 (bump y build son DOS pasos; el orden importa)**: el tag trainer vive en dos sitios — `terraform.tfvars` (lo que la job-def referencia) y ECR (lo que existe para pullear). Desincronizarlos rompe de dos formas opuestas:
 >
@@ -7812,7 +7599,7 @@ emit_mape_metric(variety=variety, mape_value=champion.oof_mape)
 ### 5.4 Verificar local que no rompe
 
 ```bash
-docker compose run --rm --user "$(id -u):$(id -g)" -e MPLCONFIGDIR=/tmp trainer --varieties POP --tuning smoke
+task train VARIETIES=POP TUNING=smoke
 ```
 
 El log NO debe tener "CloudWatch MAPE=..." (es Batch-only). El training termina exitoso y NO se contamina el namespace prod de CloudWatch.
@@ -7856,20 +7643,24 @@ Si trae un valor, la alarma `ml-training-mape-pop` ya tiene datos y va a dispara
 
 ## Parte 6 — CI/CD con GitHub Actions
 
-> **STATUS: NO APLICADO TODAVIA** (auditoria 2026-05-22). El directorio `.github/workflows/` **NO existe** en el repo. La infra IAM (`module.cicd` con roles `ml-training-gha-deploy` y `ml-training-gha-train`) SI esta lista — los workflows YAML que vienen abajo hay que crearlos a mano siguiendo 6.2/6.3/6.4. Hasta entonces, los disparadores (`on: push`, `workflow_dispatch`, etc.) no existen y el pipeline se opera 100% a mano via `task`.
->
-> **Nota — qué existe y qué no**: los ADR **ya existen** en [`docs/adr/`](adr/) (ADR-001..009) y los links de esta Parte resuelven. Lo que sigue sin existir son los workflows `.github/workflows/{deploy,training,destroy}.yml`: los YAML de abajo son material **por crear**, no archivos que puedas leer del repo.
+> [!IMPORTANT]
+> **Los 3 workflows de esta Parte los escribís vos: `.github/workflows/` NO existe en el repo.** Los
+> YAML de abajo son material por crear, no archivos que puedas leer. Lo que **sí** está listo es la
+> infra IAM (`module.cicd`, roles `gha-deploy` y `gha-train`). Hasta que los crees, el pipeline se
+> opera 100% a mano con `task` — que es una opción válida: **esta Parte es opcional** si sos el
+> único operador.
 
 ### Mapa del camino — Parte 6
 
-Parte 6 transfiere la operación del laptop al pipeline. Antes disparabas `task X` a mano; ahora GHA corre los mismos `task X` con OIDC.
+**En esta Parte: ESCRIBIR 3 workflows + configurar GitHub, ~2-3 h** (incluye debuggear los primeros
+runs). Pasás de disparar `task X` a mano a que GHA corra los mismos `task X` con OIDC.
 
-**Prerrequisitos:**
+**Antes de empezar, los 4 prerrequisitos**:
 
-- OIDC provider en AWS (Parte 2, sección 2.5): `aws iam list-open-id-connect-providers` lista `token.actions.githubusercontent.com`.
-- Módulo `cicd` aplicado en Ola C4 (Parte 4, sección 4.5.4): roles `gha-deploy` y `gha-train` existen.
-- Repo GitHub y vos como owner: `gh auth status` OK + `gh repo view --json viewerCanAdminister` da `true`.
-- Tasks locales funcionan (Parte 4, sección 4.1): `task ecr:build IMG=trainer` corre OK.
+- OIDC provider creado (#2.5): `aws iam list-open-id-connect-providers` lista `token.actions.githubusercontent.com`.
+- `module.cicd` aplicado **con `enable_cicd = true`** (#4.5.4): los roles `gha-deploy` y `gha-train` existen.
+- Sos owner del repo: `gh auth status` OK y `gh repo view --json viewerCanAdminister` da `true`.
+- Las tasks locales corren: `task ecr:build IMG=trainer` OK.
 
 ```mermaid
 flowchart TD
@@ -7887,14 +7678,15 @@ flowchart TD
     style GATE fill:#d4edda,stroke:#155724
 ```
 
-**Notas clave:**
+**Reglas de esta Parte:**
 
-- Los 3 workflows se complementan: `deploy.yml` mueve código+infra, `training.yml` dispara modelos, `destroy.yml` baja con auditoría. Falta uno y la operación tiene un hueco.
-- Branch protection cierra el loop. Sin ella alguien puede pushear directo a main saltándose CI.
-- No mezcles secrets y variables. TODO es `gh variable set` (no `gh secret set`) porque OIDC reemplaza access keys. Si te ves tentado a setear un AWS secret, parate — el role IAM necesita más permisos.
-- Tiempo total: ~2-3h escribir los 3 workflows + debug primeros runs.
+- **Escribí los 3 workflows, no uno solo**: `deploy.yml` mueve código+infra, `training.yml` dispara
+  modelos, `destroy.yml` baja con auditoría. Si falta uno, esa operación queda a mano.
+- **No uses `gh secret set` nunca acá**: todo va como `gh variable set`, porque OIDC reemplaza las
+  access keys. Si sentís que necesitás un secret de AWS, frená — lo que falta es un permiso en el rol.
+- **No saltees branch protection (#6.6)**: sin ella se puede pushear a main salteando el CI.
 
-**Referencias:** paso 1 → 6.0 · paso 2 → 6.1 · paso 3 → 6.2 · paso 4 → 6.3 · paso 5 → 6.4 · paso 6 → 6.5 · paso 7 → 6.6.
+**Dónde está cada paso:** 1 → #6.0 · 2 → #6.1 · 3 → #6.2 · 4 → #6.3 · 5 → #6.4 · 6 → #6.5 · 7 → #6.6.
 
 > **Gotcha Parte 6**: `Could not assume role` → el `sub` no coincide con
 > `main` o `environment:production`. Revisar org/repo, branch y nombre exacto
@@ -7902,26 +7694,26 @@ flowchart TD
 
 ### 6.0 Modelo de trust
 
-En Parte 2 sección 2.5 creaste el OIDC provider; en Parte 3 sección 3.11 el modulo `cicd` creo 2 roles que confian en ese provider para tu `org/repo`:
+**Nada que hacer acá salvo anotar los 2 ARNs** — los vas a pegar como variables de GitHub en #6.2.
+Ya existen: el OIDC provider lo creaste en #2.5 y `module.cicd` (#3.11) creó dos roles que confían en
+él solo para tu `org/repo`:
 
 - `ml-training-gha-deploy` — workflows que tocan infra (terraform apply, push ECR).
-- `ml-training-gha-train` — workflows que solo invocan Lambda dispatcher.
-
-ARNs en outputs:
+- `ml-training-gha-train` — workflows que solo invocan la Lambda dispatcher.
 
 ```bash
-terraform -chdir=infra/envs/prod output gha_deploy_role_arn
-terraform -chdir=infra/envs/prod output gha_train_role_arn
+task infra:output-raw NAME=gha_deploy_role_arn; echo
+task infra:output-raw NAME=gha_train_role_arn;  echo
 ```
 
 ### 6.1 Filosofia: Task = single source of truth
 
-Toda la logica vive en `Taskfile.yml` + `tasks/*.yml`. Los workflows son thin wrappers: autentican via OIDC, setean `TF_VAR_*` y llaman `task X`.
+**Regla al escribir los workflows: no pongas lógica en el YAML.** Todo vive en `Taskfile.yml` +
+`tasks/*.yml`; el workflow solo autentica por OIDC, setea `TF_VAR_*` y llama `task X`. Consecuencia
+práctica: si `task X` corre en tu laptop, corre en CI; y si rompe en CI, lo reproducís en local con
+el mismo comando.
 
-```
-Si `task X` corre OK en tu laptop → corre OK en CI.
-Si rompe en CI → rompe en local con `task X`.
-```
+*(Las dos tablas que siguen son referencia para decidir dónde poner algo nuevo.)*
 
 #### 6.1.1 Matriz de decision: donde vive cada operacion
 
@@ -7950,7 +7742,8 @@ Regla: si un task no (a) encadena >=2 cosas, (b) usa vars computadas, o (c) agre
 
 ### 6.2 Variables y secrets de GitHub
 
-Settings → Secrets and variables → Actions. **Variables** (no secret):
+**Corré los 9 `gh variable set` de abajo** (o cargalos por UI en Settings → Secrets and variables →
+Actions). **Secrets: ninguno** — OIDC reemplaza las access keys.
 
 | Nombre | Valor |
 |---|---|
@@ -7958,44 +7751,64 @@ Settings → Secrets and variables → Actions. **Variables** (no secret):
 | `AWS_GHA_DEPLOY_ROLE_ARN` | `arn:aws:iam::<account>:role/ml-training-gha-deploy` |
 | `AWS_GHA_TRAIN_ROLE_ARN` | `arn:aws:iam::<account>:role/ml-training-gha-train` |
 | `ECR_TRAINER` | `<account>.dkr.ecr.us-east-1.amazonaws.com/ml-training` |
-| `MLFLOW_ALB_DNS` | output de terraform `alb_dns` (sin `http://`) |
+| `MLFLOW_ALB_DNS` | output de terraform `alb_dns` (sin `http://`) — **se vuelve obsoleta en cada `rebuild`**, ver aviso abajo |
 | `PROJECT` | `ml-training` |
 | `ALERT_EMAIL` | email para SNS (`TF_VAR_alert_email`) |
 | `CONSUMER_ORG` | org del repo consumer (`TF_VAR_consumer_org`) |
 | `CONSUMER_REPO` | nombre del repo consumer (`TF_VAR_consumer_repo`) |
 
-**Secrets**: ninguno (OIDC remplaza access keys).
-
 ```bash
 gh variable set AWS_REGION              -b "us-east-1"
-gh variable set AWS_GHA_DEPLOY_ROLE_ARN -b "$(terraform -chdir=infra/envs/prod output -raw gha_deploy_role_arn)"
-gh variable set AWS_GHA_TRAIN_ROLE_ARN  -b "$(terraform -chdir=infra/envs/prod output -raw gha_train_role_arn)"
+gh variable set AWS_GHA_DEPLOY_ROLE_ARN -b "$(task infra:output-raw NAME=gha_deploy_role_arn)"
+gh variable set AWS_GHA_TRAIN_ROLE_ARN  -b "$(task infra:output-raw NAME=gha_train_role_arn)"
 gh variable set ECR_TRAINER             -b "${ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com/ml-training"
-gh variable set MLFLOW_ALB_DNS          -b "$(terraform -chdir=infra/envs/prod output -raw alb_dns)"
+gh variable set MLFLOW_ALB_DNS          -b "$(task infra:output-raw NAME=alb_dns)"
 gh variable set PROJECT                 -b "ml-training"
 gh variable set ALERT_EMAIL             -b "abantodca@gmail.com"
 gh variable set CONSUMER_ORG            -b "abantodca"
 gh variable set CONSUMER_REPO           -b "ml_serving"
 ```
 
-`ALERT_EMAIL`, `CONSUMER_ORG`, `CONSUMER_REPO` deben estar **antes** del primer `infra-apply`, sino Terraform falla con `variable required value not provided`.
+> **No dejes `ALERT_EMAIL`, `CONSUMER_ORG` ni `CONSUMER_REPO` para después**: sin ellas, el primer
+> `infra-apply` en CI falla con `variable required value not provided`.
+
+> [!WARNING]
+> **`MLFLOW_ALB_DNS` caduca en cada `rebuild`.** El ALB se recrea con otro DNS (#8.6) y
+> `mlflow_uri()` (#4.1.7) **prioriza esta variable sobre `terraform output`** — en CI es la única
+> fuente, porque `gha-train` no tiene permisos sobre el bucket del tfstate. Si no la refrescás, el
+> `training.yml` del miércoles siguiente apunta a un ALB que ya no existe.
+> Por eso `task deploy` y `task rebuild` llaman a `ops:publish-alb-var`, que la republica sola. Esa
+> task es **best-effort**: si `gh` no está autenticado en tu máquina te imprime el comando y sigue —
+> corrélo vos:
+>
+> ```bash
+> gh variable set MLFLOW_ALB_DNS -b "$(task infra:output-raw NAME=alb_dns)"
+> ```
+>
+> El mismo cuidado aplica en local: si tenés `MLFLOW_ALB_DNS` exportada en la shell, gana sobre el
+> output de Terraform y vas a estar hablándole al ALB viejo sin ningún error visible.
 
 ### 6.3 `deploy.yml` — lint + build + plan + apply
 
-Trigger: push a `main`, PR a `main`, `workflow_dispatch`. Cinco jobs:
+**Creá `.github/workflows/deploy.yml`** con el archivo completo de #6.3.1. Se dispara en push a
+`main`, PR a `main` y `workflow_dispatch`, y tiene cinco jobs:
 
 | Job | Disparo | Que hace |
 |---|---|---|
 | `changes` | siempre | `dorny/paths-filter@v3` setea outputs `infra` (toco `infra/**`) y `trainer` (toco `src/**`, `main.py`, `Dockerfile`, `requirements.txt`). |
 | `lint` | siempre | `task lint` (ruff) + `task infra:validate-offline` (fmt + validate **sin** backend remoto: el job no asume ningún rol AWS). Sin job `test`: el repo no tiene `tests/` — [ADR-008](adr/ADR-008-ci-sin-tests-todavia.md). |
 | `build-and-push` | push main **AND** `trainer == 'true'` | Asume `gha-deploy`, `task ecr:build IMG=trainer`. |
-| `terraform-plan` | PR **AND** `infra == 'true'` | Asume `gha-deploy`, `task infra:plan` comentado en el PR via `github-script`. |
+| `terraform-plan` | PR **AND** `infra == 'true'` | **Sin credenciales AWS**: `task infra:validate-offline` + comentario en el PR. Una PR nunca asume el rol de apply; el plan remoto exigiría un tercer rol de solo lectura (#10.2). |
 | `infra-apply` | push main **AND** `infra == 'true'` **AND** lint OK | `environment: production` (approval). `task deploy` con `TF_VAR_trainer_image_tag=sha-<sha>`. |
 
-> **3 decisiones no obvias del workflow**:
+<details>
+<summary><strong>3 decisiones no obvias del workflow</strong> — leelas antes de "simplificar" el YAML (opcional)</summary>
+
 > - **`if: always()` en `infra-apply`**: el job depende de `build-and-push`, que puede haberse skipped (PR sin cambios al trainer). Sin `always()`, GHA marca `infra-apply` como skipped. Con `always()` + check explicito `(success || skipped)`, el apply corre aunque solo cambie infra.
 > - **`cancel-in-progress` condicional**: en PRs queremos cancelar runs viejos (ahorra CI minutes); en push a main NO (un apply a medias deja state inconsistente).
-> - **Build directo en bucle, no via `task ecr:build-all`**: el job construye las **cinco** imágenes con el mismo `sha-<12>` para que trainer, MLflow, reports, API y UI compongan un release único y verificable. Se usa el bucle en vez de `build-all` porque `build-all` resuelve el tag del trainer leyéndolo de `terraform.tfvars` (#4.1.4), y en CI el tag lo manda el commit, no el archivo.
+> - **Build directo en bucle, no via `task ecr:build-all`**: el job construye las **cuatro** imágenes con el mismo `sha-<12>` para que trainer, MLflow, API y UI compongan un release único y verificable. Se usa el bucle en vez de `build-all` porque `build-all` resuelve el tag del trainer leyéndolo de `terraform.tfvars` (#4.1.4), y en CI el tag lo manda el commit, no el archivo.
+
+</details>
 
 #### 6.3.1 Archivo completo `.github/workflows/deploy.yml`
 
@@ -8089,10 +7902,10 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_GHA_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
-      - name: Build once and publish the five release images
+      - name: Build once and publish the four release images
         run: |
           SHA12=$(git rev-parse --short=12 HEAD)
-          for image in trainer mlflow reports api ui; do
+          for image in trainer mlflow api ui; do
             task ecr:build IMG="$image" TAG="sha-$SHA12"
           done
         env:
@@ -8168,7 +7981,6 @@ jobs:
           if [ "${{ needs.changes.outputs.release }}" = "true" ]; then
             export TF_VAR_trainer_image_tag="sha-$SHA12"
             export TF_VAR_mlflow_image_tag="sha-$SHA12"
-            export TF_VAR_reports_image_tag="sha-$SHA12"
             export TF_VAR_api_image_tag="sha-$SHA12"
             export TF_VAR_ui_image_tag="sha-$SHA12"
           fi
@@ -8187,8 +7999,8 @@ jobs:
             echo "| Recurso | Valor |"
             echo "|---|---|"
             echo "| MLflow UI | ${{ steps.out.outputs.tracking_uri }} |"
-            echo "| Reports | http://${{ steps.out.outputs.alb_dns }}/reports/ |"
-            echo "| Artifacts | http://${{ steps.out.outputs.alb_dns }}/artifacts/ |"
+            echo "| UI | http://${{ steps.out.outputs.alb_dns }}/app/ |"
+            echo "| API (Swagger) | http://${{ steps.out.outputs.alb_dns }}/docs |"
             echo "| Batch queue Spot | ${{ steps.out.outputs.job_queue_spot }} |"
             echo "| Lambda dispatcher | ${{ steps.out.outputs.dispatcher }} |"
             echo ""
@@ -8196,14 +8008,11 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
 ```
 
-> **App stack integrado.** El workflow canónico ya incluye trainer, MLflow,
-> reports, API y UI en un único release SHA. Si cambia cualquier parte del
-> código ejecutable, construye las cinco imágenes, publica `sha-<12>` y pasa
-> exactamente ese tag a Terraform. Así desaparece el mismatch anterior entre
-> tags de 40 y 12 caracteres y no queda una API nueva sirviendo un pipeline
-> viejo.
+> **Hacé esto en GitHub UNA vez, antes del primer push**: Settings → Environments → New environment
+> → `production` → Required reviewers → agregate. Sin eso, `infra-apply` corre **sin approval**.
 
-> **Configuracion previa en GitHub** (UNA sola vez): Settings → Environments → New environment → `production` → Required reviewers → agregate. Sin esto, `infra-apply` arranca sin approval.
+> El workflow publica trainer, MLflow, API y UI con el **mismo** `sha-<12>`, así que las cuatro
+> imágenes componen un release único: nunca queda una API nueva sirviendo un pipeline viejo.
 
 > **Gotcha #6.3 (deploy)**: `AccessDenied for
 > sts:AssumeRoleWithWebIdentity` → el job no corre desde `main` ni desde
@@ -8211,7 +8020,8 @@ jobs:
 
 ### 6.4 `training.yml` — train + auto-train + promote
 
-Trigger: `workflow_dispatch` (UI manual) **o** `workflow_run` cuando `Deploy` completa con success. Seis jobs:
+**Creá `.github/workflows/training.yml`** con el archivo de #6.4.1. Se dispara a mano
+(`workflow_dispatch`) o solo, cuando `Deploy` termina en success. Seis jobs:
 
 | Job | Disparo | Que hace |
 |---|---|---|
@@ -8222,10 +8032,14 @@ Trigger: `workflow_dispatch` (UI manual) **o** `workflow_run` cuando `Deploy` co
 | `validate-promotion` | `mode == 'promote'` | Ejecuta gates automáticos sin mover aliases. |
 | `promote` | validación OK | Espera approval de `environment: production`, revalida y reasigna `@champion`. |
 
-> **Decisiones no obvias**:
+<details>
+<summary><strong>3 decisiones no obvias</strong> — leelas antes de tocar este YAML (opcional)</summary>
+
 > - **`permissions: actions: read`**: el job `detect` corre `gh run list --workflow Deploy --status success` para encontrar el BASE_SHA correcto (cubre push de N commits y squash merges; `HEAD~1` fallaba).
 > - **Cool-down condicional**: si un humano ya prendio MLflow para mirar dashboards y dispara un train manual, no queremos apagarlo al terminar.
 > - **`train` NO hace `aws batch submit-job` directo**: seguridad. El rol `gha-train` solo tiene `lambda:InvokeFunction` sobre `dispatcher`. La validacion de payload (varieties whitelist, tuning whitelist) vive en Lambda.
+
+</details>
 
 #### 6.4.1 Archivo completo `.github/workflows/training.yml`
 
@@ -8412,11 +8226,13 @@ Uso desde la UI: Actions → Training → Run workflow. Para entrenar: `action=t
 
 ### 6.5 `destroy.yml` — 3 modos (TEAR-DOWN / DESTROY / NUKE)
 
-Trigger: **solo `workflow_dispatch`**.
+**Creá `.github/workflows/destroy.yml`** con el archivo de #6.5.2, pero **no lo ejecutes ahora**:
+solo se dispara a mano y el único modo del ciclo semanal es **TEAR-DOWN**. DESTROY y NUKE se corren
+cuando terminaste el proyecto.
 
 | Modo | Que destruye | Que preserva | Reversible con |
 |---|---|---|---|
-| **TEAR-DOWN** | Modulos volatiles (mlflow, reports, batch, lambdas, monitoring, scheduler, cicd, consumer_iam) + libera el NAT (`enable_nat=false`) | S3 + ECR + network (VPC/subnets/SGs, sin NAT) + tfstate + OIDC | `task rebuild` (~25-40 min: restaura el RDS del backup; artifacts intactos en S3). Costo restante: ~$1/mes. |
+| **TEAR-DOWN** | Los 8 de `VOLATILE_MODULES` (mlflow, api, ui, batch, lambdas, monitoring, scheduler, cicd) + libera el NAT (`enable_nat=false`) | S3 + ECR + network (VPC/subnets/SGs, sin NAT) + tfstate + OIDC + `consumer_iam` (IAM, cuesta $0) | `task rebuild` (~25-40 min: restaura el RDS del backup; artifacts intactos en S3). Costo restante: ~$1/mes. |
 | **DESTROY** | TODOS los modulos administrados (incluye storage). Vacia buckets versionados + purga ECR antes del `terraform destroy`. | tfstate bucket + OIDC provider | Re-crear via `task deploy`. Costo: $0/mes. |
 | **NUKE** | DESTROY + tfstate bucket + OIDC provider. Cuenta limpia. | Nada | Re-bootstrap desde cero (Parte 2). |
 
@@ -8595,12 +8411,14 @@ jobs:
 
 ### 6.6 Branch protection
 
+**Último paso: cerrá `main`.** Sin esto, cualquiera pushea directo salteándose el CI.
+
 ```bash
 gh api "repos/${GITHUB_OWNER}/ml_training/branches/main/protection" -X PUT --input - <<EOF
 {
   "required_status_checks": {
     "strict": true,
-    "contexts": ["Deploy / lint", "Deploy / test"]
+    "contexts": ["Deploy / lint"]
   },
   "enforce_admins": false,
   "required_pull_request_reviews": {
@@ -8611,22 +8429,21 @@ gh api "repos/${GITHUB_OWNER}/ml_training/branches/main/protection" -X PUT --inp
 EOF
 ```
 
-Los contexts corresponden al job `lint` del workflow consolidado (ruff +
-`terraform fmt`/`validate` offline). **No hay context `test`**: el repo no tiene
-`tests/` — ver [ADR-008](adr/ADR-008-ci-sin-tests-todavia.md). Si en algún momento
-se reintroduce la suite, agregar `test` a `required_status_checks.contexts` **y**
-escribir el ADR que supere al 008 — con `pytest` ausente de `requirements-dev.txt`,
-un context `test` deja la rama bloqueada de forma permanente.
+> **No agregues un context `test`.** El repo no tiene `tests/`
+> ([ADR-008](adr/ADR-008-ci-sin-tests-todavia.md)) y `pytest` no está en
+> `requirements-dev.txt`: ese context nunca reportaría y dejaría `main` bloqueada de forma
+> permanente. El único context es `Deploy / lint` (ruff + `terraform fmt`/`validate` offline). Si
+> algún día vuelve la suite, se agrega el context **y** se escribe el ADR que supere al 008.
 
 ---
 
 ## Parte 7 — Promotion gate (aliases de MLflow)
 
-> [!IMPORTANT]
-> Los Model Stages están deprecados desde MLflow 2.9. Este flujo usa tags de
-> validación y el alias `@champion`. La única vía normal de promoción es
-> `training.yml action=promote`; una reasignación manual queda reservada al
-> rollback de emergencia y debe registrarse como incidente.
+> **En esta Parte: ESCRIBIR `scripts/promote_model.py` (#7.5) y usar el gate, ~20 min.**
+> **Promové siempre con `training.yml action=promote`.** Reasignar el alias `@champion` a mano queda
+> reservado al rollback de emergencia (#7.4) y se registra como incidente.
+> **No uses Model Stages**: están deprecados desde MLflow 2.9. Acá se usan tags de validación + el
+> alias `@champion`.
 
 ### Mapa del camino — Parte 7
 
@@ -8650,18 +8467,14 @@ flowchart TD
     CHAMP -.incidente.-> ROLLBACK
 ```
 
-El workflow se divide en dos jobs:
-
-1. `validate-promotion`, sin environment protegido, ejecuta los gates y publica
-   un resumen sin secretos.
-2. `promote`, con `environment: production`, depende del anterior. Después del
-   approval vuelve a validar la misma versión y recién entonces reasigna
-   `@champion`. La segunda validación evita promover algo que cambió mientras
-   esperaba aprobación.
+Son dos jobs: `validate-promotion` (sin environment protegido) corre los gates y publica un resumen;
+`promote` (con `environment: production`) espera el approval, **vuelve a validar la misma versión** y
+recién ahí reasigna `@champion`. La segunda validación existe para no promover algo que cambió
+mientras esperaba aprobación.
 
 ### 7.1 Contrato de una versión candidata
 
-La versión debe tener:
+Una versión que no cumpla **todo** esto no promociona — el gate la rechaza:
 
 - `validation_status=pending`;
 - run terminado en `FINISHED`;
@@ -8691,20 +8504,14 @@ Git y se registran en el run; no se editan durante la promoción.
 
 ### 7.3 Carga de modelos en serving
 
-La API carga siempre:
-
-```text
-models:/rnd-forest-<VARIETY>@champion
-```
-
-Debe registrar en logs y en `/api/health` el nombre, versión, run ID, digest de
-imagen y dataset hash actualmente cargados. Al cambiar el alias, la API invalida
-su cache de forma controlada o se fuerza un redeploy; un proceso que cachea el
-modelo indefinidamente no recibe la promoción.
+*(Contrato que la API ya cumple — verificalo si la tocás.)* Carga siempre
+`models:/rnd-forest-<VARIETY>@champion`, y expone en logs y en `/api/health` el nombre, versión, run
+ID, digest de imagen y dataset hash cargados. **Al cambiar el alias hay que invalidar su cache o
+redeployar**: un proceso que cachea el modelo para siempre nunca recibe la promoción.
 
 ### 7.4 Rollback
 
-Rollback no reentrena: reasigna el alias a una versión conocida.
+**Rollback no reentrena: reasignás el alias a una versión que ya funcionaba.**
 
 ```bash
 export MODEL_NAME="rnd-forest-POP"
@@ -8727,7 +8534,7 @@ print(
 PY
 ```
 
-Después del rollback:
+**Después del rollback, hacé los 5 pasos** (si salteás el 1, la API sigue sirviendo el modelo malo):
 
 1. reiniciar o invalidar la cache de la API;
 2. verificar `/api/health`;
@@ -8737,8 +8544,8 @@ Después del rollback:
 
 ### 7.5 `scripts/promote_model.py`
 
-El archivo faltaba en la versión anterior aunque `tasks/ops.yml` lo invocaba.
-Esta implementación mínima usa aliases y puede separar validación de mutación:
+**Creá este archivo**: `tasks/ops.yml` lo invoca y sin él `task ops:promote` falla. Usa aliases y
+separa validación de mutación:
 
 ```python
 from __future__ import annotations
@@ -8877,20 +8684,17 @@ if __name__ == "__main__":
 
 ## Parte 8 — Runbook operativo extendido
 
-> **Por qué esta parte**: si el sistema está en producción y vos no estás,
-> alguien tiene que operarlo sin leerse las 5 oleadas. Este es ese manual:
-> comandos copy-paste con el "por qué" al lado, para entender qué se hace y no
-> ejecutar a ciegas.
+> **En esta Parte: CONSULTAR, no ejecutar de corrido.** Es el manual de operación: buscá la
+> subsección que matchea tu situación en el mapa de abajo y corré solo eso.
+> **La confusión que cuesta caro**: `task teardown` (reversible) **no** es `task destroy`
+> (irreversible, te vacía los buckets). Antes de correr cualquiera de los dos, leé el aviso de #8.5 o
+> #8.7.
 
 ### Mapa del camino — Parte 8
 
-Parte 8 es referencia operativa: no se lee de corrido, vas a la subsección que matchea tu situación.
-
-**Prerrequisitos:**
-
-- Sistema en producción (Partes 4-7 completas): `curl $ALB/` da 200.
-- Acceso AWS y `gh` CLI: `aws sts get-caller-identity` y `gh auth status` ambos OK.
-- Suscripción SNS confirmada (Parte 4, sección 4.7): correo "Subscription confirmed" recibido.
+**Para operar necesitás las Partes 4-7 hechas**: `curl $ALB/` da 200, `aws sts get-caller-identity`
+y `gh auth status` OK, y la suscripción SNS confirmada (#4.7) — sin ella no te enterás de un
+`FAILED`.
 
 ```mermaid
 flowchart TD
@@ -8936,14 +8740,15 @@ flowchart TD
     style L2 fill:#fff3cd,stroke:#856404
 ```
 
-**Notas clave:**
+**Cuál usar según cuánto vas a estar sin usarlo:**
 
-- El orden NO es secuencial, es taxonómico. Solo corrés lo que tu situación pide.
-- **TEAR-DOWN ≠ DESTROY.** Tear-down es reversible (`task rebuild`); destroy es irreversible. Confundirlos = pérdida de Model Registry.
-- `task sleep` es el atajo de bajo costo: si solo querés ahorrar 1-2 noches (no semanas), apaga RDS+Fargate sin borrar nada. Rebuild desde sleep = 5 min vs 30 min desde tear-down.
-- Frecuencia esperada: 8.1 semanal · 8.2 mensual · 8.3 cuando algo rompe (idealmente nunca) · 8.5-8.7 raro (vacaciones, cierre).
+| Pausa | Comando | Vuelta | Costo mientras |
+|---|---|---|---|
+| 1-2 noches | `task sleep` | `task wake`, ~5 min | apaga RDS+Fargate, no borra nada |
+| días o semanas | `task teardown` (#8.5) | `task rebuild`, 25-40 min | ~$1/mes |
+| terminaste el proyecto | `task destroy` (#8.7) | re-crear de cero | $0/mes, **irreversible** |
 
-> **Gotcha Parte 8**: confundir `task teardown` con `task destroy`. Antes de correr cualquiera, leer el WARNING de #8.5 / #8.7 — hay confirmación textual pero leer-y-tipear sin entender lleva a pérdida de datos. Confirmar también suscripciones SNS (sino no llega aviso de `FAILED`).
+Frecuencia esperada: #8.1 semanal · #8.2 mensual · #8.3 cuando algo rompe · #8.5-#8.7 raro.
 
 ### 8.1 Manual diario / mas frecuente
 
@@ -9011,32 +8816,33 @@ queue = JOB_QUEUE_ONDEMAND if tuning == "prod_xl" else JOB_QUEUE_SPOT
 **Por que se hace**: pushaste una version que tiene un bug y queres
 volver a la anterior sin re-build.
 
+**Opcion recomendada (deja audit log en el state)** — fijar la tag buena en
+`terraform.tfvars` y re-aplicar solo Batch: es el mismo camino que usa `task ecr:build-all`
+para leer la tag, asi que trainer y job-def no divergen.
+
 ```bash
-aws ecr list-images --repository-name ml-training \
-    --query 'imageIds[?imageTag != null].[imageTag]' --output table
+task ecr:list     # ver que tags hay en el repo del trainer
 
-export PREV_SHA="sha-abcdef123456"   # buscar la version anterior buena
-export REGION="$AWS_DEFAULT_REGION"
-export ACCOUNT="$ACCOUNT_ID"
-REG="${ACCOUNT}.dkr.ecr.${REGION}.amazonaws.com"
+sed -i 's/^trainer_image_tag.*/trainer_image_tag = "sha-abcdef123456"/' infra/envs/prod/terraform.tfvars
+task infra:apply TARGET=module.batch
+task batch:smoke  # confirmar que la version vieja corre
+```
 
-aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "$REG"
+**Opcion rapida (sin Terraform)** — re-etiquetar `latest` a mano. No queda registro
+en el state; usar solo para un fix urgente:
+
+```bash
+task ecr:login
+export PREV_SHA="sha-abcdef123456"
+REG="${ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
+
 docker pull "${REG}/ml-training:${PREV_SHA}"
-docker tag  "${REG}/ml-training:${PREV_SHA}" \
-            "${REG}/ml-training:latest"
+docker tag  "${REG}/ml-training:${PREV_SHA}" "${REG}/ml-training:latest"
 docker push "${REG}/ml-training:latest"
 ```
 
-**Por que NO actualizar el job-def via Terraform en vez**: porque
-Batch arranca el container con la tag puntual configurada en el job-def.
-Si en `terraform.tfvars` decis `trainer_image_tag = "sha-abcdef"` y
-aplicas, hace lo mismo pero te deja un audit log en el state remoto —
-preferible para rollbacks de produccion (en ese caso usar la Opcion
-Terraform de abajo).
-
-```bash
-terraform -chdir=infra/envs/prod apply -target=module.batch -var=trainer_image_tag=sha-abcdef123456 -auto-approve
-```
+> Batch arranca el container con la tag puntual del job-def: por eso la primera opcion
+> re-aplica `module.batch`, y la segunda funciona solo porque el job-def apunta a `latest`.
 
 ### 8.2 Manual semanal / mensual
 
@@ -9048,7 +8854,7 @@ backup del RDS (metadata) y S3 (artifacts). Ver #8.5 para el mecanismo.
 
 ```bash
 task deploy
-task status
+task prod:status
 
 task batch:train VARIETIES=A,B,C,D PARALLEL=4
 task batch:watch
@@ -9104,7 +8910,7 @@ está en #8.5.
 **Por que el orden importa** (ver Parte 4.8.3):
 1. **scheduler primero**: si esta arriba, va a re-encender RDS+Fargate
    en el proximo cron y anular el tear-down.
-2. **reports + mlflow despues**: son Fargate consumidores; bajan
+2. **api + ui + mlflow despues**: son Fargate consumidores; bajan
    primero para que el ALB no tenga targets unhealthy.
 3. **batch**: drena Spot CE a 0.
 4. **network**: NAT GW es el ultimo en irse — `$32/mes` ahorro
@@ -9130,10 +8936,9 @@ un DNS estable, TLS + Route 53 lo resuelve (hardening, futuro).
 nuevo con los datos acumulados.
 
 ```bash
+task infra:upload-raw     # sube el Excel al bucket data (deriva el nombre del state)
+
 export BUCKET="${PROJECT}-data-${ACCOUNT_SUFFIX}"
-
-aws s3 cp data/BD_HISTORICO_ACUMULADO.xlsx "s3://${BUCKET}/BD_HISTORICO_ACUMULADO.xlsx"
-
 aws s3api list-object-versions --bucket "$BUCKET" --prefix BD_HISTORICO_ACUMULADO.xlsx \
     --query 'Versions[0].[VersionId,LastModified,Size]' --output table
 
@@ -9162,7 +8967,9 @@ RUNNABLE` por mas de 10 min sin pasar a `STARTING`.
 ```bash
 # El CE usa name_prefix (#3.7.3.b), asi que el nombre lleva sufijo: se resuelve
 # por prefijo en vez de hardcodearlo.
-CE_SPOT="$(aws batch describe-compute-environments \
+CE_SPOT="$(task batch:status   # confirmar en que queue esta el job y desde cuando
+
+aws batch describe-compute-environments \
     --query "computeEnvironments[?starts_with(computeEnvironmentName,'ml-training-ce-spot')].computeEnvironmentName | [0]" \
     --output text)"
 
@@ -9187,12 +8994,14 @@ aws ec2 describe-spot-instance-requests
 
 #### 8.3.2 MLflow 403 "Invalid Host header"
 
-**Por que pasa**: MLflow 3.x rechaza requests cuyo `Host:` header no
-esta en `--allowed-hosts`. La configuración enumera el DNS del ALB y Cloud Map;
-un dominio custom también debe agregarse explícitamente.
+**Por que pasa**: MLflow 3.x rechaza todo `Host:` que no esté en `--allowed-hosts`, y **pasar el
+flag reemplaza la lista default** (que traía `localhost` y los rangos privados `10.*`). Si el 403 lo
+tiran los health checks —no un cliente— la task nunca queda healthy: el del container manda
+`Host: localhost:5000` y el del ALB manda la IP de la task. Un dominio custom también hay que
+agregarlo.
 
-**Fix**: editar `modules/mlflow/ecs.tf:container_definitions.command`
-para incluir el host y ejecutar `task infra:plan` + `task infra:apply`.
+**Fix**: editar el `--allowed-hosts` de `modules/mlflow/ecs.tf` (#3.5.2.e) y
+`task infra:apply TARGET=module.mlflow`. La lista mínima que funciona está en ese bloque.
 
 #### 8.3.3 RDS "too many connections"
 
@@ -9329,22 +9138,18 @@ es interceptable. Cualquier estado a medio escribir queda corrupto.
 
 ### 8.5 TEAR-DOWN — apagar todo preservando state + datos
 
-> [!WARNING]
-> TEAR-DOWN es **reversible** (con `task rebuild` levantás todo de
-> nuevo en ~20-30 min), pero te lleva un `terraform destroy` de 5-6
-> módulos. Si sólo querés ahorrar 1-2 noches, usá `task sleep`
-> (apaga RDS + Fargate, costo cae a ~$15/mes mientras esté apagado) en
-> vez de teardown — el rebuild a partir de sleep es 5 min, no 30.
+**Usalo cuando**: pausás el proyecto días o semanas. **Un solo comando: `task teardown`.**
+Es **reversible** con `task rebuild` (~25-40 min). Deja el costo en ~$1/mes.
 
-Cuando lo uso: vacaciones de 1+ semanas, fin del mes y queres bajar el
-gasto, evento de costo inesperado, pausar el proyecto.
+> **Para 1-2 noches no uses teardown, usá `task sleep`**: apaga RDS + Fargate sin destruir nada y el
+> `task wake` tarda 5 min en vez de 30.
 
 **Que SE PRESERVA** (no se borra):
 
 - S3 `ml-training-tfstate-XXXXXX` (Terraform state + lockfile efimero)
 - S3 `ml-training-data-XXXXXX` (Excels de input)
 - S3 `ml-training-artifacts-XXXXXX` (modelos serializados + reportes)
-- ECR `ml-training`, `ml-training-mlflow`, `ml-training-reports` (todas las tags)
+- ECR `ml-training`, `ml-training-mlflow`, `ml-training-api`, `ml-training-ui` (todas las tags)
 - IAM roles (gha-deploy, batch-execution, lambda-exec, ...)
 - OIDC provider de GitHub
 - SNS topic + suscripcion email
@@ -9352,7 +9157,7 @@ gasto, evento de costo inesperado, pausar el proyecto.
 
 **Que SE APAGA / BORRA temporalmente**:
 
-- ECS Fargate services (MLflow + Reports): `desired_count = 0`
+- ECS Fargate services (MLflow + API + UI): `desired_count = 0`
 - RDS instance: **DESTRUIDA** (es parte de `module.mlflow`, uno de los
   VOLATILE_MODULES). Antes de destruir nada se toma un **backup verificado**
   (`<project>-mlflow-backup-YYYYMMDDHHMMSS`), y `task rebuild`/`task deploy`
@@ -9508,10 +9313,10 @@ task ops:verify-backup
 
 ##### Implementación
 
-> Los **taskfiles sí viven en el repo** (`Taskfile.yml`, `tasks/`) y ya
-> implementan lo de arriba — los bloques que siguen son la referencia de qué
-> hace cada uno, no algo que haya que pegar. Lo que sí es **pegable** es el
-> Terraform de esta guía: `infra/` se removió del repo y se copia desde acá.
+> De los tres bloques de abajo, **solo (a) se pega**: `tasks/lib/snapshot.sh` es el único
+> archivo del ciclo de backup que no aparece en #4.1.7. (b) y (c) ya vienen integrados en
+> `tasks/ops.yml` (#4.1.6) y en el `Taskfile.yml` raíz (#4.1.8) — acá quedan como referencia
+> de por qué están escritos así.
 
 **(a) `tasks/lib/snapshot.sh`** — el motor del ciclo. `backup_now`,
 `ensure_backup`, `assert_backup_exists` y `resolve_restore_snapshot` se sumaron
@@ -9683,152 +9488,14 @@ prune_snapshots() {
 }
 ```
 
-**(b) `tasks/ops.yml`** — `teardown` respalda antes de destruir y verifica
-después; `rebuild` delega la decisión al resolver compartido. Reemplazar el
-bloque `teardown`/`rebuild` y agregar las dos tareas de apoyo:
+**(b) `tasks/ops.yml`** — `teardown` respalda antes de destruir y verifica despues;
+`rebuild` delega en `apply-restore`, que resuelve el snapshot con `resolve_restore_snapshot`.
+Ya esta escrito asi en #4.1.6, junto con la var `BACKUP_MAX_AGE_MIN` — no hay nada que pegar aca.
 
-```yaml
-  teardown:
-    desc: "Backup + destroy de modulos volatiles. Preserva storage + network"
-    prompt: "Se tomara un backup del RDS y se destruiran los modulos volatiles. Storage (S3+ECR) y network (VPC) quedan. Continuar?"
-    cmds:
-      - task: down
-        vars: { RELEASE_NET: "false" }
-      - 'echo ">>> [1/4] Backup del RDS ANTES de destruir (obligatorio)..."'
-      - |
-        set -euo pipefail
-        source tasks/lib/snapshot.sh
-        if ensure_backup "{{.RDS_ID}}" "backup" "{{.BACKUP_MAX_AGE_MIN}}" >/dev/null; then
-          echo "OK backup verificado. El destroy ya no puede perder datos."
-        else
-          echo "AVISO el RDS no existe -> nada que respaldar; se sigue con el destroy."
-        fi
-      - 'echo ">>> [2/4] Destroy de modulos volatiles (orden reverso de apply)..."'
-      - |
-        set -euo pipefail
-        source tasks/lib/nuke.sh
-        lift_rds_protection "{{.RDS_ID}}"
-        for mod in {{.VOLATILE_MODULES}}; do
-          echo ">>> terraform destroy -target=$mod"
-          terraform -chdir={{.TF_DIR}} destroy -target=$mod -auto-approve \
-            -var "rds_skip_final_snapshot=true" || {
-            echo "FAIL destroy de $mod fallo. Revisar manualmente."
-            echo "     Tus datos ESTAN a salvo: el backup del paso 1 ya existe."
-            exit 1
-          }
-        done
-      - 'echo ">>> [3/4] Liberando NAT gateway (enable_nat=false)..."'
-      - terraform -chdir={{.TF_DIR}} apply -target=module.network -var enable_nat=false -auto-approve
-      - 'echo ">>> [4/4] Verificando el backup + poda (retencion {{.SNAPSHOT_KEEP}})..."'
-      - |
-        set -euo pipefail
-        source tasks/lib/snapshot.sh
-        assert_backup_exists "{{.RDS_ID}}"
-        prune_snapshots "{{.RDS_ID}}" "{{.SNAPSHOT_KEEP}}"
-      - 'echo "OK teardown completo (NAT liberado). Para volver: task rebuild"'
-      - 'echo "     MLflow Registry + forecasts viven en el backup; rebuild los restaura."'
-      - 'echo "     Los artifacts (modelos, reports) siguen intactos en S3."'
+**(c) `Taskfile.yml`** — la Oleada C de `deploy` llama a `ops:apply-restore` (el raiz no define
+`TF_DIR`; duplicar el bloque reintroduciria la divergencia que este diseno elimina) y `destroy`
+toma el backup como **primer** paso, antes de vaciar nada. Tambien viene ya integrado en #4.1.8.
 
-  apply-restore:
-    desc: "terraform apply completo restaurando el RDS del ultimo backup si existe. Vars: SNAPSHOT=<id>|none"
-    vars:
-      SNAPSHOT: '{{.SNAPSHOT | default ""}}'
-    cmds:
-      - |
-        set -euo pipefail
-        source tasks/lib/snapshot.sh
-        SNAP=$(resolve_restore_snapshot "{{.RDS_ID}}" "{{.SNAPSHOT}}")
-        if [ -n "$SNAP" ]; then
-          echo ">>> Restaurando RDS desde $SNAP (~5-10 min extra)..."
-          terraform -chdir={{.TF_DIR}} apply -auto-approve \
-            -var "rds_snapshot_identifier=$SNAP"
-        else
-          terraform -chdir={{.TF_DIR}} apply -auto-approve
-        fi
-
-  rebuild:
-    desc: "Re-apply de modulos volatiles + up. RESTAURA el RDS desde el ultimo backup (SNAPSHOT=<id> para fijar uno, SNAPSHOT=none para empezar vacio)"
-    vars:
-      SNAPSHOT: '{{.SNAPSHOT | default ""}}'
-    cmds:
-      - 'echo ">>> Apply completo (modulos volatiles se re-crean, resto no-op)..."'
-      - task: apply-restore
-        vars: { SNAPSHOT: '{{.SNAPSHOT}}' }
-      - task: up
-
-  backups:
-    desc: "Listar los backups del RDS (los que puede consumir `deploy`/`rebuild`)"
-    aliases: [snapshots]
-    silent: true
-    cmds:
-      - |
-        source tasks/lib/snapshot.sh
-        list_snapshots "{{.RDS_ID}}"
-
-  backup-now:
-    desc: "Tomar un backup del RDS AHORA (sin destruir nada). Arranca el RDS si esta parado"
-    aliases: [snapshot-now]
-    silent: true
-    cmds:
-      - |
-        set -euo pipefail
-        source tasks/lib/snapshot.sh
-        backup_now "{{.RDS_ID}}" "manual" >/dev/null
-
-  verify-backup:
-    desc: "Verificar que existe al menos un backup restaurable del RDS (exit 1 si no)"
-    silent: true
-    cmds:
-      - |
-        set -euo pipefail
-        source tasks/lib/snapshot.sh
-        assert_backup_exists "{{.RDS_ID}}"
-```
-
-Y en el bloque `vars:` de `tasks/ops.yml`, junto a `SNAPSHOT_KEEP`:
-
-```yaml
-vars:
-  SNAPSHOT_KEEP: '{{.SNAPSHOT_KEEP | default "6"}}'
-  BACKUP_MAX_AGE_MIN: '{{.BACKUP_MAX_AGE_MIN | default "0"}}'
-```
-
-**(c) `Taskfile.yml`** — `deploy` busca backups igual que `rebuild`, y `destroy`
-respalda antes. La Oleada C de `deploy` delega en la tarea compartida (el
-Taskfile raíz no define `TF_DIR`, y duplicar el bloque reintroduciría justo la
-divergencia que este diseño elimina):
-
-```yaml
-      - 'echo ">>> Oleada C: apply resto (network, mlflow, batch, ...)..."'
-      - task: ops:apply-restore
-        vars: { SNAPSHOT: '{{.SNAPSHOT}}' }
-```
-
-...declarando `SNAPSHOT: '{{.SNAPSHOT | default ""}}'` en las `vars:` de `deploy`
-(acepta `SNAPSHOT=none` y `SNAPSHOT=<id>` igual que `rebuild`), y
-`BACKUP_MAX_AGE_MIN` en las `vars:` globales (el include `ops:` sólo recibe las
-vars listadas en `includes:`, así que el default vive declarado en los dos
-lados — si cambiás uno, cambiá el otro).
-
-Y en `destroy`, insertar el backup como **primer** paso, antes de vaciar nada:
-
-```yaml
-  destroy:
-    desc: "AWS DESTRUCTIVO: backup del RDS, drena Batch, vacia S3/ECR, terraform destroy total"
-    prompt: "Destruira envs/prod (S3 + ECR + RDS + ...). Los artifacts de S3 NO se recuperan. Continuar?"
-    cmds:
-      - task: ops:down
-      - 'echo ">>> Backup del RDS antes de destruir..."'
-      - |
-        set -euo pipefail
-        source tasks/lib/snapshot.sh
-        ensure_backup "{{.RDS_ID}}" "predestroy" "{{.BACKUP_MAX_AGE_MIN}}" >/dev/null \
-          || echo "AVISO el RDS no existe -> nada que respaldar."
-      - 'echo ">>> Vaciando buckets S3 versionados + purgando ECR..."'
-```
-
-En `tasks/infra.yml::destroy`, el `-var` del final snapshot ya no hace falta
-(el backup lo toma quien llama): pasar `-var "rds_skip_final_snapshot=true"`.
 
 #### Periodo de gracia de RDS — por que el teardown lo evita
 
@@ -9876,7 +9543,7 @@ task rebuild SNAPSHOT=none
 > **`deploy` y `rebuild` restauran igual.** Comparten `resolve_restore_snapshot()`
 > (#8.5), así que no hay un camino "correcto" y otro que pierde datos. La
 > diferencia es de alcance, no de seguridad: `deploy` además corre el pre-check
-> de drift y re-buildea las 5 imágenes; `rebuild` asume que ya están en ECR.
+> de drift y re-buildea las 4 imágenes; `rebuild` asume que ya están en ECR.
 >
 > **Ojo si es tu primera vez**: esta sección presupone que ya hubo un teardown.
 > En una cuenta virgen no hay backups y el flujo correcto es `task deploy`
@@ -9886,9 +9553,15 @@ task rebuild SNAPSHOT=none
 cold start (5 min) + Fargate task launch (~3 min) + ALB target registration (~2 min).
 
 **Lo unico que cambia respecto al stand-up original**: el DNS del ALB.
-Si tenías bookmark, actualizalo. (Si agregaste un dominio (TLS, hardening)
-custom via Route53, el dominio sigue igual; sólo el record A apunta al
-nuevo ALB.)
+Si tenías bookmark, actualizalo. (Si agregaste un dominio custom via Route53 (TLS, hardening),
+el dominio sigue igual; sólo el record A apunta al nuevo ALB.)
+
+> [!IMPORTANT]
+> **Ese DNS nuevo hay que publicarlo en GitHub o el CI queda apuntando al viejo.** `task rebuild`
+> ya lo intenta al final (`ops:publish-alb-var`), pero es best-effort: si `gh` no estaba
+> autenticado, imprime el comando y sigue. Verificá con `gh variable get MLFLOW_ALB_DNS` que
+> coincida con `terraform -chdir=infra/envs/prod output -raw alb_dns`. El detalle de por qué esa
+> variable manda sobre el output está en #6.2.
 
 ### 8.7 DESTROY — eliminar TODO de la cuenta AWS
 
@@ -9965,14 +9638,12 @@ if ! aws s3api head-bucket --bucket "${ARCHIVE_BUCKET}" 2>/dev/null; then
     'BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true'
 fi
 
-export MLFLOW_TRACKING_URI="http://<ALB-DNS>/"
+export MLFLOW_TRACKING_URI="http://$(task infra:output-raw NAME=alb_dns)/"
 mlflow models search > artifacts/model-registry-export.json
 aws s3 cp artifacts/model-registry-export.json \
   "s3://${ARCHIVE_BUCKET}/ml-training-$(date +%Y-%m-%d)/"
 
-aws rds create-db-snapshot \
-  --db-instance-identifier ml-training-mlflow \
-  --db-snapshot-identifier "ml-training-mlflow-final-$(date +%Y-%m-%d)"
+task ops:backup-now       # snapshot del RDS (espera a que quede available)
 
 aws s3 sync "s3://ml-training-artifacts-${ACCOUNT_SUFFIX}/" \
   "s3://${ARCHIVE_BUCKET}/ml-training-$(date +%Y-%m-%d)/artifacts/"
@@ -10050,26 +9721,22 @@ Detalles verificados el **2026-07-20** ejecutando el ciclo completo:
 > custom, ECR, transferencia inter-AZ e impuestos. Los tiempos de uso también
 > deben salir de Cost Explorer, no de una suposición permanente de 69 horas.
 
-> **Por qué esta parte**: AWS no muestra un total previsto antes de gastar; sin
-> entender el desglose te llevás sorpresa en la factura. Acá está el número
-> realista por modo de operación y los `dials` para bajarlo.
+> **En esta Parte: CONSULTAR. No hay comandos que ejecutar** (salvo habilitar Cost Explorer una vez).
+> **Lo único accionable**: el escenario base es **~$27/mes** (#9.1) y depende de hacer el teardown
+> semanal. Si no lo hacés, son ~$195/mes (#9.2).
 
 ### Mapa del camino — Parte 9
 
-Parte 9 es referencia: tablas de costos para razonar "cuánto cuesta cada modo" y "cuánto bajo apagando X". Llegás a la tabla que responde tu pregunta.
-
-**Prerrequisitos:**
-
-- Infra desplegada o conocida (sabés cuántas variedades, Multi-AZ on/off, etc.).
-- AWS Cost Explorer habilitado: Billing → Cost Explorer → Enabled (una vez por cuenta).
-- Tags `Project` aplicados (Parte 3, sección 3.2): `aws ce get-cost-and-usage --group-by Type=TAG,Key=Project` muestra `ml-training`.
+**Para que los números sean tuyos y no míos**: habilitá Cost Explorer una vez (Billing → Cost
+Explorer → Enable) y verificá que los tags estén puestos con
+`aws ce get-cost-and-usage --group-by Type=TAG,Key=Project` (debe mostrar `ml-training`).
 
 ```mermaid
 flowchart TD
     Q([Tu pregunta de costos])
 
     subgraph Base[Presupuesto base]
-        B1["Operar normal Mi+Ju 08-16<br/>≈ <b>$29/mes</b><br/>→ 9.1"]
+        B1["Operar normal Mi+Ju 08-16<br/>≈ <b>$27/mes</b><br/>→ 9.1"]
     end
 
     subgraph Alt[Escenarios alternativos]
@@ -10096,39 +9763,40 @@ flowchart TD
     style B1 fill:#d1ecf1,stroke:#0c5460
 ```
 
-**Notas clave:**
+**Tres cosas para leer estas tablas sin equivocarte:**
 
-- Los números son estimados con asunciones específicas (10 trainings/mes, 5 GB S3, 69h/mes encendido + 139h/mes de existencia). Tus números reales se desvían según variedades, frecuencia de re-train y tráfico ALB+NAT.
-- El item que más pesa estando operando es **Fargate: $20.54/mes** (49% del total), repartido en 4 tasks. El NAT dejó de ser el líder al pasar a teardown semanal ($32 → $7). Para bajar Fargate: recortar la ventana de 12h, o apagar `reports`/`ui` cuando no se usen (son los dos FARGATE_SPOT, ~$5 juntos).
-- Los "(futuro)" en 9.4 son intencionales: cada optimización cuesta horas de ingeniería. Re-leer a los 60 días de operación real.
+- **Encendido ≠ existencia.** Fargate y el cómputo del RDS facturan las ~69h que el scheduler los
+  tiene arriba; el ALB y el NAT facturan las ~139h que el stack **existe**, apagado incluido — y 720h
+  si te olvidás del `teardown` del jueves. Ese olvido son ~$42/mes.
+- **El item más caro operando es Fargate** ($18.84/mes, ~48%), repartido en 3 tasks. Para bajarlo:
+  recortá la ventana de 12h o apagá `ui` cuando no la uses.
+- Los números asumen 10 trainings/mes y 5 GB en S3. Validá contra Cost Explorer (±20% de #9.1) y no
+  toques #9.4 hasta tener 60 días de operación real.
 
-> **Gotcha Parte 9**: confundir las horas de **encendido** con las de **existencia**. El default lockeado es Mi+Ju 08-16 = 69h/mes de Fargate y RDS, pero el ALB y el NAT facturan las ~139h que el stack existe (incluida la noche del miércoles con todo apagado) — y facturarían 720h si te olvidás del `teardown` del jueves, que es el error de $42/mes. Validar con `aws events describe-rule --name ml-training-start` y comparar con Cost Explorer (±20% de #9.1).
-
-### 9.1 Escenario lockeado: ciclo miércoles+jueves 08-16 PET — ~$29/mes
+### 9.1 Escenario lockeado: ciclo miércoles+jueves 08-16 PET — ~$27/mes
 
 Hay **dos relojes distintos** y confundirlos es el error clásico al estimar:
 
 | Reloj | Qué factura | Horas/mes |
 |---|---|---|
 | **Existencia** — el recurso existe en la cuenta | ALB, NAT GW, storage del RDS | ~139h (miércoles 08:00 → jueves 16:00 = 32h/semana × 4.3) |
-| **Encendido** — el scheduler lo tiene arriba | Fargate ×4, cómputo del RDS | ~69h (8h × 2 días × 4.3) |
+| **Encendido** — el scheduler lo tiene arriba | Fargate ×3, cómputo del RDS | ~69h (8h × 2 días × 4.3) |
 
 La diferencia son las ~16h de la noche del miércoles: el ALB y el NAT siguen
 facturando (existen) mientras el scheduler tiene Fargate en 0 y el RDS parado.
 Es exactamente lo que el auto-stop ahorra en este ciclo — nada más.
 
-Asume además: 10 trainings/mes (1h cada uno), 5 GB de S3, ~3.5 GB de ECR (5 repos).
+Asume además: 10 trainings/mes (1h cada uno), 5 GB de S3, ~3 GB de ECR (4 repos).
 
 | Item | Calculo | Mensual (USD) |
 |---|---|---|
 | S3 (5 GB Standard) | 5 × $0.023 | $0.12 |
 | S3 (versiones no-current con lifecycle 90d) | ~10 GB | $0.23 |
-| ECR (~3.5 GB, 5 repos) | 3.5 × $0.10 | $0.35 |
+| ECR (~3 GB, 4 repos) | 3 × $0.10 | $0.30 |
 | RDS db.t4g.small (69h encendido; hostea MLflow + forecasts) | 69 × $0.032 | $2.21 |
 | RDS storage (20 GB gp3, solo mientras la instancia existe) | 20 × $0.115 × (139/720) | $0.44 |
-| RDS snapshots (retencion 6 = ~6 semanas, ~10 GB) | 10 × $0.095 | $0.60 |
+| RDS snapshots (retencion 6 = ~6 semanas, ~10 GB) | 10 × $0.095 | $0.95 |
 | Fargate MLflow (**1 vCPU, 3 GB** tras el rightsizing de #9.4.2, 69h) | 69 × ($0.04048 × 1 + $0.004445 × 3) | $3.71 |
-| Fargate Reports (0.5 vCPU, 1 GB, 69h) — corre en **FARGATE_SPOT** (~70% más barato; el monto listado es el techo on-demand) | 69 × ($0.04048 × 0.5 + $0.004445 × 1) | $1.70 |
 | Fargate API (1 vCPU, 2 GB, 69h) | 69 × ($0.04048 × 1 + $0.004445 × 2) | $3.41 |
 | Fargate UI (0.5 vCPU, 1 GB, 69h) — corre en **FARGATE_SPOT** (~70% más barato; el monto listado es el techo on-demand) | 69 × ($0.04048 × 0.5 + $0.004445 × 1) | $1.70 |
 | ALB (139h de existencia, no 720) | 139 × $0.0225 | $3.13 |
@@ -10143,7 +9811,7 @@ Asume además: 10 trainings/mes (1h cada uno), 5 GB de S3, ~3.5 GB de ECR (5 rep
 | CloudWatch Custom Metrics (N MAPE + 3 base; N=6 ejemplo) | (N+3) × $0.30 | $2.70 |
 | CloudWatch PutMetricData API | ~10k calls/mes | $0.01 |
 | Data transfer (ALB out a Internet) | 5 GB | $0.45 |
-| **Total** | | **~$29** |
+| **Total** | | **~$27** |
 
 > **Notas del calculo**:
 > - **Custom Metrics $0.30/serie**: cobro por metrica unica (combinacion
@@ -10154,25 +9822,25 @@ Asume además: 10 trainings/mes (1h cada uno), 5 GB de S3, ~3.5 GB de ECR (5 rep
 >   lineal: cada variedad nueva = +$0.30/mes. Si tu trafico de
 >   PutMetricData superara 1M calls/mes, sumar $0.01/1000 calls
 >   (despreciable aca).
-> - **Data transfer ALB out 5 GB**: trafico de la UI MLflow + reports + el
+> - **Data transfer ALB out 5 GB**: trafico de la UI MLflow + la UI React + el
 >   dashboard React (`/app/`) + el Swagger de la API (`/docs`) hacia tu
 >   browser desde Internet. NO se cuenta el egress AWS→AWS (Batch→S3, ECS→RDS,
 >   UI→API por service discovery) porque va por la VPC interna sin costo. El
 >   item "NAT egress 10 GB" de arriba ya cubre lo que SALE de la VPC.
-> - **App stack (API + UI) = ~+$6/mes** sobre el escenario training-only: las
->   dos tasks Fargate ($3.95 + $1.97) prendidas las mismas 80h del scheduler,
->   mas el delta de RDS micro→small (~+$1.1) por hostear tambien `forecasts`.
->   Si activas `api_preload_models=true` o subis `api_memory` a 4096, la linea
->   "Fargate API" escala proporcional (4 GB × 80h × $0.004445 ≈ +$1.4/mes).
+> - **App stack (API + UI) = ~+$6/mes** sobre el escenario training-only: las dos tasks Fargate
+>   ($3.41 + $1.70) prendidas las mismas 69h del scheduler, mas el delta de RDS micro→small (~+$1.1)
+>   por hostear tambien `forecasts`. Con `api_preload_models=true` o `api_memory=4096`, la linea
+>   "Fargate API" escala proporcional (+2 GB × 69h × $0.004445 ≈ +$0.6/mes).
 
-**Por que el numero bajo de ~$75 a ~$29**, en tres movimientos:
+**Por que el numero bajo de ~$75 a ~$27**, en cuatro movimientos:
 
 | Movimiento | Delta | Acumulado |
 |---|---|---|
 | Baseline anterior (L-V 08-12, ALB+NAT 24/7) | — | $75 |
 | **Teardown semanal**: ALB+NAT pasan de 720h a ~139h de existencia | **−$41** | $34 |
 | **Ventana 8h × 2 dias** (69h encendido, antes 80h) | −$2 | $32 |
-| **Rightsizing MLflow** 2 vCPU/4 GB → 1 vCPU/3 GB (#9.4.2) | −$3 | **$29** |
+| **Rightsizing MLflow** 2 vCPU/4 GB → 1 vCPU/3 GB (#9.4.2) | −$3 | $29 |
+| **Retiro del service `reports`** (ADR-006): un Fargate Spot + su repo ECR menos | −$2 | **$27** |
 
 El 90% del ahorro vino del primer movimiento. ALB + NAT eran $48.60/mes —el 65%
 del total— porque facturaban 24/7 **aunque el scheduler apagara todo lo demas**:
@@ -10180,7 +9848,7 @@ el auto-stop nunca los toco. Destruirlos cada jueves es lo que mueve la aguja.
 
 Los otros dos son de segundo orden pero baratos de aplicar (dos numeros en
 `envs/prod`, cero cambios de arquitectura). Post-rightsizing el reparto queda
-mas parejo: Fargate $10.53 (36%), red $9.38 (32%), el resto observabilidad y
+mas parejo: Fargate $8.83 (33%), red $9.38 (35%), el resto observabilidad y
 storage — ya no hay un item dominante que atacar.
 
 ### 9.2 Comparativa con escenarios alternativos
@@ -10188,10 +9856,10 @@ storage — ya no hay un item dominante que atacar.
 | Escenario | Cambio vs default | Costo total/mes | Cuando elegirlo |
 |---|---|---|---|
 | **Hibernado** | tear-down (sección 8.5; libera NAT vía `enable_nat=false`) | ~$3 | Las 5 semanas/mes que el stack no existe |
-| **Default (lockeado)** | Ciclo Mi+Ju 08-16 PET + teardown semanal + MLflow rightsizeado | **~$29** | Operacion normal |
+| **Default (lockeado)** | Ciclo Mi+Ju 08-16 PET + teardown semanal + MLflow rightsizeado | **~$27** | Operacion normal |
 | **Ventana 12h (corte 20:00)** | `work_end_hour_local = 20` | ~$37 | Si necesitás las tardes; +$2/mes por hora de ventana |
 | **Sin teardown** | Mismo scheduler, pero el stack queda parado en vez de destruido (ALB+NAT 24/7) | ~$71 | Nunca: son $42/mes de red ociosa |
-| **24/7** | Scheduler OFF, stack (MLflow+Reports+API+UI) + RDS siempre on | ~$195 | Equipo distribuido multi-timezone |
+| **24/7** | Scheduler OFF, stack (MLflow+API+UI) + RDS siempre on | ~$183 | Equipo distribuido multi-timezone |
 | **No-NAT** | VPC endpoints en vez de NAT GW (hardening, futuro) | ~$36 | Trafico NAT < 10 GB/mes |
 | **Multi-AZ RDS** | RDS Multi-AZ (hardening, futuro) | +$13 sobre default | Compliance / SLA estricto |
 | **TLS + Custom Domain** | Route 53 zone + ACM cert (hardening, futuro) | +$1 sobre default | Exposicion publica |
@@ -10206,12 +9874,11 @@ documentados en secciones 8.5 a 8.7).
 | Recurso | STAND-UP (operando) | TEAR-DOWN (hibernado) | DESTROY (vacio) |
 |---|---|---|---|
 | S3 (todos los buckets, ~5 GB) | $0.12 | $0.12 | $0 |
-| ECR (5 repos, ~3.5 GB) | $0.35 | $0.35 | $0 |
+| ECR (4 repos, ~3 GB) | $0.30 | $0.30 | $0 |
 | RDS db.t4g.small (Mi+Ju 08-16 PET ≈ 69h/mes) | $2.21 | $0 (destruido) | $0 |
 | RDS allocated storage (20 GB gp3, prorrateado 139/720h) | $0.44 | $0 (instancia destruida) | $0 |
 | RDS snapshots manuales (retencion 6 ≈ 6 semanas, ~10 GB) | $0.60 | $0.60 | $0 |
 | ECS Fargate MLflow (1 vCPU, 3 GB, 69h/mes) | $3.71 | $0 | $0 |
-| ECS Fargate Reports (0.5 vCPU, 1 GB, 69h/mes) | $1.70 | $0 | $0 |
 | ECS Fargate API (1 vCPU, 2 GB, 69h/mes) | $3.41 | $0 | $0 |
 | ECS Fargate UI (0.5 vCPU, 1 GB, 69h/mes) | $1.70 | $0 | $0 |
 | ALB (139h de existencia) | $3.13 | $0 (borrado) | $0 |
@@ -10220,17 +9887,17 @@ documentados en secciones 8.5 a 8.7).
 | Lambdas (negligible) | $0.10 | $0.10 | $0 |
 | EventBridge / SNS / CloudWatch | $3.30 | $0.30 | $0 |
 | Data transfer (NAT egress + ALB) | $0.90 | $0 | $0 |
-| **Total mensual** | **~$29** | **~$1** | **$0** |
+| **Total mensual** | **~$27** | **~$1** | **$0** |
 
 > **Ojo con la columna TEAR-DOWN**: no es un escenario alternativo al STAND-UP,
 > es la otra mitad del mismo mes. En el ciclo Mi+Ju convivís con las dos: ~32h
-> por semana en STAND-UP y el resto en TEAR-DOWN. El ~$29 de #9.1 **ya integra
+> por semana en STAND-UP y el resto en TEAR-DOWN. El ~$27 de #9.1 **ya integra
 > las dos columnas** — no las sumes.
 
-> La suma directa de esta tabla da ~$41; los ~$42 de sección 9.1 incluyen
+> La suma directa de esta tabla da ~$39; los ~$40 de sección 9.1 incluyen
 > items consolidados aca: ALB LCU + S3 lifecycle de versiones. La columna
 > hibernado NO cambia con el App stack: el scheduler escala API+UI a 0 igual
-> que MLflow/Reports. Tabla pensada como **delta entre modos**, no como suma
+> que MLflow. Tabla pensada como **delta entre modos**, no como suma
 > auditable — para esa ver sección 9.1.
 >
 > **NAT $0 en hibernado ya no es aspiracional**: `task teardown` lo libera con
@@ -10316,7 +9983,7 @@ en semanas). Aplicar despues de la primera vuelta.
 
 #### 9.4.5 Fargate Spot para MLflow
 
-**Reports y UI YA corren en FARGATE_SPOT** (~70% más baratos; son stateless,
+**La UI YA corre en FARGATE_SPOT** (~70% más barata; es stateless,
 una interrupción solo reinicia la task). El cluster expone capacity providers
 `FARGATE` + `FARGATE_SPOT`. **MLflow y API quedan on-demand a propósito**:
 MLflow es crítico durante runs largos de training — si Spot lo reclama mid-run,
@@ -10328,10 +9995,12 @@ rompe tu workflow. Mover MLflow a Spot solo en envs/dev.
 
 ## Parte 10 — Aseguramiento MLOps y hardening mínimo
 
-Esta Parte no agrega otro orquestador ni sustituye el stack. Conserva Terraform,
-AWS Batch, ECS Fargate, MLflow, RDS, S3, CloudWatch, SNS, Lambda, Task y GitHub
-Actions. Su objetivo es convertir el camino económico en un sistema cuya
-calidad, seguridad y recuperación puedan demostrarse.
+> **En esta Parte: EJECUTAR solo si vas a exponer el stack a Internet.** Si es tu laboratorio
+> personal detrás de una IP conocida, **no hacés nada acá** — leé #10.1 para saber en qué perfil
+> estás y seguí.
+> **No cambia el stack**: no agrega orquestadores ni reemplaza nada. Suma los controles que faltan
+> para poder *demostrar* seguridad, calidad y recuperación.
+> **Checklist final en #10.8**: eso es lo que se firma para declarar un release productivo.
 
 ### 10.1 Dos perfiles explícitos
 
@@ -10346,15 +10015,19 @@ calidad, seguridad y recuperación puedan demostrarse.
 | Monitoreo | logs y fallo de jobs | SLO, servicio, data, modelo y costo |
 | Promoción | manual controlada | gates + approval + alias + rollback |
 
-Si falta un control de la columna productiva, el sistema sigue siendo útil, pero
-se documenta como laboratorio o preproducción.
+**Decidí en cuál columna estás y sé honesto**: si falta un control de la columna productiva, el
+sistema sigue siendo útil, pero **lo documentás como laboratorio o preproducción**, no como
+producción.
 
 ### 10.2 Seguridad mínima
+
+**Los 8 controles obligatorios antes de abrir el ALB a Internet.** Ninguno es opcional en el perfil
+productivo:
 
 1. **TLS antes de Internet.** Crear certificado ACM y listener HTTPS; el
    listener 80 solo devuelve redirect 301 a 443. Nunca enviar credenciales,
    datos de predicción o cookies por HTTP.
-2. **Autenticar todos los paths.** Proteger MLflow, API, UI y reports. No basta
+2. **Autenticar todos los paths.** Proteger MLflow, API y UI. No basta
    con `--allowed-hosts`: ese flag evita DNS rebinding, no autentica usuarios.
 3. **No publicar artifacts crudos.** Eliminar `/artifacts/*` del listener
    público y el `autoindex` productivo. La API entrega descargas autorizadas o
@@ -10386,7 +10059,7 @@ aws rds describe-db-instances \
 
 aws ecs describe-services \
   --cluster "${PROJECT}-cluster" \
-  --services mlflow api ui reports \
+  --services mlflow api ui \
   --query 'services[].networkConfiguration.awsvpcConfiguration.assignPublicIp'
 
 ALB_ARN=$(aws elbv2 describe-load-balancers --names "${PROJECT}-alb" \
@@ -10402,8 +10075,14 @@ aws elbv2 describe-listeners --load-balancer-arn "$ALB_ARN" \
 
 ### 10.3 Suite de pruebas por riesgo
 
-No se persigue cobertura por vanidad. Se prueban los contratos que pueden
-producir un modelo silenciosamente incorrecto:
+> **Esta suite NO existe y CI no la corre** ([ADR-008](adr/ADR-008-ci-sin-tests-todavia.md): se
+> retiró el 2026-08-07 junto con `pytest`). Lo que sigue es **el inventario de lo que habría que
+> escribir**, no algo que puedas correr hoy. Hasta que exista, la única validación automática es
+> lint + `validate` + el smoke de #4.6 — y el smoke prueba el camino feliz, no la corrección
+> estadística.
+
+No se persigue cobertura por vanidad: se prueban los contratos que pueden producir un modelo
+silenciosamente incorrecto.
 
 **Unitarias**
 
@@ -10436,14 +10115,9 @@ producir un modelo silenciosamente incorrecto:
 - promoción seguida de invalidación de cache y prediction smoke;
 - restore de RDS + reconexión de artifacts S3.
 
-**Estado actual, sin adornos**: esta suite **no existe** y CI **no la ejecuta**
-([ADR-008](adr/ADR-008-ci-sin-tests-todavia.md): la suite se retiró el 2026-08-07
-junto con `pytest`). Lo de arriba es el inventario de lo que hay que escribir, no
-lo que hoy corre. Hasta que exista, la única validación automática es
-lint + `validate` + el smoke de #4.6 — y el smoke **no** reemplaza a la suite:
-prueba el camino feliz, no la corrección estadística. Declarar un release
-productivo (#10.8) sin esta suite es una decisión consciente de riesgo, no un
-trámite cumplido.
+**Declarar un release productivo (#10.8) sin esta suite es una decisión consciente de riesgo, no un
+trámite cumplido.** Si la escribís, acordate de agregar el context `test` a la branch protection
+(#6.6) y de escribir el ADR que supere al 008.
 
 ### 10.4 Lineage de datos e idempotencia
 
@@ -10554,6 +10228,8 @@ Los ítems marcados **[auto]** abajo son verificables por CLI — viven en
 hay que exigir antes de declarar el release. El resto son juicios humanos y se
 firman a mano.
 
+Ultima capa del Taskfile: apendear esta task al `tasks:` de `tasks/ops.yml` (#4.1.6).
+
 ```yaml
 # tasks/ops.yml — gate de release productivo (#10.8)
   release-gate:
@@ -10586,7 +10262,7 @@ firman a mano.
                --query "length(Rules[?Conditions[?contains(to_string(Values),'/artifacts')]])" \
                --output text 2>/dev/null || echo 0)" "0"
         chk "imagenes por SHA (no latest/stable)" \
-          "$(grep -cE '^\s*(trainer|api|ui|reports)_image_tag\s*=\s*"(latest|stable)"' \
+          "$(grep -cE '^\s*(trainer|api|ui)_image_tag\s*=\s*"(latest|stable)"' \
                {{.TF_DIR}}/terraform.tfvars 2>/dev/null || echo 0)" "0"
         chk "restore de RDS ensayado (<90d)" \
           "$(aws rds describe-db-snapshots --snapshot-type manual \
@@ -10631,15 +10307,12 @@ firman a mano.
 
 ## Parte 11 — Troubleshooting (catalogo)
 
-> **Por qué esta parte**: errores que YA pasaron (en V1 o durante el desarrollo
-> del V2), cada uno con síntoma, causa y fix concreto. Si tu error no está acá,
-> `aws logs tail /aws/batch/ml-training --follow` es siempre el primer paso.
+> **En esta Parte: BUSCAR tu error, nada más.** Son 17 errores que ya pasaron, con síntoma, causa y
+> fix. **Buscá por fase (dónde rompió), no por el texto literal del error.**
 
 ### Mapa del camino — Parte 11
 
-Parte 11 es 1 tabla larga (17 entradas). Este mapa agrupa por fase del flujo: buscás por contexto, vas directo a la fila.
-
-**Antes de mirar la tabla — diagnóstico genérico** (3 pasos, 1 minuto):
+**Antes de abrir la tabla, corré estos 3 comandos** (1 minuto — resuelven la mayoría):
 
 1. `aws sts get-caller-identity` — ¿estás autenticado en la cuenta correcta?
 2. `echo "$AWS_REGION $PROJECT $ACCOUNT_SUFFIX"` — ¿tenés las env vars de Capítulo 3, sección 3.5?
@@ -10668,9 +10341,9 @@ flowchart TD
         B83["cross-ref Parte 8: 8.3.1, 8.3.4"]
     end
 
-    subgraph ML[MLflow / RDS / reports]
+    subgraph ML[MLflow / RDS / reporte]
         M6["#6 mlflow API request failed"]
-        M7["#7 /reports/POP/ da 404"]
+        M7["#7 la UI no muestra el reporte"]
         M13["#13 RDS arrancó solo tras 7d"]
         M83["cross-ref Parte 8: 8.3.2, 8.3.3, 8.3.7"]
     end
@@ -10693,14 +10366,16 @@ flowchart TD
     ERR --> OBS
 ```
 
-**Notas clave:**
+**Si tu error no está en la tabla, los logs son la verdad**:
+`aws logs tail /aws/batch/ml-training --follow` (training),
+`/aws/lambda/ml-training-dispatcher` (Lambdas), `/ecs/ml-training/mlflow` (MLflow).
+Si matchea también un caso de #8.3, leé ese primero: tiene el "por qué"; esta tabla es lookup rápido.
 
-- Buscás por fase, no por síntoma literal. "Rompe en CI" → CI/CD. "Rompe al hacer apply" → Terraform.
-- Cross-refs a Parte 8, sección 8.3: hay overlap entre incidentes operativos (Parte 8) y errores catalogados (Parte 11). Parte 8 tiene más contexto del "por qué"; Parte 11 es lookup rápido. Si matchea ambos, leer Parte 8 primero.
-- Si tu error no está en ningún bloque: los logs son la verdad. `aws logs tail /aws/batch/ml-training --follow` (training), `/aws/lambda/ml-training-dispatcher` (Lambdas), `/ecs/ml-training/mlflow` (MLflow).
-- Tabla viva: V1 → V2 pasó de 8 a 17 filas. Cada error nuevo que tarda > 30 min en resolverse merece fila nueva.
-
-> **Gotcha Parte 11**: asumir que el error es de la fase donde aparece. Ej: "ECR push 403" puede ser (a) token expirado (fila #11) o (b) IAM del role `gha-deploy` sin `ecr:PutImage` (#3.11.2). Mismo síntoma, fix distinto — cuando dudes, mirá IAM antes de re-loguear. Pre-check: si `aws sts get-caller-identity` falla, no tiene sentido buscar en la tabla. Commit (al agregar fila): `docs: troubleshooting #N — <síntoma corto>`.
+> **No asumas que el error es de la fase donde aparece.** "ECR push 403" puede ser token expirado
+> (fila #11) **o** el rol `gha-deploy` sin `ecr:PutImage` (#3.11.2): mismo síntoma, fix distinto.
+> Ante la duda, mirá IAM antes de re-loguear.
+> **Agregá una fila** cada vez que un error te cueste más de 30 min:
+> `docs: troubleshooting #N — <síntoma corto>`.
 
 | # | Sintoma | Causa | Fix |
 |---|---|---|---|
@@ -10711,7 +10386,7 @@ flowchart TD
 | 4 | Batch job en `SUBMITTED` por 5+ min | El CE no escalo todavia | Normal; espera. Si > 15 min, revisar quotas (8.3.1) |
 | 5 | Trainer en log: `Error 28: out of memory` | OOM al cargar el Excel grande con todas las variedades | Bajar `parallel_varieties` a 1 (default), o subir job-def `memory` |
 | 6 | Trainer en log: `mlflow.exceptions.MlflowException: API request failed` | MLflow apagado / cold-start | Esperar 5 min; verificar `aws_ecs_service.mlflow` desired=1 |
-| 7 | Dashboard `/reports/POP/` da 404 | Sync de S3 a nginx no corrio | Esperar 60s (loop sync); o entrar al container: `aws ecs execute-command ...` |
+| 7 | La UI dice "Sin reporte disponible" / `GET /api/varieties/POP/dashboard` da 404 | La variedad no tiene modelo registrado, o el run no subio el artifact `winner_dashboard/` (p.ej. corrida `--tuning smoke`, que no registra) | Verificar el artifact en la MLflow UI del run campeon; re-entrenar con un tuning que registre |
 | 8 | GitHub Actions falla con `Could not assume role` | Trust policy del role no incluye el sub `repo:org/repo:*` | Re-aplicar `module.cicd` con `github_org` + `github_repo` correctos |
 | 9 | Alarma `ml-training-mape-pop` no dispara aunque MAPE es alto | El trainer no publica a CloudWatch | Verificar Parte 5 patch aplicado + IAM `cloudwatch:PutMetricData` |
 | 10 | `terraform destroy` en `module.network` falla con `DependencyViolation` | Algo en otra capa todavia usa la VPC (ALB, ENI huerfana) | `terraform destroy` modulo por modulo en orden inverso |
@@ -10720,16 +10395,18 @@ flowchart TD
 | 13 | RDS arranco solo despues de 7 dias stopped | Hard limit AWS — auto-arranque post-7d | Scheduler keepstop (3.10.2) lo re-para cada 6h |
 | 14 | Workflow `training.yml` falla con `Unable to locate credentials` | Permissions `id-token: write` faltante en YAML | Agregar `permissions: { id-token: write, contents: read }` al job |
 | 15 | Lambda dispatcher 500: `variedades no permitidas: ['xyz']` | Variety no esta en `varieties_allowed` del terraform | Agregar a `var.varieties_allowed` y `terraform apply -target=module.lambdas` |
-| 16 | NAT GW cuesta mas de lo esperado | Casi siempre: te salteaste el `teardown` del jueves y el NAT quedo facturando 24/7 ($32 vs $7). Si el teardown corrio, revisar egress alto (S3 cross-region o ECR pulls grandes) | `task status` + `aws ec2 describe-nat-gateways`; correr `task teardown`. NO migrar a VPC endpoints: con el ciclo semanal salen mas caros (sección 9.4.1) |
+| 16 | NAT GW cuesta mas de lo esperado | Casi siempre: te salteaste el `teardown` del jueves y el NAT quedo facturando 24/7 ($32 vs $7). Si el teardown corrio, revisar egress alto (S3 cross-region o ECR pulls grandes) | `task prod:status` + `aws ec2 describe-nat-gateways`; correr `task teardown`. NO migrar a VPC endpoints: con el ciclo semanal salen mas caros (sección 9.4.1) |
 | 17 | `task batch:smoke` se cuelga mostrando `POP None`; al invocar la Lambda, `StatusCode=200` pero `body.jobId=null` y `errorMessage: AccessDeniedException ... batch:SubmitJob` (o `batch:TagResource`) | El rol `ml-training-dispatcher` no autoriza el SubmitJob: (a) la Lambda pasa la job-def por NAME, que autoriza contra el ARN **sin** `:revision` y no matchea el patron `...:*`; (b) `submit_job` pasa `tags={...}`, lo cual exige `batch:TagResource` aparte. El `200` es de la *invocacion*, no del resultado — leer `body.errorMessage`, no el StatusCode | Agregar al inline policy (#3.9) el ARN de job-def **sin** revision (junto al `:*`) y la accion `batch:TagResource`. Aplicar: `task infra:apply TARGET='module.lambdas.aws_iam_role_policy.dispatcher'`. Verificar con `aws lambda invoke ... | jq '.body.jobId'` |
 
 ---
 
 ## Parte 12 — Apendices
 
-### Mapa del camino — Parte 12
+> **En esta Parte: CONSULTAR. Nada que ejecutar.** Cuatro apéndices independientes: glosario (A),
+> por qué cada herramienta (B), y el árbol de archivos que la guía crea (C) — este último sirve de
+> checklist post-stand-up.
 
-Parte 12 es 4 apéndices independientes. Este mapa te dice cuál abrir según lo que necesitás.
+### Mapa del camino — Parte 12
 
 ```mermaid
 flowchart TD
@@ -10751,11 +10428,8 @@ flowchart TD
     style D fill:#d1ecf1,stroke:#0c5460
 ```
 
-**Notas clave:**
-
-- Apéndice A (Glosario) es lookup rápido, no lectura corrida.
-- Apéndice B (Conceptos) es para audiencia no-técnica o juniors. Si sos experto MLOps, B está por completitud — pasalo a quien pregunta el "por qué".
-- Apéndice C es el mejor checklist post-stand-up: después de Partes 2-4, verificar que cada archivo del árbol existe.
+Ninguno se lee de corrido. Si sos experto MLOps, **saltá el Apéndice B** — está para pasárselo a
+quien pregunta el "por qué".
 
 ### Apendice A — Glosario (referencia rapida)
 
@@ -10763,7 +10437,7 @@ flowchart TD
 
 | Termino | Que es en 1 frase |
 |---|---|
-| **ALB** | Application Load Balancer (L7) de AWS. Aca expone MLflow + Reports en :80. |
+| **ALB** | Application Load Balancer (L7) de AWS. Aca expone MLflow + API + UI en :80. |
 | **AWS Batch** | Servicio que corre jobs ephemeros en EC2. Autoescala 0↔N segun cola. |
 | **CE (Compute Environment)** | En Batch, define las EC2 disponibles (tipo, Spot/OD, min/max vCPUs). |
 | **ECR** | Elastic Container Registry. Registry Docker privado de AWS. |
@@ -10887,7 +10561,6 @@ ml_training/
 │   │   ├── network/                             # variables + main + security_groups + outputs (4)
 │   │   ├── storage/                             # variables + main + outputs (3)
 │   │   ├── mlflow/                              # split: variables + main + alb + ecs + iam + rds + outputs (7)
-│   │   ├── reports/                             # variables + main + outputs (3)
 │   │   ├── api/                                 # Capa 4.5 — variables + main + outputs (3)
 │   │   ├── ui/                                  # Capa 4.5 — variables + main + outputs (3)
 │   │   ├── batch/                               # split: variables + main + iam + outputs (4)
@@ -10902,7 +10575,7 @@ ml_training/
 │       └── scheduler.py                         # Parte 3.10.4 (WORKDAYS_CRON + wake secuencial + app stack api/ui)
 ├── tasks/                                       # NUEVO (orquestacion AWS + helpers)
 │   ├── infra.yml                                # Parte 4.1.3   terraform + bootstrap
-│   ├── ecr.yml                                  # Parte 4.1.4   build + push 5 imagenes
+│   ├── ecr.yml                                  # Parte 4.1.4   build + push 4 imagenes
 │   ├── batch.yml                                # Parte 4.1.5   submit via Lambda dispatcher + smoke
 │   ├── ops.yml                                  # Parte 4.1.6   lifecycle cluster + MLflow registry (Dia 2)
 │   ├── local.yml                                # sección 4.6 Tramo I  helpers dev local (ensure-buckets)
@@ -10914,8 +10587,6 @@ ml_training/
 ├── Taskfile.yml                                 # MODIFICADO (includes + atajos high-level: deploy/wake/sleep/teardown/destroy/nuke/status)
 ├── docker/
 │   ├── mlflow/Dockerfile                        # Parte 4.5.1 (Tramo I local)
-│   ├── nginx-reports.conf                       # Parte 4.5.2 (Tramo I local)
-│   └── reports/                                 # Parte 3.6 (Tramo II ECS: Dockerfile + nginx.conf + entrypoint.sh)
 ├── docker-compose.yml                           # Parte 4.5.3 (con override-friendly MLFLOW_TRACKING_URI — Patch 13.8)
 ├── docker-compose.override.yml.example          # Patch 13.8 — template para apuntar trainer local a MLflow prod
 ├── api/                                         # App stack Capa 4.5: FastAPI (api/app/ + api/Dockerfile #3.12.4 + requirements) — del Tramo I/monorepo

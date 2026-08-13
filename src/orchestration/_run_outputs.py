@@ -16,6 +16,7 @@ import numpy as np
 from src.config import ARTIFACTS_DIR, TEMPORAL_MAPE_REL_FLOOR
 from src.step_05_evaluate.metrics import calculate_regression_metrics
 from src.step_06_track.business_validation import BusinessValidation
+from src.utils.logger import json_scalar
 
 
 def full_dataset_metrics(
@@ -126,9 +127,7 @@ def build_run_summary(
         "business_metrics_oof": bv_oof_dump,
         "full_metrics_business": {k: float(v) for k, v in full_metrics_business.items()},
         "full_metrics_model": {k: float(v) for k, v in full_metrics_h.items()},
-        "best_params": {
-            k: (float(v) if isinstance(v, (int, float)) else v) for k, v in best_params.items()
-        },
+        "best_params": {k: json_scalar(v) for k, v in best_params.items()},
         "artifacts": {"pipeline": str(local_pipeline)},
         "elapsed_seconds": round(elapsed, 2),
     }

@@ -1,8 +1,10 @@
 # Guía de validación estadística y mejora del modelo
 
-Esta guía conecta el comportamiento real de `src/` con una política segura de
-entrenamiento, tuning y promoción. No reemplaza el flujo existente: distingue
-dos problemas que requieren validaciones diferentes.
+> **Esto es la política de validación: leela antes de interpretar una métrica o promover un modelo.**
+> No cambia el flujo ni pide comandos nuevos.
+> **La regla que más se viola**: nowcasting y forecast ex-ante son **dos problemas distintos** y sus
+> MAPE **no se comparan** (#1).
+> **Antes de promover** revisá #6 (criterio de ganador) y #3 (qué métricas se leen juntas).
 
 ## 1. Definir qué se predice
 
@@ -11,13 +13,14 @@ dos problemas que requieren validaciones diferentes.
   caso, pero mezcla años.
 - **Forecast ex-ante**: al predecir todavía no se conocen variables del día de
   cosecha. Debe usarse `EXANTE_MODE=1`, lags construidos solo con pasado y CV
-  temporal. Este modo continúa siendo experimental y no se registra.
+  temporal. Es experimental: con el flag activo, `apply_quality_gate` **bloquea el registro** —
+  no es un olvido, es deliberado.
 
-No se deben comparar directamente sus MAPE: responden preguntas distintas.
+**No compares sus MAPE**: responden preguntas distintas y el de nowcasting siempre va a verse mejor.
 
 ## 2. Validación recomendada
 
-El pipeline implementa validación dual:
+Esto es lo que el pipeline **ya hace** (validación dual):
 
 1. Nested CV estratificada para tuning y comparación histórica.
 2. `TemporalYearSplit` expanding-window como backtest de años no vistos.
@@ -31,43 +34,43 @@ El pipeline implementa validación dual:
    optimiza sobre el dataset completo —ese año incluido— y puede venir sembrada
    por warm-start del campeón registrado. Mide **drift temporal** con
    hiperparámetros dados, no generalización virgen; leerlo como lo segundo lo
-   vuelve optimista. Ver `docs/05-auditoria-ml-2026-08-07.md` #2.3.
+   vuelve optimista. Ver #2.3 de la auditoría ML, retirada del árbol en `c289abd`
+   (`git show c289abd^:docs/05-auditoria-ml-2026-08-07.md`).
 
-Para investigación se conserva el default:
+**El reporte dual ya viene activado** (`DUAL_CV_REPORT=1` es el default en `src/config.py`): no
+hace falta que lo pases. Solo desactivalo a conciencia — sin él no hay métricas temporales y el
+gate de abajo falla cerrado.
+
+Para que un modelo de forecast **no** llegue al Registry solo por interpolar bien, activá el gate
+temporal. **Alcanza con una variable**; las otras tres ya valen eso por default
+(`MIN_TEMPORAL_FOLDS=2`, `CHAMPION_MAX_TEMPORAL_MAPE=35`,
+`CHAMPION_MIN_TEMPORAL_BASELINE_SKILL=0`), pasalas solo si vas a cambiarlas:
 
 ```bash
-DUAL_CV_REPORT=1 python main.py --tuning dev --varieties POP
+REQUIRE_TEMPORAL_GATE=1 python main.py --tuning prod --varieties POP
 ```
 
-Para que un modelo de forecast no llegue al Registry solo por interpolar bien:
-
-```bash
-REQUIRE_TEMPORAL_GATE=1 \
-MIN_TEMPORAL_FOLDS=2 \
-CHAMPION_MAX_TEMPORAL_MAPE=35 \
-CHAMPION_MIN_TEMPORAL_BASELINE_SKILL=0 \
-python main.py --tuning prod --varieties POP
-```
-
-El gate falla cerrado si faltan folds o métricas temporales. Antes de activarlo
-en producción, calibrar `CHAMPION_MAX_TEMPORAL_MAPE` por variedad usando varios
-backtests; no elegir el umbral mirando una sola corrida.
+El gate **falla cerrado**: sin folds ni métricas temporales, no registra. **No lo actives en
+producción sin calibrar antes `CHAMPION_MAX_TEMPORAL_MAPE` con varios backtests** — elegir el umbral
+mirando una sola corrida no sirve. Se puede calibrar **por variedad** en `src/variety_config.py`
+(`max_temporal_mape`, `min_temporal_baseline_skill`, `min_temporal_folds`); en `None` mandan los
+globales.
 
 ## 3. Métricas que deben leerse juntas
 
 - **MAE**: error en unidad física y métrica principal para el skill frente al
   baseline.
 - **WAPE**: error relativo agregado, estable cuando existen targets pequeños.
-- **MAPE con piso físico**: interpretable por fila; reporta cuántas observaciones
-  casi cero excluye.
+- **MAPE con piso físico** (`MAPE_MIN_DENOM`): interpretable por fila. Mirá siempre
+  `mape_n_excluded` al lado: si excluyó muchas filas, ese MAPE describe otro dataset.
 - **sMAPE**: vista porcentual simétrica complementaria.
 - **R²**: capacidad explicativa; no sustituye una métrica de error.
 - **Bias**: signo y magnitud del sesgo sistemático.
 - **Skill MAE**: `1 - MAE_modelo / MAE_baseline`; debe ser mayor que cero para
   justificar el modelo complejo.
 
-Reportar media y dispersión por fold, además de resultados por año, `FUNDO` y
-`FORMATO`. Un promedio global puede ocultar un segmento inaceptable.
+**Mirá siempre media y dispersión por fold, y el desglose por año, `FUNDO` y `FORMATO`.** Un
+promedio global puede ocultar un segmento inaceptable.
 
 ## 4. Tuning sin fuga
 
@@ -107,18 +110,26 @@ residuos. Está fuera del flujo normal y solo se agrega al registry al definir
 
 ## 6. Criterio de modelo ganador
 
-La selección actual conserva el contrato:
+Son **dos decisiones distintas** y conviene no confundirlas: elegir el mejor candidato no es
+autorizar su registro.
+
+**Elegir campeón** (`select_champion`), lex-order estricto:
 
 1. pasa el gate de gap relativo;
 2. minimiza MAPE OOF de negocio;
 3. ante empate técnico, minimiza tiempo.
 
-Luego, el quality gate exige MAPE operativo y skill frente al baseline. Con
-`REQUIRE_TEMPORAL_GATE=1` añade evidencia temporal mínima, MAPE temporal y skill
-temporal. Esto separa correctamente selección entre candidatos de la decisión
-más exigente de promover a producción.
+> **Ojo con el paso 1: es un desempate, no un veto.** Si **ningún** candidato pasa el gate de gap,
+> `select_champion` elige igual entre todos (`eligible = passing_gap or results`). Siempre hay
+> campeón; lo que decide si se registra es el paso siguiente.
+
+**Autorizar el registro** (`apply_quality_gate`): exige MAPE operativo bajo `CHAMPION_MAX_MAPE`,
+gap bajo `CHAMPION_MAX_GAP_REL` y skill sobre el baseline. Con `REQUIRE_TEMPORAL_GATE=1` suma
+evidencia temporal mínima, MAPE temporal y skill temporal. Este es el que bloquea.
 
 ## 7. Secuencia segura de adopción
+
+**Los 5 pasos van en orden. No los saltees:**
 
 1. Ejecutar `dev` con validación dual y revisar diferencias entre CV
    estratificada y temporal.
@@ -133,12 +144,11 @@ más exigente de promover a producción.
 
 ## 8. Compatibilidad y producción
 
-Los defaults conservan el sistema previo:
+**Con los defaults no cambia nada** de lo que ya hacía el sistema:
+`REQUIRE_TEMPORAL_GATE=0` (el gate no altera promociones existentes),
+`ENABLE_EXPERIMENTAL_MIXED_BACKEND=0` (solo XGB y LGB) y umbrales por variedad en `None` (se usan los
+globales).
 
-- `REQUIRE_TEMPORAL_GATE=0`: el nuevo gate no cambia promociones existentes.
-- `ENABLE_EXPERIMENTAL_MIXED_BACKEND=0`: solo se entrenan XGB y LGB.
-- Los umbrales por variedad son `None`: se usan los globales.
-
-No activar flags experimentales directamente en producción. Primero ejecutar
-local o staging con `--no-register`, conservar resultados por fold y observar
-etiquetas futuras. La promoción productiva queda como una acción separada.
+> **Nunca actives un flag experimental directo en producción.** Corré primero en local o staging con
+> `--no-register`, guardá los resultados por fold y esperá a ver etiquetas futuras. Promover es una
+> acción aparte.

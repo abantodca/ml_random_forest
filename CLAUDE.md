@@ -31,9 +31,9 @@ reference sections as `#N`, not `§N`.
   end-to-end system. Complements the README's ASCII map; does not duplicate it.
 - **`docs/04-guia-validacion-estadistica.md`** — validation policy: nowcasting vs ex-ante, dual CV,
   which metrics to read together, temporal gate.
-- **`docs/05-auditoria-ml-2026-08-07.md`** — audit findings + prioritized experiment plan to cut
-  error (objective/gate misalignment, data discarded by early stopping, feature levers with prior
-  evidence). Read before touching tuning or feature flags.
+There is **no `docs/05`**: the ML audit (findings + prioritized experiment plan) was retired from
+the tree in `c289abd`. Read it before touching tuning or feature flags with
+`git show c289abd^:docs/05-auditoria-ml-2026-08-07.md`.
 
 `tasks/` (the five namespaced taskfiles + shell helpers) is **not in the repo**: it is pasted from
 `docs/01-local.md` #4.6.2 (`local.yml`) and `docs/02-produccion-aws.md` #4.1.3–4.1.7 (the rest).
@@ -52,7 +52,7 @@ declares no `includes:`, and mentions AWS nowhere. Going to prod *adds* layers o
 `data:upload`) — see `docs/01-local.md` #4.6 for the layer table. Run `task` (no args) for the full
 menu, `task --list` for every task.
 
-### Local dev (docker compose: postgres + mlflow + reports + api + ui-react + trainer)
+### Local dev (docker compose: postgres + mlflow + api + ui-react + trainer)
 
 ```bash
 task setup                                  # one-off: checks host reqs, creates .env + the S3 artifacts bucket
@@ -69,8 +69,12 @@ task down                                   # stop services (preserves the pg-da
 `task` with no args prints the curated first-run path (setup → build → data:split →
 train smoke → UI); the task descriptions number the same four steps.
 
-Local URLs once up: UI `:3000`, API Swagger `:8000/docs`, MLflow `:5000`, reports/artifacts `:8080`.
-There is **no `:80`** locally — that's the prod ALB.
+Local URLs once up: UI `:3000`, API Swagger `:8000/docs`, MLflow `:5000`.
+There is **no `:80`** locally — that's the prod ALB. There is **no static reports
+server** either (removed 2026-08-11, ADR-006): the champion report is read in the UI
+("Reporte por variedad" → `GET /api/varieties/{v}/dashboard`, which pulls the artifact
+from MLflow) or straight from the run's `winner_dashboard/` in MLflow. The HTML/Excel
+still land in `reports/`+`artifacts/` on disk — open `reports/index.html` via `file://`.
 
 ### Lint
 
@@ -112,7 +116,7 @@ committed `Taskfile.yml` is local-only, so none of the commands below exist unti
 They are listed here because the invariants and the operating model below refer to them:
 
 ```bash
-task deploy        # full stand-up: storage -> 5 ECR images -> rest of infra
+task deploy        # full stand-up: storage -> 4 ECR images -> rest of infra
 task smoke         # deploy + one Batch POP smoke job
 task rebuild / teardown  # THE weekly cycle: rebuild Wednesday, teardown Thursday
 task wake / sleep  # short pauses only (1-2 nights); scheduler scales Fargate to 0 + stops RDS
@@ -120,10 +124,12 @@ task status        # terraform outputs + cluster state + public URLs
 task destroy / nuke  # DESTRUCTIVE (nuke also removes tfstate + OIDC)
 ```
 
-The committed local Taskfile also defines a `status` (docker compose ps + local URLs).
-Same YAML key: when pasting the AWS shortcuts, **delete the local one** or the Taskfile
-fails to parse (duplicate key). Same applies to the pasted `default`, which replaces the
-local first-run menu — port the local sections over instead of dropping them.
+Pasting the AWS layer **deletes nothing**: the prod shortcuts that would collide with a local
+YAML key are namespaced (`prod:status`, `prod:urls`) — a duplicate key makes the whole Taskfile
+fail to parse. The one key that does change is `default`: #4.1.8.1 ships the merged menu (local
+sections + the four AWS ones), so replace it wholesale rather than editing it by hand.
+The `includes:` block grows one namespace per guide section (#4.1.3–#4.1.6), each bringing
+only the vars it consumes.
 
 **Operating model**: the prod stack lives only Wednesday-Thursday, window 08:00-16:00 PET
 (`workdays_cron = "WED,THU"`), and is torn down in between — see `docs/02-produccion-aws.md` #9.

@@ -15,8 +15,8 @@ Esquema de modelado (decidido tras EDA):
     Excluidas    : KG/JR y H-EF por leakage (target = KG/JR / H-EF);
                    VARIEDAD, CALIBRADO, DIA_SEM por nula informacion.
 
-El razonamiento largo de cada umbral vive en README.md, docs/adr/ y
-docs/05-auditoria-ml-2026-08-07.md, no en este archivo.
+El razonamiento largo de cada umbral vive en README.md (#Palancas de entorno
+para las que se leen del ambiente) y docs/adr/, no en este archivo.
 """
 
 import os
@@ -38,9 +38,11 @@ LOGS_DIR: Path = BASE_DIR / "logs"
 ARTIFACTS_DIR: Path = BASE_DIR / "artifacts"
 REPORTS_DIR: Path = BASE_DIR / "reports"
 
+# Bucket de artifacts. El trainer ya NO lo usa para subir nada (el sync plano a
+# S3 se retiro el 2026-08-11: duplicaba lo que MLflow ya guarda en el mismo
+# bucket bajo artifacts/<exp>/<run>/). Queda porque `scripts/mlflow_reconcile.py`
+# lo acepta como fallback de S3_MLFLOW_BUCKET.
 S3_ARTIFACTS_BUCKET: str = os.environ.get("S3_ARTIFACTS_BUCKET", "")
-S3_ARTIFACTS_PREFIX: str = os.environ.get("S3_ARTIFACTS_PREFIX", "ml-training")
-S3_REPORTS_PREFIX: str = os.environ.get("S3_REPORTS_PREFIX", "ml-training/reports")
 
 
 def init_dirs() -> None:

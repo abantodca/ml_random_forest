@@ -1,13 +1,15 @@
 # ADR-006 — El ALB rutea por prefijos específicos, nunca `/api/*` genérico
 
-**Estado:** accepted
+**Estado:** accepted (enmendado el 2026-08-11: se retira el servicio `reports`)
+
 **Número asignado:** 2026-07-20, en la reorganización documental. El rationale ya estaba escrito dos
 veces —en prosa y como comentario dentro del HCL— pero sin número de ADR.
 
 ## Contexto
 
-Un solo ALB sirve cuatro cosas en producción: MLflow (default), la API FastAPI, la UI React y el
-nginx de reports. La forma obvia de rutear la API sería una regla `/api/*` → target group de la API.
+Un solo ALB sirve en producción: MLflow (default), la API FastAPI y la UI React —y hasta el
+2026-08-11 también un nginx Fargate que servía `/reports/*` y `/artifacts/*` desde S3. La forma
+obvia de rutear la API sería una regla `/api/*` → target group de la API.
 
 Eso rompe MLflow, y el motivo está documentado literalmente dos veces. En prosa:
 
@@ -27,12 +29,30 @@ Las listener rules enumeran **los prefijos reales de la API**, nunca un comodín
 |---|---|---|
 | 88 | `/api/health*`, `/api/forecasts*`, `/api/varieties*`, `/api/history*` | API FastAPI |
 | 89 | `/docs`, `/openapi.json`, `/redoc` | API (Swagger público, showcase) |
-| 100 | `/reports/*`, `/artifacts/*` | nginx Fargate Spot |
 | — | `/app/*` | UI React (nginx) |
 | default | todo lo demás, incluido `/api/2.0/mlflow-artifacts/*` | **MLflow** |
 
-Regla de orden: *"el ALB evalúa de menor a mayor; `priority=100` corre antes del default action
+Regla de orden: *"el ALB evalúa de menor a mayor; las reglas corren antes del default action
 (siempre último)"*.
+
+### Enmienda 2026-08-11 — se retira el servicio `reports`
+
+La prioridad 100 (`/reports/*`, `/artifacts/*` → nginx Fargate Spot) **se elimina**, junto con el
+módulo Terraform `infra/modules/reports/`, su repo ECR, sus dos IAM roles, su log group y las
+imágenes `docker/reports/`. El nginx servía HTML que ya estaba duplicado:
+
+- El reporte gerencial del campeón se loguea como artifact del run
+  (`winner_dashboard/Winner_<VARIETY>.html`), lo mismo que `residuals/`, `eda/` y `champion/`.
+- La UI ya lo consume por esa vía: `ModelReportPage` → `GET /api/varieties/{v}/dashboard` →
+  `MLflowService.get_winner_dashboard_html`, que descarga el artifact del run y lo cachea.
+- MLflow, que corre con `--serve-artifacts` en este mismo ALB, ya expone los artifacts de
+  cualquier run.
+
+Consecuencia operativa: **no hay ruta pública `/reports/` ni `/artifacts/`** — el check
+"`/artifacts` fuera del listener" del hardening (#10) pasa a ser trivialmente cierto y queda como
+guarda contra reintroducirla. En local desaparece el servicio nginx del `:8080`; los HTML siguen
+escribiéndose en `reports/` y `artifacts/` del repo y se abren con `file://` desde
+`reports/index.html`, que el trainer regenera al final de cada variedad.
 
 Complemento — **cambió con la UI React (2026-08-07)**: la UI Streamlit llamaba a la API desde el
 servidor por service discovery interno (`http://api.ml-training.local:8000`), así que su tráfico ni
@@ -70,7 +90,6 @@ externos.
 ## Dónde vive en el código
 
 - `infra/modules/api/` — `aws_lb_listener_rule.api_functional` (priority 88) y la de Swagger (89)
-- `infra/modules/reports/` — priority 100
 - `infra/modules/ui/` — regla de `/app/*`
 - `infra/modules/mlflow/` — default action del listener
 - `ui-react/nginx/default.conf.template` — el `location /api/` que proxea al service discovery

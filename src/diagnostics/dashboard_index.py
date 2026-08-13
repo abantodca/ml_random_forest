@@ -1,9 +1,8 @@
 """Generador de `reports/index.html` — dashboard global de reportes.
 
-Reemplaza al `index.html` JS-dinamico viejo (que dependia de nginx autoindex
-y tenia un loop bug: nginx servia el `index.html` a `fetch('./')` en vez del
-listing del directorio). Este modulo escanea `reports/` server-side y emite
-HTML estatico autocontenido con:
+Escanea `reports/` en el momento de escribir y emite HTML estatico
+autocontenido — sin fetch en runtime, porque se abre por `file://` (el nginx
+que servia `reports/` se retiro; ver ADR-006). Contiene:
 
   - Topbar con "Latest" callouts (ultimo Winner / EDA por variedad principal).
   - Sidebar 280px AGRUPADO por VARIEDAD -> TIPO (Winner/EDA/Residuals).
@@ -23,7 +22,8 @@ Categorizacion (regex sobre filename):
     Winner_<variety>_*.xlsx                       -> Excel ejecutivo
     *.xlsx / *.json                               -> grupo "Sin variedad"
 
-Funciona via http://localhost:8080/reports/ (nginx) y tambien file://.
+Se abre con file:// desde `reports/index.html` (no hay servidor estatico: el
+reporte del campeon se consulta en la UI y como artifact del run en MLflow).
 
 Uso manual:
     python -m src.diagnostics.dashboard_index
@@ -346,10 +346,9 @@ def render_dashboard(scan: ScanResult) -> str:
 def write_dashboard(reports_dir: Path, *, filename: str = "index.html") -> Path:
     """Escanea reports_dir y escribe reports_dir/<filename>. Devuelve el path.
 
-    Default `filename='index.html'`: reemplaza al index.html JS-dinamico
-    viejo (que estaba bugueado por nginx vs autoindex). Pasar un filename
-    distinto si se quiere cohabitar con otro index (ej. 'index_static.html'
-    para snapshot archivable).
+    Default `filename='index.html'`: es el index que se abre por `file://`.
+    Pasar un filename distinto si se quiere cohabitar con otro index
+    (ej. 'index_static.html' para snapshot archivable).
     """
     scan = scan_reports(reports_dir)
     html = render_dashboard(scan)
@@ -384,8 +383,7 @@ def _main() -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     out = write_dashboard(reports_dir, filename=args.filename)
-    print(f"\n  Dashboard: file://{out}")
-    print(f"  Via nginx: http://localhost:8080/reports/{args.filename}\n")
+    print(f"\n  Dashboard: file://{out}\n")
     return 0
 
 

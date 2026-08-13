@@ -1,32 +1,21 @@
 # ml_training
 
-Pipeline modular de regresión para pronosticar productividad de cosecha
-(`KG/JR_H` — kg por jornal-hora) — soporta **múltiples variedades** (en serie
-o en paralelo) y **múltiples backends** (XGB y LGB) con selección automática
-del campeón por variedad.
+Pronostica productividad de cosecha (`KG/JR_H` — kg por jornal-hora) **por variedad**: entrena
+XGBoost y LightGBM con Optuna sobre Nested CV, elige campeón automáticamente y lo publica.
 
-Implementado con **scikit-learn** (Pipeline + transformers `BaseEstimator`),
-**Optuna** (TPE bayesiano multivariado) sobre **Nested CV**, **LightGBM** y
-**XGBoost** como backends entrenados en paralelo, **MLflow** (local o
-servidor remoto) para tracking + Model Registry, y un **dashboard HTML
-ejecutivo** autocontenido por variedad.
+**Un solo proyecto con tres piezas y un `src/` compartido**: el **trainer** (`main.py` + `src/`), la
+**API** de inferencia (`api/`, FastAPI, sirve los modelos `rnd-forest-*` y persiste pronósticos) y la
+**UI** gerencial (`ui-react/`, React 19 + Vite). Mismo `docker-compose` en local, misma infra
+Terraform en producción (ECS Fargate + ALB).
 
-Es un **proyecto único** que cubre el ciclo completo de MLOps: **entrenamiento**
-(este pipeline), **API** de inferencia (`api/` — FastAPI que sirve los modelos
-`rnd-forest-*` y persiste pronósticos) y **UI** gerencial (`ui-react/` — React 19
-+ Vite que consume la API). Mismo `docker-compose` en local y misma infra Terraform en
-producción (ECS Fargate + ALB).
+> **Dos cosas que confunden al llegar:**
+> **(1)** El repo se llama `ml_random_forest` por historia, pero **no entrena Random Forest**: son
+> XGBoost + LightGBM.
+> **(2)** El backend de MLflow es **siempre Postgres + S3**, también en local. No uses
+> `file://mlruns`, sqlite ni LocalStack (ADR-001 / ADR-003).
 
-**Entorno:** Docker (Windows / Linux / Mac). El stack local levanta MLflow
-server (Postgres + S3 real) + nginx para reports HTML + la API + la UI. El mismo
-compose se traslada a producción cambiando endpoints (RDS, ALB). `Taskfile.yml`
-orquesta build, up, data split, training, logs y auditoría. El backend MLflow
-SIEMPRE es Postgres + S3 — no se usa `file://mlruns` ni sqlite ni LocalStack
-(ADR-001 / ADR-003).
-
-> **Nota sobre el nombre del repo:** se llama `ml_random_forest` por razones
-> históricas. El pipeline actual entrena **XGBoost + LightGBM** (no Random
-> Forest) y selecciona el mejor por variedad.
+**Dónde seguir**: [`docs/01-local.md`](docs/01-local.md) para montar el entorno local paso a paso ·
+[`docs/02-produccion-aws.md`](docs/02-produccion-aws.md) para AWS · este README para el diseño ML.
 
 ---
 
@@ -47,7 +36,7 @@ task train VARIETIES=POP TUNING=smoke                 # smoke (~1-2 min, XGB+LGB
 # 2. Día a día  (en local sólo smoke y dev; prod/prod_xl van a AWS Batch)
 task train VARIETIES=POP                              # dev es el default (~30 min)
 task train VARIETIES=POP,JUPITER PARALLEL=2           # multi-variety en paralelo
-task up                                               # levanta db+mlflow+reports+api+ui-react (sin rebuild)
+task up                                               # levanta db+mlflow+api+ui-react (sin rebuild)
 task status                                           # qué servicio corre + URLs + qué log leer
 task down                                             # detiene servicios (preserva data)
 ```
@@ -57,8 +46,12 @@ URLs locales (con servicios `up`):
 - **UI (React)**: <http://localhost:3000>
 - **API (Swagger)**: <http://localhost:8000/docs>
 - MLflow UI: <http://localhost:5000>
-- Reports HTML: <http://localhost:8080/reports/>
-- Artifacts: <http://localhost:8080/artifacts/>
+
+> El reporte gerencial del campeón se consulta en la UI ("Reporte por variedad",
+> que lo baja de los artifacts de MLflow vía `GET /api/varieties/{v}/dashboard`)
+> o directo en MLflow (`winner_dashboard/` del run). Los HTML/Excel además quedan
+> en `reports/` y `artifacts/` del repo: se abren con `file://` desde
+> `reports/index.html`. **No hay servidor estático** — ver ADR-006.
 
 > Flujo típico: `task build` (levanta todo) → `task train VARIETIES=POP TUNING=smoke`
 > (registra el modelo `rnd-forest-POP`) → abrir la UI en :3000 (la variedad
@@ -67,9 +60,9 @@ URLs locales (con servicios `up`):
 
 ## Stack full: API (FastAPI) + UI (React)
 
-Un solo proyecto, una sola fuente de verdad de código ML: el `src/` raíz lo usan
-tanto el **trainer** (`main.py`) como la imagen de la **API** (se copia en build
-con contexto = raíz del repo). Sin copias vendidas que se desincronicen.
+**Nunca copies código ML dentro de `api/`.** El `src/` de la raíz es la única fuente: la imagen de la
+API lo copia en build (por eso su contexto es la raíz del repo). Una copia vendorizada se
+desincroniza en silencio.
 
 | Pieza | Carpeta | Rol | Puerto |
 |---|---|---|---|
@@ -89,13 +82,12 @@ en su primer arranque (`api/app/models/database.ensure_database`, idempotente).
 | `/app/*` | UI (React; requiere `base` de Vite + `basename` del router — ver nota abajo) |
 | `/api/health*`, `/api/forecasts*`, `/api/varieties*`, `/api/history*` | API |
 | `/docs`, `/openapi.json`, `/redoc` | API (Swagger) |
-| `/reports/*`, `/artifacts/*` | Reports (nginx) |
 | `/` (default) | MLflow UI |
 
-> La API se rutea por **prefijos específicos**, no por `/api/*` genérico: MLflow
-> con `--serve-artifacts` expone `/api/2.0/mlflow-artifacts/*` y un comodín
-> robaría esa ruta. La UI llama a la API por service discovery interno
-> (`http://api.ml-training.local:8000`), no por el ALB.
+> **Si agregás un router a la API, agregá su prefijo a la listener rule o la UI se rompe en prod.**
+> El ruteo es por **prefijos específicos**, nunca por `/api/*` genérico: MLflow con
+> `--serve-artifacts` es dueño de `/api/2.0/mlflow-artifacts/*` y un comodín le robaría la ruta
+> (ADR-006).
 
 ### Capacidad y costo (análisis)
 
@@ -117,7 +109,7 @@ Costo Fargate incremental de añadir API + UI (us-east-1, ~$0.0405/vCPU-h +
 | **Con scheduler on/off** (Mi+Ju 8–16 PET ≈ 69 h/mes) | **~$4–5** |
 | 24/7 (sin apagar) | ~$53 |
 
-El **scheduler** (Lambda + EventBridge) enciende/apaga RDS + MLflow + Reports +
+El **scheduler** (Lambda + EventBridge) enciende/apaga RDS + MLflow +
 **API + UI** en bloque, así que el costo de cómputo sigue el patrón on/off. No
 hay instancia extra que gestionar: la API reusa el RDS de MLflow.
 
@@ -136,13 +128,17 @@ hay instancia extra que gestionar: la API reusa el RDS de MLflow.
 |---|---|---|
 | **`task teardown` / `task rebuild`** ← **el ciclo semanal** | `teardown` el jueves destruye los volátiles (**RDS incluido, respaldado antes**) **y libera el NAT** preservando VPC + storage; `rebuild` el miércoles los recrea **restaurando el RDS desde el backup**. Piso **~$1/mes** mientras tanto. Es de acá que sale el 90% del ahorro: sin esto, ALB+NAT facturan 24/7 (~$42/mes) aunque el scheduler apague todo. **Nunca uses `task destroy` para esto** — vacía los buckets S3 con modelos y reports. | NAT + ALB + cómputo + RDS |
 | **`task sleep`** (pausa corta, 1-2 noches) | Scheduler escala Fargate a 0 + para RDS **y libera ALB + NAT** (destroy targeted del ALB + `enable_nat=false`; arrastra services/lambdas dependientes, todos stateless). `task wake` recrea todo con un apply completo (~3-5 min; **el DNS del ALB cambia**). Piso **~$4/mes**. **No es el camino del ciclo semanal**: la pausa jueves→miércoles es de ~6 días y a los 7 el RDS auto-arranca sin que nadie lo re-pare (la lambda `keepstop` se destruye junto con el ALB). | NAT + ALB + cómputo |
-| **Fargate Spot** | `reports` + `ui` corren en `FARGATE_SPOT` (~70% más baratos, stateless). MLflow + API quedan on-demand a propósito (MLflow es crítico durante runs largos de training). | ~70% en reports+ui |
+| **Fargate Spot** | `ui` corre en `FARGATE_SPOT` (~70% más barato, stateless). MLflow + API quedan on-demand a propósito (MLflow es crítico durante runs largos de training). | ~70% en ui |
 | **RDS `db.t4g.small`** | No se baja a `micro`: hostea MLflow + `forecasts` y, con 32 variedades + training en paralelo, micro queda justo en RAM/conexiones (ahorro de solo ~$1.4/mes). `deletion_protection` + snapshot final por default; las tareas de teardown levantan la protección vía AWS CLI para permitir el destroy. | — (decisión consciente) |
 
 Detalle completo por servicio y por modo de lifecycle en `docs/02-produccion-aws.md`
 #9 (Costos detallados).
 
 ## CLI directa (sin Taskfile, sin Docker — requiere venv + MLflow server)
+
+> **Usá esto solo si sabés por qué lo necesitás.** El camino normal es `task train`: corre dentro del
+> contenedor, con las dependencias pineadas. En el host los resultados pueden no coincidir con los de
+> producción.
 
 ```bash
 # Siempre entrena XGB y LGB y `select_champion` elige el ganador
@@ -184,8 +180,8 @@ el wallclock por job se acerca a `total / N` si hay cores suficientes.
 
 ### Selección de campeón (`src/step_05_evaluate/champion.py`)
 
-Cuando se entrenan XGB y LGB para la misma variedad, `select_champion`
-decide con un **lex-order estricto** (no un score combinado):
+**No hay flag para forzar un backend** (ADR-002): siempre se entrenan XGB y LGB, y `select_champion`
+decide con un **lex-order estricto** — no un score combinado:
 
 1. **Gate de overfitting** —
    `gap_rel = |MAE_test-MAE_train| / MAE_test <= CHAMPION_MAX_GAP_REL`
@@ -257,7 +253,6 @@ ml_training/
 ├── requirements.txt, requirements-dev.txt
 ├── scripts/                                 # módulos importables desde main.py + helpers del Taskfile
 │   ├── prepare_data.py                     # split del acumulado por VARIEDAD (usado por main.py en AWS Batch + task data:split)
-│   ├── s3_sync.py                          # sync de artifacts/ + reports/ a S3 al final del run (usado por main.py)
 │   ├── mlflow_reconcile.py                 # reconstruye runs/Registry desde S3 si se perdió el backend (servicio mlflow-init de compose)
 │   ├── extract_infra_from_docs.py          # extrae infra/ desde los bloques de 02-produccion-aws.md y lo valida (CI, #3.11)
 │   ├── aws-suffix.sh                       # últimos 7 dígitos del account ID — fuente única del sufijo de buckets (task setup)
@@ -416,7 +411,8 @@ Las divisiones usan `np.where(den > 0, num/den, NaN)`; los NaN resultantes son t
 
 ### Tuning
 
-- **Optuna TPE multivariado** (acelera convergencia explotando correlaciones entre params); sin pruner porque cada trial reporta UN solo score (CV ya hecho), no valores intermedios.
+- **Optuna TPE multivariado** (acelera convergencia explotando correlaciones entre params) + **`MedianPruner`** (`ENABLE_PRUNER=1`): el objective reporta el MAE parcial tras cada inner fold, así un trial que ya va peor que la mediana se corta sin gastar los folds restantes. Con `ENABLE_PRUNER=0` usa `NopPruner` (comportamiento histórico).
+- **Warm-start desde el Registry** (`WARM_START_FROM_REGISTRY=1`): la ronda final se siembra con los `best_params` del campeón ya registrado, normalizados contra el espacio vigente (`warm_start.py`). Si el campeón previo quedó con `gap_rel` sobre el gate, arranca en frío para no perpetuar el overfit.
 - **El preprocesador también se tunea**: `imputer__n_neighbors`, `outliers__method`, `outliers__factor`. El espacio de búsqueda es el pipeline completo, no solo el modelo.
 - **Search spaces aislados por backend** (`search_spaces.py`): registry extensible — añadir un backend implica un solo archivo, sin tocar `tuning.py`.
 
@@ -461,15 +457,105 @@ el entrenamiento.
 
 ---
 
+## Palancas de entorno (env vars)
+
+**Seteá estas variables antes de arrancar el proceso** — se leen una sola vez al importar
+`src/config.py` (o el módulo indicado), así que cambiarlas en caliente no hace nada. Van en `.env`
+(compose las inyecta al trainer) o inline: `VAR=x task train ...`.
+
+Esto es el **inventario de lo que se puede mover sin tocar código, no una recomendación de tuning**;
+los defaults son los del código. Las variables de infraestructura (AWS, buckets, MLflow, hydrate S3)
+están en `.env.example`, no acá.
+
+**Gates del campeón** (`champion.py`; ver también `docs/04-guia-validacion-estadistica.md`)
+
+| Var | Default | Efecto |
+|---|---|---|
+| `CHAMPION_MAX_GAP_REL` | `0.40` | Gate duro: `\|gap\|/MAE_test` máximo tolerado (constraint, no se minimiza). |
+| `CHAMPION_MAX_GAP` | `18.0` | Gap absoluto máximo (complemento del relativo). |
+| `CHAMPION_MAX_MAPE` | `25.0` | MAPE de negocio máximo para registrar. |
+| `CHAMPION_MIN_BASELINE_SKILL` | `0.05` | Mejora mínima exigida sobre la mediana jerárquica. |
+| `CHAMPION_WARN_TEMPORAL_MAPE` | `30.0` | Umbral de *warning* (no bloquea) del MAPE temporal. |
+
+**Optuna / tuning** (`tuning.py`, `search_spaces.py`, `warm_start.py`)
+
+| Var | Default | Efecto |
+|---|---|---|
+| `OPTUNA_OBJECTIVE_METRIC` | `mae` | Métrica del objective: `mae` \| `mape` \| `mae_log`. Un valor no reconocido cae a `mae` con warning. |
+| `OPTUNA_OBJECTIVE_STD_PENALTY` | `0.0` | Penaliza la dispersión entre inner folds (estabilidad). |
+| `OPTUNA_OBJECTIVE_GAP_PENALTY` | `0.0` | Penaliza el gap train/val dentro del objective. |
+| `ENABLE_PRUNER` | `1` | `MedianPruner` on/off (`0` → `NopPruner`). |
+| `PRUNER_STARTUP_TRIALS` / `PRUNER_WARMUP_STEPS` | `8` / `1` | Trials y folds antes de que el pruner empiece a cortar. |
+| `OPTUNA_STORAGE_URL` | `""` | Si está seteada, la ronda final persiste en Postgres y **resume**. |
+| `WARM_START_FROM_REGISTRY` | `1` | Siembra la ronda final con el campeón registrado. |
+| `TREE_MAX_DEPTH` / `TREE_MAX_LEAVES` | `7` / `40` | Techos de capacidad del árbol para ambos backends. |
+| `ADAPT_CAPACITY_TO_N` | `1` | Recorta esos techos en variedades con `n < 900` (`caps_for_n`). |
+| `MODEL_N_JOBS` | `-1` | Hilos nativos por `fit`. Se auto-ajusta con `--parallel-varieties`. |
+
+**CV y validación** (`cv_strategy.py`, `temporal_cv.py`)
+
+| Var | Default | Efecto |
+|---|---|---|
+| `CV_OUTER_STRATEGY` | `stratified` | `stratified` (FUNDO_FORMATO con fallback) \| `temporal_year` (expanding window). |
+| `ADAPT_FOLDS_TO_N` | `1` | Ajusta outer/inner folds al tamaño de la variedad. |
+| `ADAPT_FOLDS_ROWS_PER_OUTER` / `ADAPT_FOLDS_ROWS_PER_INNER` | `120` / `150` | Filas mínimas por fold que usa ese ajuste. |
+| `TEMPORAL_CV_MIN_TRAIN_YEARS` | `2` | Años mínimos de train en el split temporal. |
+| `TEMPORAL_CV_GAP_PERIODS` | `1` | Periodos purgados entre train y test (anti-leakage). |
+| `DUAL_CV_FOLDS` | `3` | Folds del backtest temporal que acompaña al reporte. |
+| `TEMPORAL_MAPE_REL_FLOOR` | `0.05` | Piso relativo del denominador del MAPE temporal. |
+| `MAPE_MIN_DENOM` | `1.0` | Piso absoluto del denominador del MAPE. |
+
+**Early stopping** (`early_stopping.py`)
+
+| Var | Default | Efecto |
+|---|---|---|
+| `EARLY_STOPPING_ROUNDS` | `50` | Rondas sin mejora antes de cortar. |
+| `EARLY_STOPPING_MIN_ROWS` | `60` | Filas mínimas para siquiera separar validación. |
+| `EARLY_STOPPING_MIN_VAL` | `12` | Filas mínimas en la partición de validación. |
+| `EARLY_STOPPING_REFIT_FULL` | `0` | Refit con el `best_iteration` sobre el 100% de las filas. |
+
+**Sample weights y estacionalidad** (`sample_weights.py`, `variety_config.py`)
+
+| Var | Default | Efecto |
+|---|---|---|
+| `SAMPLE_WEIGHT_INV_Y` / `SAMPLE_WEIGHT_INV_Y_CAP` | `0` / `5.0` | Peso inverso al target, con tope. |
+| `SAMPLE_WEIGHT_HIGH_SEASON` | `0` | Sobrepondera los meses de alta. |
+| `SAMPLE_WEIGHT_HIGH_SEASON_MONTHS` / `SAMPLE_WEIGHT_HIGH_SEASON_BOOST` | `8,9,10` / `1.5` | Qué meses y con cuánto boost. |
+| `SEASON_AUTODETECT` | `1` | Detecta la alta desde los datos en vez de usar meses fijos. |
+| `SEASON_HIGH_PCTL` / `SEASON_LOW_PCTL` | `66` / `33` | Percentiles que separan alta/baja. |
+| `SEASON_MIN_MONTH_OBS` | `5` | Observaciones mínimas por mes para clasificarlo. |
+
+**Features y limpieza** (`build_pipeline.py`, `lag_features.py`, `imputers.py`)
+
+| Var | Default | Efecto |
+|---|---|---|
+| `ENABLE_FUNDO_FORMATO_INTERACTION` | `1` | Categórica de interacción FUNDO×FORMATO (única prendida por default). |
+| `ENABLE_FEATURE_LAGS` | `0` | Medianas rolling por FF de `P/BAYA` y `DPC`. |
+| `ENABLE_TARGET_VOLATILITY` | `0` | Std rolling 30d del target por FF. |
+| `ENABLE_SEASONAL_2Y` | `0` | Agrega el lag bienal (730d ±15d). |
+| `ENABLE_SIMPLE_LAGS` | `0` | Set reducido de lags (ablación). |
+| `LAG_LOG_DERIVED` | `0` | Versión log de las derivadas de lag. |
+| `ENABLE_CALENDAR_EXTRA` | `0` | Features de calendario adicionales. |
+| `SKEW_DROP_RAW` | `0` | Descarta la columna cruda cuando se agrega su versión destorcida. |
+| `ENABLE_EXTRA_CATEGORICALS` | `0` | Suma `CALIBRE` y `TIPO DE COSECHA` al esquema. |
+| `ENABLE_OUTLIER_CASCADE_FF` / `ENABLE_LOF_BEFORE_CAPPER` | `0` / `0` | Variantes del orden de outliers (cascade por FF; LOF antes del capper). |
+| `IMPUTER_GROUP_MEDIAN` | `0` | Mediana por grupo en vez de global como fallback. |
+| `IMPUTER_KNN_THRESHOLD` | `0.30` | Ratio de missing por encima del cual usa mediana en vez de KNN. |
+| `ADAPT_RARE_MIN_COUNT` | `1` | Adapta al `n` el umbral de categoría rara. |
+| `RARE_MIN_COUNT_FRAC` / `RARE_MIN_COUNT_FLOOR` | `0.03` / `15` | Fracción y piso de ese umbral. |
+
+> Las `ENABLE_*` de features son **flags de experimento**: cada una se valida por A/B antes de
+> cambiar su default. El transformer de lags hornea sus flags en `flags_` al fittear, así que un
+> `.joblib` viejo sigue transformando con los flags con los que se entrenó (invariante #9).
+
+---
+
 ## Convención de nombres
 
-Los módulos `step_XX_verbo/` codifican el orden del pipeline en el propio
-nombre — el lector entiende la secuencia sin abrir un diagrama. Se mantienen
-así por:
-
-1. **Determinismo visual**: `01_load → 02_clean → 03_features → 04_train → 05_evaluate → 06_track` es legible sin contexto.
-2. **Compatibilidad Python**: módulos no pueden empezar con dígitos puros (`01_load` falla); el prefijo `step_` lo resuelve.
-3. **Estabilidad de imports**: renombrar implica tocar todos los `from src.step_X import ...` y los `.joblib` ya serializados (que recuerdan el path del pipeline). El costo supera al beneficio.
+**No renombres los módulos `step_XX_verbo/`.** Codifican el orden del pipeline
+(`01_load → 02_clean → 03_features → 04_train → 05_evaluate → 06_track`) y renombrarlos rompe todos
+los `from src.step_X import ...` **y los `.joblib` ya serializados**, que recuerdan el path del
+pipeline. El prefijo `step_` existe porque un módulo Python no puede empezar con dígitos.
 
 ---
 
@@ -489,9 +575,9 @@ así por:
 - **Run versionado dentro del experimento**: `xgb_v1`, `xgb_v2`, …, `lgb_v1`, … (`next_run_version` autoincrementa por modelo). El campeón histórico vive en el mismo experimento que sus rivales y se distingue por sus tags.
 - **Model Registry**: `MODEL_REGISTRY_PREFIX + variety` (default `rnd-forest-POP`, `rnd-forest-JUPITER`, …). Cada training del campeón crea una nueva versión del registered model. La promoción a `Staging` / `Production` NO es parte del training run — se hace fuera del pipeline (manual desde la UI, vía `mlflow models transition`, o vía el workflow CI/CD `promote.yml` descripto en `docs/02-produccion-aws.md` #12, que aplica gates de calidad antes de promover).
 
-> El `MODEL_REGISTRY_PREFIX` por default está alineado con cualquier servicio
-> downstream que cargue modelos como `f"rnd-forest-{variety}"`. Cambiarlo
-> aquí requiere coordinarlo con esos consumers o no encontrarán los modelos.
+> **`MODEL_REGISTRY_PREFIX` es un contrato con la API**, que carga los modelos como
+> `f"rnd-forest-{variety}"`. Si lo cambiás acá sin cambiarlo del otro lado, la API deja de
+> encontrarlos.
 
 ---
 

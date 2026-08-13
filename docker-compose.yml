@@ -56,17 +56,6 @@ services:
       - "127.0.0.1:5000:5000"
     logging: *default-logging
 
-  reports:
-    image: nginx:1.27-alpine
-    restart: unless-stopped
-    volumes:
-      - ./reports:/usr/share/nginx/html/reports:ro
-      - ./artifacts:/usr/share/nginx/html/artifacts:ro
-      - ./docker/nginx-reports.conf:/etc/nginx/conf.d/default.conf:ro
-    ports:
-      - "127.0.0.1:8080:80"
-    logging: *default-logging
-
   mlflow-init:
     build:
       context: .
@@ -163,8 +152,6 @@ services:
       AWS_PROFILE: ${AWS_PROFILE:-default}
       AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
       S3_ARTIFACTS_BUCKET: ${S3_ARTIFACTS_BUCKET:-}
-      S3_ARTIFACTS_PREFIX: artifacts
-      S3_REPORTS_PREFIX: reports
       S3_DATA_BUCKET: ${S3_DATA_BUCKET:-}
       S3_DATA_KEY: ${S3_DATA_KEY:-BD_HISTORICO_ACUMULADO.xlsx}
     volumes:

@@ -32,14 +32,11 @@ from src.config import (
     ARTIFACTS_DIR,
     MIN_ROWS_PER_VARIETY,
     MLFLOW_TRACKING_URI,
-    REPORTS_DIR,
-    S3_ARTIFACTS_BUCKET,
-    S3_ARTIFACTS_PREFIX,
-    S3_REPORTS_PREFIX,
     TRAINING_FILE,
     init_dirs,
 )
 from src.orchestration.cli import (
+    apply_shadow_temporal_policy,
     parse_args,
     resolve_settings,
     resolve_varieties,
@@ -171,17 +168,6 @@ def _run_eda_mode(varieties: list[str], logger) -> int:
             logger.error(f"[EDA/{v}] fallo: {exc}")
             failed.append(v)
 
-    if S3_ARTIFACTS_BUCKET:
-        from scripts.s3_sync import sync_to_s3
-
-        sync_to_s3(
-            artifacts_dir=ARTIFACTS_DIR,
-            reports_dir=REPORTS_DIR,
-            bucket=S3_ARTIFACTS_BUCKET,
-            artifacts_prefix=S3_ARTIFACTS_PREFIX,
-            reports_prefix=S3_REPORTS_PREFIX,
-        )
-
     logger.info(f"FIN EDA | variedades={len(varieties)} | falladas={len(failed)}")
     return 0 if not failed else 1
 
@@ -213,29 +199,9 @@ def main(argv: list[str] | None = None) -> int:
         return _run_eda_mode(varieties, logger)
 
     if args.shadow_temporal_window:
-        from src.variety_config import shadow_temporal_varieties
-
-        approved = shadow_temporal_varieties()
-        unsupported = sorted(set(varieties) - approved)
-        if unsupported:
-            logger.error(
-                "Shadow temporal rechazado para variedades sin evidencia: "
-                f"{unsupported}. Aprobadas: {sorted(approved)}"
-            )
+        models = apply_shadow_temporal_policy(args, varieties, models, logger)
+        if models is None:
             return 2
-        if args.tuning == "smoke":
-            logger.error(
-                "Shadow temporal requiere --tuning dev|prod|prod_xl; "
-                "smoke no aporta evidencia suficiente."
-            )
-            return 2
-        models = ["lgb"]
-        args.register_model = False
-        args.registry_stage = "None"
-        logger.warning(
-            "MODO SHADOW TEMPORAL | backend=lgb | ventana=365 dias | "
-            "registro/promocion bloqueados hasta recibir etiquetas futuras."
-        )
 
     if not models:
         logger.error("BACKEND_REGISTRY vacio; revisa src/step_04_train/registry.py")
@@ -294,17 +260,6 @@ def main(argv: list[str] | None = None) -> int:
             )
     logger.info(f"Resumen agregado: {aggregate_path}")
     logger.info("=" * 78)
-
-    if S3_ARTIFACTS_BUCKET:
-        from scripts.s3_sync import sync_to_s3
-
-        sync_to_s3(
-            artifacts_dir=ARTIFACTS_DIR,
-            reports_dir=REPORTS_DIR,
-            bucket=S3_ARTIFACTS_BUCKET,
-            artifacts_prefix=S3_ARTIFACTS_PREFIX,
-            reports_prefix=S3_REPORTS_PREFIX,
-        )
 
     return 0 if not failed_varieties else 1
 

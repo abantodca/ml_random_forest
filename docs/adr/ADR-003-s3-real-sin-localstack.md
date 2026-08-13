@@ -50,6 +50,18 @@ El entorno local usa **buckets S3 reales** con sufijo de cuenta, creados por
 termina OK y los artefactos quedan en el disco del contenedor. Un problema de red no te cuesta una
 corrida de dos horas.
 
+> **Enmienda 2026-08-11 — `scripts/s3_sync.py` ya no existe.** Se retiró junto con el servicio
+> `reports` ([ADR-006](ADR-006-ruteo-alb-por-prefijos.md)): subía una copia **plana** de
+> `artifacts/` y `reports/` a `s3://<bucket>/{artifacts,reports}/` que solo leía el nginx estático.
+> Todo su contenido ya viajaba al mismo bucket como artifacts del run
+> (`artifacts/<exp>/<run>/artifacts/{pipeline,hyperparameters,oof,champion,winner_dashboard}/`),
+> que es lo que leen la API, la UI y `scripts/mlflow_reconcile.py`.
+>
+> **La decisión de esta ADR no cambia**: el backend sigue siendo S3 real, sin LocalStack, y el
+> upload lo hace ahora el cliente MLflow. La mitigación tampoco: el trainer persiste el `.joblib` y
+> el `.npz` **en disco antes** de tocar MLflow (`_run_outputs.persist_pipeline_and_oof_locally`), y
+> los `log_artifact` van envueltos en el retry/tolerancia de `step_06_track/mlflow_registry.py`.
+
 ## Alternativas descartadas
 
 | Alternativa | Por qué no |
@@ -61,6 +73,8 @@ corrida de dos horas.
 ## Dónde vive en el código
 
 - `src/config.py:62-74`
-- `scripts/s3_sync.py` (comportamiento defensivo), `scripts/ensure-s3-bucket.sh`
+- `scripts/ensure-s3-bucket.sh` — creación idempotente del bucket
+- `src/orchestration/_run_outputs.py::persist_pipeline_and_oof_locally` — persistencia local previa
+  a MLflow (lo que antes cubría el comportamiento defensivo de `s3_sync.py`, ya retirado)
 - `tasks/local.yml` — `local:ensure-buckets`
 - `main.py::_hydrate_data_from_s3` — el path que Batch ejercita y que local también debe ejercitar

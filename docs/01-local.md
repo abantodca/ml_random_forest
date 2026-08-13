@@ -17,58 +17,65 @@
 > cada pieza —diagramas, componentes, costo, qué NO se usa— está en
 > [`docs/03-arquitectura.md`](03-arquitectura.md).
 
-**Cómo leer los bloques de comandos.** Salvo que se indique lo contrario, todo corre **desde la raíz
-del repo, en tu máquina**. Donde importa, los bloques llevan marca: `[HOST]` es tu shell (WSL/Linux),
-`[CONTENEDOR]` es dentro de un contenedor del compose (se llega con `docker compose exec`). La
-distinción importa más de lo que parece: `task` orquesta desde el host pero casi todo el trabajo
-ocurre adentro, y un `python main.py` corrido en el host —sin las dependencias pineadas de la
-imagen— produce resultados que no son los que vas a ver en producción.
+> **Qué hacés en este documento, en orden**: leer el Capítulo 1 (~10 min) → validar los prerrequisitos
+> del Capítulo 3 → construir el entorno en el Capítulo 4 (Dockerfile, compose, Taskfile, `.env`) →
+> `task train VARIETIES=POP TUNING=smoke` en verde. **Eso es el gate**: hasta que pase, no abras el
+> Tramo II.
+> **Lo único que necesitás de entrada**: el repo con `src/`, `main.py`, `scripts/` y
+> `requirements.txt`. Todo lo demás lo creás acá.
 
-**Qué NO cubre este tramo.** Nada de AWS más allá de los dos buckets sandbox: ni Terraform, ni Batch,
-ni ECS, ni CI/CD. Todo eso es [Tramo II](02-produccion-aws.md). La suite automatizada todavía es
-deuda conocida; mientras no exista, este entorno es un baseline operativo, no una certificación de
-producción. Lint, smoke runs y gates estadísticos no reemplazan pruebas unitarias, de integración y
-de contratos. El mínimo exigible se define en [2.A](#2a-baseline-de-calidad-mlops).
+**Corré todo desde la raíz del repo, en tu máquina.** Donde importa, los bloques llevan marca:
+`[HOST]` es tu shell (WSL/Linux), `[CONTENEDOR]` es dentro de un contenedor del compose (`docker
+compose exec`). **No corras `python main.py` en el host**: sin las dependencias pineadas de la imagen,
+los resultados no son los que vas a ver en producción.
+
+**Esto NO cubre nada de AWS** más allá de los dos buckets sandbox: ni Terraform, ni Batch, ni ECS, ni
+CI/CD — todo eso es [Tramo II](02-produccion-aws.md). Y **no hay suite de tests**: lint, smoke runs y
+gates estadísticos no reemplazan pruebas unitarias, de integración y de contratos, así que este
+entorno es un baseline operativo, no una certificación de producción. El mínimo exigible está en
+[2.A](#2a-baseline-de-calidad-mlops).
 
 ## Convenciones de las dos guías
 
 Valen igual para este documento y para [`02-produccion-aws.md`](02-produccion-aws.md).
 
-- **Orden de lectura**: local primero, AWS después. **No avances al Tramo II sin que el smoke local
-  del Capítulo 4 termine en verde.**
-- **Punto de partida real**: la única asunción es que el repo tiene `src/`, `main.py`, `scripts/` y
-  `requirements.txt`. Todo lo demás —`Dockerfile`, compose, `Taskfile`, `.env`— se construye en el
-  Capítulo 4.
-- **Capa de orquestación**: `Taskfile.yml` delega en cinco taskfiles con namespace y cinco helpers
-  de shell bajo `tasks/`, que **no están versionados**. `tasks/local.yml` se crea en [#4.6.2](#462-taskslocalyml-canónico-único);
-  el resto —`infra`, `ecr`, `batch`, `ops` y `lib/*.sh`— en
-  [`02-produccion-aws.md` #4.1.3-4.1.7](02-produccion-aws.md). Sin esa capa **ningún** comando
-  `task` funciona, ni siquiera `task --list`: `go-task` resuelve `includes:` antes de despachar.
-- **Convención de comandos**: todos los bloques `bash` se ejecutan desde la raíz del repo. En
-  Windows, exclusivamente desde **WSL Ubuntu** (no Git Bash, no PowerShell).
-- **Una sola receta de imagen**: local y CI usan el mismo `Dockerfile`. Una reconstrucción no es
-  necesariamente el mismo binario byte a byte, porque tags base y repositorios pueden cambiar. En
-  producción se despliega la imagen construida por CI mediante tag SHA inmutable —idealmente por
-  digest— y ese digest se registra en MLflow.
-- **Convención de verificación**: cada bloque importante cierra con un comando o tabla que valida el
-  estado. **Si falla, parar y resolver antes de seguir.**
-- **Re-ejecutabilidad**: toda sección que produce archivos o recursos AWS es idempotente (correr N
-  veces da el mismo estado). El callout `🔄 Al re-ejecutar` aparece solo cuando hay un pitfall
-  específico que no esté ya en el cuerpo de la sección.
-- **Convención de avisos**:
-  - `> **Nota** — …` aclara el porqué de una decisión, dentro de un paso.
-  - `> **Warning** — …` señala riesgos reales: pérdida de datos, costo inesperado, operación
-    irreversible.
-  - Para transiciones críticas entre Partes/Capítulos se usan callouts GitHub-flavored, que
-    GitHub.com y la mayoría de previews renderizan como cajas coloreadas: `> [!NOTE]` (información
-    complementaria), `> [!TIP]` (atajo o mejor práctica), `> [!IMPORTANT]` (paso que **no se puede
-    saltear**), `> [!WARNING]` (riesgo de pérdida de tiempo o datos), `> [!CAUTION]` (operación
-    **irreversible**: destroy, nuke, force-push).
+**Reglas que tenés que respetar:**
+
+- **Local primero, AWS después.** No avances al Tramo II sin el smoke del Capítulo 4 en verde.
+- **Corré todo desde la raíz del repo.** En Windows, exclusivamente desde **WSL Ubuntu** — no Git
+  Bash, no PowerShell.
+- **Si una verificación falla, parás y resolvés.** Cada bloque importante cierra con un comando o
+  tabla que valida el estado; seguir de largo hace que el error aparezca tres pasos después, sin
+  relación aparente.
+- **Antes de cualquier `task`, tenés que haber creado `tasks/`** — no está versionado.
+  `tasks/local.yml` se crea en [#4.6.2](#462-taskslocalyml-canónico-único); el resto (`infra`, `ecr`,
+  `batch`, `ops`, `lib/*.sh`) en [`02-produccion-aws.md` #4.1.3-4.1.7](02-produccion-aws.md). Sin esa
+  capa **ningún** comando `task` funciona, ni siquiera `task --list`.
+- **Re-ejecutar es seguro**: toda sección que produce archivos o recursos es idempotente. El callout
+  `🔄 Al re-ejecutar` aparece solo cuando hay un pitfall específico.
+
+<details>
+<summary>Cómo leer los avisos y qué significa "una sola receta de imagen" (opcional)</summary>
+
+`> **Nota** — …` aclara el porqué de una decisión. `> **Warning** — …` señala riesgo real (pérdida de
+datos, costo, operación irreversible). En transiciones críticas se usan callouts GitHub-flavored:
+`[!NOTE]` (complemento), `[!TIP]` (atajo), `[!IMPORTANT]` (paso que no se saltea), `[!WARNING]`
+(riesgo de tiempo o datos), `[!CAUTION]` (irreversible: destroy, nuke, force-push).
+
+**Una sola receta de imagen**: local y CI usan el mismo `Dockerfile`. Una reconstrucción no es
+necesariamente el mismo binario byte a byte (tags base y repos cambian). En producción se despliega
+la imagen construida por CI con tag SHA inmutable —idealmente por digest— y ese digest se registra
+en MLflow.
+
+</details>
 
 ---
 
 
 ## Capítulo 1 · Visión general
+
+> **En este Capítulo: LEER, ~10 min. No ejecutás nada.**
+> **Salís sabiendo** qué se entrena, qué corre dónde, y por qué local y prod comparten imagen.
 
 ### 1.1 Qué entrenamos
 
@@ -91,7 +98,7 @@ sistema entrena **XGBoost** y **LightGBM** con Optuna, evalúa con
 | Tracking server | MLflow container, Postgres en volumen | MLflow en ECS Fargate, RDS Postgres |
 | Artifacts store | S3 sandbox | S3 productivo + Model Registry |
 | Trigger | `task train` (manual) | GitHub Actions / Lambda dispatcher |
-| Imágenes | 5 (trainer, mlflow, reports, api, ui) build local | Las mismas 5, push a ECR (#4.4) |
+| Imágenes | 4 (trainer, mlflow, api, ui) build local | Las mismas 4, push a ECR (#4.4) |
 
 ### 1.3 Endpoints en producción
 
@@ -99,9 +106,12 @@ sistema entrena **XGBoost** y **LightGBM** con Optuna, evalúa con
 http://<ALB-DNS>/             MLflow UI (tracking + Model Registry)
 http://<ALB-DNS>/app/         UI React (dashboard gerencial de pronosticos)
 http://<ALB-DNS>/docs         API FastAPI — Swagger (POST /api/forecasts, GET /api/varieties/history)
-http://<ALB-DNS>/reports/     Dashboards HTML por variedad
-http://<ALB-DNS>/artifacts/   Artifacts crudos por run
 ```
+
+> Los dashboards HTML por variedad y los artifacts crudos **no tienen ruta
+> propia** (ADR-006): el reporte del campeón se ve en la UI (`/app/`, que lo pide
+> a `GET /api/varieties/{v}/dashboard`) y los artifacts se navegan desde la
+> MLflow UI del run.
 
 > Todo cuelga del **:80 de un solo ALB** ruteado por path (ver #3.12 para el
 > App stack API+UI, Capa 4.5). El DNS del ALB lo imprime `task infra:urls`.
@@ -126,7 +136,6 @@ Container del trainer
   │ 2. main.py: por variedad entrena XGB + LGB con Optuna
   │ 3. champion.select_champion()
   │ 4. log a MLflow (Postgres backend + S3 artifacts)
-  │ 5. sync_to_s3(artifacts/, reports/) a S3_ARTIFACTS_BUCKET
   ▼
 MLflow Model Registry: nueva versión con tag validation_status=pending
   │ workflow_dispatch training.yml (action=promote)
@@ -171,7 +180,7 @@ puede auditar end-to-end sin inspeccionar el código del trainer:
 
 | Artifact | Generador | Por qué |
 |---|---|---|
-| `model/MLmodel` + `model.pkl` | `mlflow.sklearn.log_model(model, "model", signature=..., input_example=...)` | El joblib del campeón persistido por MLflow (separado del `joblib` que sube `s3_sync`). |
+| `model/MLmodel` + `model.pkl` | `mlflow.sklearn.log_model(model, "model", signature=..., input_example=...)` | El joblib del campeón persistido por MLflow. |
 | **`signature`** | `mlflow.models.infer_signature(X_train, model.predict(X_train))` | Schema de input/output. Sin esto, el Registry no valida payloads en serving futuro. |
 | **`input_example`** | `X_train.head(5)` | Permite `mlflow models predict --input-path example.json` sin saber qué columnas espera el modelo. |
 | `requirements.txt` | `mlflow.utils.environment._mlflow_conda_env(...)` o equivalente | Snapshot de deps del run. Útil para reconstruir el entorno 6 meses después. |
@@ -205,8 +214,9 @@ NAT/GB, ALB LCU, snapshots, logs y métricas antes de aprobar presupuesto.
 
 ## Capítulo 2 · Decisiones fijas
 
-Las siguientes decisiones no se discuten dentro de esta guía. Cambiar
-alguna implica un ADR previo y reescritura de las secciones afectadas.
+> **En este Capítulo: CONSULTAR. No ejecutás nada y no discutís nada.** Estas decisiones están
+> tomadas: cambiar cualquiera exige un ADR previo y reescribir las secciones afectadas.
+> Volvé acá cuando te preguntes "¿por qué está así?".
 
 | Decisión | Elección | Por qué | Cambia a futuro |
 |---|---|---|---|
@@ -215,17 +225,17 @@ alguna implica un ADR previo y reescritura de las secciones afectadas.
 | Compute serving | ECS Fargate | Sin gestión de host, autoscale, integración nativa con ALB. | EC2 con AMI custom para aceleración. |
 | Backend MLflow | Postgres + S3 (artifacts) | Estándar industria; soporta concurrencia. | Filesystem sólo en dev. |
 | RDS | Postgres 15, `db.t4g.small`, single-AZ | ~$23/mes 24/7, ~$2.21 con el ciclo Mi+Ju (69h encendido); hostea MLflow + la base `forecasts` de la API. | Multi-AZ (hardening, futuro). |
-| Auto on/off de **servicios** | Scheduler EventBridge **Mi+Ju 08-16 PET** wake/sleep de RDS + Fargate (MLflow + Reports + API + UI); chequeo de Batch RUNNING antes de apagar. | UI 8 h/día, 2 días/semana. **Esto es scheduling de servicios, no de jobs de training** (ver fila "Trigger training"). El scheduler NO toca ALB ni NAT: esos los libera el `teardown` semanal, que es de donde sale el grueso del ahorro. | 24/7 si hay equipo distribuido. |
+| Auto on/off de **servicios** | Scheduler EventBridge **Mi+Ju 08-16 PET** wake/sleep de RDS + Fargate (MLflow + API + UI); chequeo de Batch RUNNING antes de apagar. | UI 8 h/día, 2 días/semana. **Esto es scheduling de servicios, no de jobs de training** (ver fila "Trigger training"). El scheduler NO toca ALB ni NAT: esos los libera el `teardown` semanal, que es de donde sale el grueso del ahorro. | 24/7 si hay equipo distribuido. |
 | Ciclo de vida semanal | `task rebuild` el miércoles, `task teardown` el jueves. **Nunca `task destroy`** para esto: vacía los buckets S3 donde viven modelos y reports. | El stack solo existe ~36h/semana; ALB+NAT dejan de facturar el resto. Es el 90% del ahorro vs el modelo anterior. | Dejarlo levantado si el uso pasa a ser diario. |
-| TLS / acceso público | El perfil económico original usa ALB HTTP; se clasifica como **laboratorio controlado**, no producción expuesta. | Un SG abierto a Internet no autentica ni cifra. La implementación mostrada tampoco activa basic auth. | HTTPS + autenticación son obligatorios antes de exponer MLflow, API, UI, reports o artifacts a Internet. |
+| TLS / acceso público | El perfil económico original usa ALB HTTP; se clasifica como **laboratorio controlado**, no producción expuesta. | Un SG abierto a Internet no autentica ni cifra. La implementación mostrada tampoco activa basic auth. | HTTPS + autenticación son obligatorios antes de exponer MLflow, API o UI a Internet. |
 | Egress privado | NAT GW single-AZ ($32/mes 24/7, ~$6.25 con el ciclo semanal) | Setup simple si tráfico <10 GB/mes. | VPC endpoints **solo por hardening, ya no por costo**: con el NAT a ~139h/mes los endpoints interface salen más caros (`02-produccion-aws.md` #9.4.1). |
 | Trigger training (de los **jobs**, no de los servicios) | (a) GHA `training.yml` workflow_dispatch (wake-train-sleep); (b) `aws lambda invoke ml-training-dispatcher`. **Sin cron de jobs**, sin S3 PutObject trigger — el scheduler de la fila anterior solo wake/sleep-ea servicios, nunca dispara entrenamientos. | Click desde GitHub UI eligiendo variedad. Training off-window wake-ea servicios y los apaga al terminar. | EventBridge cron diario de training / S3 trigger (Parte 7.5). |
 | Modelos entrenables | **XGBoost + LightGBM** sobre `KG/JR_H`, con `TransformedTargetRegressor` (`log1p` + cap-p99). Champion automático. | Lo que vive en `src/step_04_train/registry.py`. | Stacking (eliminado, no existe). |
 | Variedades válidas | **Dinámicas**: hojas del Excel `BD_HISTORICO_ACUMULADO.xlsx`. | Source of truth = el Excel. `list_varieties()` enumera `pd.ExcelFile(path).sheet_names`. La variable Terraform `varieties_allowed` es un allow-list defensivo del Lambda dispatcher, no la definición. | Agregar variedad = agregar hoja + `aws s3 cp` + opcional ampliar `varieties_allowed`. |
 | Auth CI/CD | OIDC (sin access keys de larga duración) | Auditable en CloudTrail, sin rotación manual, blast-radius limitado al repo. | Keys sólo en CI legacy. |
 | Promotion | Quality gate + comparación contra `@champion` + approval en GitHub Environments. El alias se reasigna solo después del approval. | Un MAPE menor no garantiza una mejora estable ni suficiente para negocio. | Auto-promote únicamente con política, observabilidad y rollback ensayado. |
-| Reproducibilidad | `SEED=42` propagado a `np.random`, `random.seed`, `xgb.random_state`, `lgb.seed` y `TPESampler(seed=...)`. `TimeSeriesSplit` no acepta `random_state`: sus cortes son deterministas por orden temporal. El seed se registra como tag. | Reduce variación, pero no promete igualdad bit a bit entre CPU, librerías o paralelismo distintos. | Digest de imagen fijado + tolerancias numéricas documentadas. |
-| Lineage del dataset | Tags `dataset_sha256` completo, `dataset_n_rows`, `dataset_s3_key` y `dataset_s3_version_id`. | El hash detecta cambios; key + VersionId permiten recuperar el objeto exacto. | DVC / lakeFS cuando haya varios productores o datasets grandes. |
+| Reproducibilidad | `SEED=42` propagado a `np.random`, `random.seed`, `xgb.random_state`, `lgb.seed` y `TPESampler(seed=...)`. `TimeSeriesSplit` no acepta `random_state`: sus cortes son deterministas por orden temporal. **El seed NO se registra como tag todavía** (`SEED` solo alimenta `RANDOM_STATE` en `config.py`): queda como deuda para el gate de promoción. | Reduce variación, pero no promete igualdad bit a bit entre CPU, librerías o paralelismo distintos. | Digest de imagen fijado + tolerancias numéricas documentadas. |
+| Lineage del dataset | **Hoy**: tags `dataset_sha256`, `dataset_path`, `dataset_n_rows`, `dataset_n_cols`. **Pendiente**: `dataset_s3_key` y `dataset_s3_version_id` (nadie los setea todavía). | El hash detecta cambios; key + VersionId permitirían recuperar el objeto exacto. | Cerrar el pendiente antes de un release productivo (#10.4); DVC / lakeFS si hay varios productores. |
 | Contrato del run MLflow | Cada run loggea **tags obligatorios** (`git_commit`, `git_dirty`, `dataset_sha256`, `dataset_n_rows`, `tuning`, `variety`) **+ signature** (`infer_signature(X, y_pred)`) **+ input_example** (`X.head(5)`) **+ requirements snapshot** (`pip freeze`). Verificado en #4.10 check #7. | Sin signature, el Registry no valida payloads en serving; sin tags el quality gate de Parte 7 audita una caja negra. | Custom evaluators de MLflow (`mlflow.evaluate`) si pasás a regresión multi-target. |
 | Code-quality gates | `ruff`, validación de Terraform, tests unitarios de contratos ML, integración Docker y smoke Batch. Mientras `tests/` no exista, CI debe bloquear releases productivos o declarar el despliegue experimental. | Un smoke confirma el camino feliz; no cubre leakage, selector, schemas, serialización ni errores de infraestructura. | `mypy`, SAST y cobertura guiada por riesgo. |
 | CVE policy | `trivy image ml-training:local --severity HIGH,CRITICAL`. **Tramo Local**: warn-only. **Tramo II** (push a ECR): bloqueante. SBOM generado con `docker sbom` en cada `task ecr:build`. | Imagen base `python:3.13.1-slim-bookworm` tiene CVEs conocidos; para clientes regulados (HIPAA, SOC2, banca) el SBOM es requisito formal. | `cosign` para signing + admission controller en ECR. |
@@ -235,10 +245,13 @@ alguna implica un ADR previo y reescritura de las secciones afectadas.
 
 ### 2.A Baseline de calidad MLOps
 
-Esta guía conserva AWS Batch, ECS Fargate, MLflow, Postgres, S3, Terraform,
-Task y GitHub Actions. Subir el nivel MLOps no requiere cambiar esas piezas;
-requiere definir contratos verificables y bloquear una promoción cuando no se
-cumplen.
+**Los 8 puntos de abajo son el gate para pasar al Tramo II.** Subir el nivel MLOps no requiere
+cambiar ninguna pieza del stack: requiere contratos verificables y bloquear la promoción cuando no
+se cumplen.
+
+> **El punto 2 hoy no se cumple**: no hay suite de contratos en el repo
+> ([ADR-008](adr/ADR-008-ci-sin-tests-todavia.md)). Avanzar igual es una decisión consciente de
+> riesgo, no un trámite cumplido.
 
 **Gate local mínimo antes del Tramo II**
 
@@ -256,9 +269,9 @@ cumplen.
 8. El reporte estadístico corresponde al mismo `dataset_sha256`; un JSON EDA de
    otro dataset se ignora y obliga a regenerarlo.
 
-**Métricas mínimas**
+**Métricas mínimas — no leas MAPE solo**
 
-MAPE puede mantenerse como métrica de negocio, pero no debe ser la única:
+MAPE sirve como métrica de negocio, pero mirala siempre acompañada de:
 
 - MAE o WAPE para evitar la inestabilidad de MAPE cuando el real se acerca a
   cero;
@@ -274,6 +287,13 @@ durante una promoción.
 ---
 
 ## Capítulo 3 · Prerrequisitos del host
+
+> **En este Capítulo: VERIFICAR e instalar lo que falte, ~20 min.**
+> **Cuatro cosas**: herramientas (#3.1), WSL si estás en Windows (#3.2), credenciales AWS (#3.3) y
+> las variables de sesión (#3.5).
+> **#3.4 (service quotas) es solo para el Tramo II** — salteala ahora.
+> **No sigas al Capítulo 4 con algo de acá fallando**: el error va a reaparecer tres pasos después
+> sin relación aparente.
 
 ### 3.1 Herramientas
 
@@ -386,31 +406,18 @@ aws service-quotas request-service-quota-increase \
 
 ### 3.5 Variables de sesión
 
-> [!TIP]
-> **Tramo I** (local con Docker) sólo *usa* `AWS_PROFILE` y
-> `AWS_DEFAULT_REGION` (los buckets sandbox los resuelve `tasks/local.yml`
-> internamente via `aws sts get-caller-identity`); `PROJECT`, `ACCOUNT_ID` y
-> `ACCOUNT_SUFFIX` recién hacen falta en **Tramo II** (los bloques `bash`
-> manuales de Partes 1-2 los referencian de tu shell). Igual podés
-> `source scripts/prod.env` desde el arranque: setea todo de una y las vars de
-> más quedan inertes hasta que las necesites.
-
-Setear **una vez por terminal nueva** (los `export` viven sólo en ese shell):
+**Corré esto en cada terminal nueva** (los `export` viven solo en ese shell):
 
 ```bash
 source scripts/prod.env
 ```
 
-Esto exporta `AWS_PROFILE` + region (Tramo I) y `PROJECT` / `ACCOUNT_ID` /
-`ACCOUNT_SUFFIX` (Tramo II), y **además deriva `DATA_BUCKET` / `ARTIFACTS_BUCKET`**
-(vía `ensure-env.sh`), de modo que cualquier snippet del runbook usa
-`"$DATA_BUCKET"` directo sin recomponer `"${PROJECT}-data-${ACCOUNT_SUFFIX}"`.
-`ACCOUNT_SUFFIX` se deriva dinámicamente de `aws sts get-caller-identity`, así que
-el archivo es portable entre cuentas; el único valor que quizá edites es
-`AWS_PROFILE` (default `default`).
+Exporta `AWS_PROFILE` + región (lo que usa el Tramo I), `PROJECT` / `ACCOUNT_ID` / `ACCOUNT_SUFFIX`
+(Tramo II) y deriva `DATA_BUCKET` / `ARTIFACTS_BUCKET` vía `ensure-env.sh` — por eso los snippets
+usan `"$DATA_BUCKET"` directo. `ACCOUNT_SUFFIX` sale de `aws sts get-caller-identity`, así que el
+archivo es portable entre cuentas; **lo único que quizá edites es `AWS_PROFILE`** (default `default`).
 
-El repo ya trae los dos archivos (`prod.env` sourcea a `ensure-env.sh`); si
-necesitás recrearlos:
+**Los dos archivos ya están en el repo.** Los bloques de abajo son para recrearlos si hiciera falta:
 
 > 📂 **Pegar este bloque en**: `scripts/prod.env`
 
@@ -439,20 +446,14 @@ source "$(dirname "${BASH_SOURCE[0]}")/ensure-env.sh"
 export DATA_BUCKET ARTIFACTS_BUCKET
 ```
 
-**(Opcional)** En vez de sourcear `prod.env` podés exportar estas variables a
-mano; si lo hacés, corré también `source scripts/ensure-env.sh` para derivar
-`DATA_BUCKET` / `ARTIFACTS_BUCKET`.
+> **No borres `AWS_REGION` pensando que `AWS_DEFAULT_REGION` alcanza.** El CLI y el SDK aceptan las
+> dos, pero el backend `s3` de Terraform necesita una de ellas explícita: `infra:_init` inyecta
+> `region=${AWS_REGION}` por `-backend-config` y, si está vacía, el init falla con `Missing region
+> value`. **Tampoco corras `terraform init` a mano**: usá siempre `task infra:plan`/`apply`/
+> `validate`, que disparan `_init` como dependencia.
 
-> **Por qué exportar `AWS_REGION` además de `AWS_DEFAULT_REGION`** — el AWS
-> CLI y el SDK Python aceptan ambas, pero el backend `s3` de Terraform sólo
-> reconoce `AWS_REGION` o `AWS_DEFAULT_REGION` cuando no hay un `region` en
-> `~/.aws/config`. La task `infra:_init` (única invocación canónica de
-> `terraform init -reconfigure` en este proyecto — definida en
-> `tasks/infra.yml`) inyecta `region=${AWS_REGION}` por `-backend-config`;
-> si solo exportás `AWS_DEFAULT_REGION` el flag se expande a `region=` y
-> el init falla con `Missing region value`. Exportar las dos elimina el
-> footgun. **No correr `terraform init` a mano** — usar siempre `task
-> infra:plan`/`apply`/`validate`, que disparan `_init` como dep.
+*(Si preferís exportar las variables a mano en vez de sourcear `prod.env`, corré igual
+`source scripts/ensure-env.sh` para derivar los buckets.)*
 
 | Variable | Valor | Tramo | Usada para |
 |---|---|---|---|
@@ -477,32 +478,25 @@ mano; si lo hacés, corré también `source scripts/ensure-env.sh` para derivar
 
 ## Capítulo 4 · Entorno local desde cero
 
-> **Objetivo del capítulo** — Tomar un repo con sólo el código fuente
-> (`src/`, `main.py`, `scripts/`, `requirements.txt`) y montar a su
-> alrededor toda la maquinaria de Docker, Compose, Task y `.env` necesaria
-> para correr un smoke training de ~1 minuto contra MLflow y S3 sandbox.
-> Al final del capítulo tenés un loop de desarrollo cerrado en tu laptop,
-> sin haber tocado un solo recurso de AWS más allá de dos buckets S3.
+> **En este Capítulo: ESCRIBIR archivos y EJECUTAR, 1-2 h la primera vez.**
+> **Construís** `.dockerignore` → `Dockerfile` → servicios `docker/` + compose → `Taskfile.yml` →
+> `.env` → buckets sandbox, y cerrás con un smoke de ~1 min (#4.9) y 7 checks (#4.10).
+> **No tocás AWS** más allá de dos buckets S3.
+> **Salís con** el loop de desarrollo cerrado en tu laptop y el gate para el Tramo II.
 
 ### 4.1 Punto de partida
 
-Antes de empezar, confirmá que el repo tiene los cuatro artefactos
-mínimos sobre los que vamos a construir el resto. Todo lo demás
-(Dockerfile, compose, Taskfile, `.env`) se genera en este capítulo:
+**Confirmá que existen los cuatro artefactos** sobre los que se construye todo lo demás. Si falta
+alguno, **parate acá**: vienen del repo y esta guía no los reconstruye.
 
 ```bash
 ls -1 src main.py requirements.txt scripts/prepare_data.py
 ```
 
-Si alguno falta, parate acá: ese material viene del repo y la guía no
-intenta reconstruirlo.
-
 ### 4.2 Layout objetivo
 
-Para anclar mentalmente lo que sigue, este es el árbol que vas a tener al
-cerrar el capítulo. En **negrita conceptual** lo que se construye aquí
-(todo lo que aparece con un `(#4.x)` al costado); el resto es código
-preexistente del repo o material que llega recién en Tramo II.
+Este es el árbol al cerrar el capítulo. Lo que lleva `(#4.x)` al costado **lo creás vos acá**; el
+resto ya existe o llega en el Tramo II.
 
 ```
 ml_training/
@@ -516,12 +510,8 @@ ml_training/
 ├── .dockerignore                 (#4.3)       qué NO va al build
 ├── docker/
 │   ├── mlflow/Dockerfile         (#4.5.1)     MLflow + psycopg2 + boto3
-│   ├── nginx-reports.conf        (#4.5.2)     nginx static (Tramo I local)
-│   └── reports/                  (Tramo II)   imagen ECS reports (S3-sync + nginx)
-│       ├── Dockerfile                          nginx:1.27 (Debian) + AWS CLI v2 + dumb-init
-│       ├── nginx.conf                          config para servir /reports y /artifacts
-│       └── entrypoint.sh                       aws s3 sync inicial + nginx -g daemon off
-├── docker-compose.yml            (#4.5.3)     postgres + mlflow + reports + trainer
+│   └── postgres/initdb/          (#4.5.3)     crea la DB `forecasts` al primer boot
+├── docker-compose.yml            (#4.5.2)     postgres + mlflow(+init) + api + ui + trainer
 ├── docker-compose.override.yml.example  template para apuntar el trainer local a MLflow prod
 ├── Taskfile.yml                  (#4.6)       SOLO tasks locales (el Tramo II le suma capas en #4.1.8)
 ├── tasks/local.yml               (#4.6.2)     helper para buckets sandbox
@@ -568,12 +558,12 @@ mlruns/
 notebooks/
 
 # ── Subproyectos que NO entran al contexto raiz (trainer/api) ─────────────
-# La UI buildea con su propio contexto (ui-react/), e infra/ es solo Terraform.
-# La API SI necesita api/ + src/ (no excluir), pero no ui-react/ ni infra/.
-# Excluir la UI importa: node_modules/ + dist/ son ~190 MB que se enviarian al
-# daemon en cada build de trainer/api.
+# La UI buildea con su propio contexto (ui-react/). La API SI necesita api/ +
+# src/ (no excluir), pero no ui-react/. Excluirla importa: node_modules/ + dist/
+# son ~190 MB que se enviarian al daemon en cada build de trainer/api.
+# La infra Terraform vive solo en docs/02-produccion-aws.md (single source of
+# truth, no hay carpeta `infra/` en este repo).
 ui-react/
-infra/
 
 # ── Cache Python ─────────────────────────────────────────────────────────
 __pycache__/
@@ -608,12 +598,10 @@ Taskfile.yml
 Taskfile.*.yml
 docker-compose.yml
 docker-compose.*.yml
-# Excluye el contenido de docker/ (mlflow/, nginx-reports.conf: solo host/compose)
-# salvo docker/reports/, cuyo Dockerfile hace COPY de nginx.conf + entrypoint.sh
-# desde el build context. Glob `docker/*` + re-inclusion: el padre docker/ queda
-# "caminable", requisito para que BuildKit pueda re-incluir el subdirectorio.
+# Excluye el contenido de docker/ (mlflow/, postgres/: solo host/compose; sus
+# Dockerfiles se construyen con el contexto del repo pero no los necesita la
+# imagen del trainer/api).
 docker/*
-!docker/reports
 Dockerfile
 .dockerignore
 
@@ -676,6 +664,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends build-essential \
     && rm -rf /var/lib/apt/lists/*
 
@@ -711,6 +700,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     APP_HOME=/app
 
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends libgomp1 ca-certificates tini git \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 1001 mluser \
@@ -766,26 +756,31 @@ docker images ml-training:local
 > **Auditoría de CVEs** — la base `python:3.13.1-slim-bookworm` y las deps
 > (`xgboost`, `lightgbm`, `psycopg2-binary`, `pandas`) heredan CVEs. Tramo
 > Local: warn-only/opcional, `trivy image ml-training:local --severity HIGH,CRITICAL --ignore-unfixed`.
-> Tramo II (push a ECR): scan-on-push del ECR + `trivy` en CI (`task ecr:scan`
-> pendiente). No la corras aún: la imagen todavía no existe.
+> Tramo II (push a ECR): scan-on-push del ECR + `trivy` en CI. **No existe una `task ecr:scan`**:
+> `tasks/ecr.yml` trae `build`, `build-all`, `list` y `login`. No corras trivy todavía: la imagen no existe.
 
 ### 4.5 Servicios `docker/` y `docker-compose.yml`
 
-El stack local se compone de **seis servicios**: `postgres` y `mlflow` corren
-en background como tracking backend; `reports` es un nginx estático que expone
-los HTML y joblibs; `api` (FastAPI) sirve los modelos y persiste pronósticos, y
-`ui-react` (React servido por nginx) los consume; `trainer` es one-shot — vive
-lo que dura un entrenamiento, invocado por `task train`. La tabla es el mapa rápido; las
-subsecciones siguientes entran al detalle de cada componente `docker/`.
+El stack local se compone de **seis servicios**: `postgres` y `mlflow` corren en background como
+tracking backend; `mlflow-init` es un one-shot que reconcilia el Registry apenas MLflow queda
+healthy; `api` (FastAPI) sirve los modelos y persiste pronósticos, y `ui-react` (React servido por
+nginx) los consume; `trainer` es one-shot — vive lo que dura un entrenamiento.
 
 | Servicio | Imagen | Rol | Puerto host |
 |---|---|---|---|
 | `postgres` | `postgres:15-alpine` | Backend store de MLflow (metadata, Registry) + base `forecasts` | — (interno) |
 | `mlflow` | Build de `docker/mlflow/Dockerfile` | Tracking server v3.12 + UI | `127.0.0.1:5000` |
-| `reports` | `nginx:1.27-alpine` | Sirve `./reports/` y `./artifacts/` del host | `127.0.0.1:8080` |
+| `mlflow-init` | La misma de `mlflow` | One-shot: corre `scripts/mlflow_reconcile.py` y termina. La `api` espera su `service_completed_successfully` | — |
 | `api` | Build de `api/Dockerfile` (contexto raíz) | FastAPI: sirve modelos + persiste pronósticos | `127.0.0.1:8000` |
 | `ui-react` | Build de `ui-react/Dockerfile` | React 19 + Vite servido por nginx, que además proxya `/api/*` a la API | `127.0.0.1:3000` |
-| `trainer` | Build del `Dockerfile` raíz | One-shot `main.py` con args | — |
+| `trainer` | Build del `Dockerfile` raíz | One-shot `main.py` con args. Corre con `user: ${HOST_UID}:${HOST_GID}` para no dejar archivos de root en los bind-mounts | — |
+
+> **No hay servicio que sirva `reports/`** (había un nginx en `:8080`; se retiró
+> el 2026-08-11, ver [ADR-006](adr/ADR-006-ruteo-alb-por-prefijos.md)). El
+> trainer sigue escribiendo los HTML/Excel en `reports/` y `artifacts/` del
+> host, pero se consultan por tres vías que ya existían: la UI ("Reporte por
+> variedad"), los artifacts del run en MLflow (`winner_dashboard/`,
+> `residuals/`, `eda/`) y `file://` sobre `reports/index.html`.
 
 #### 4.5.1 `docker/mlflow/Dockerfile`
 
@@ -809,36 +804,9 @@ LABEL org.opencontainers.image.title="mlflow-with-pg-s3" \
       org.opencontainers.image.base.name="ghcr.io/mlflow/mlflow:v3.12.0"
 ```
 
-#### 4.5.2 `docker/nginx-reports.conf`
+#### 4.5.2 `docker-compose.yml`
 
-Convierte un nginx vanilla en servidor de archivos estáticos para `reports/` y
-`artifacts/` del host. Dos detalles: `autoindex on` deja navegables los
-directorios (sin él, `/reports/` tira 403); y `Content-Disposition: attachment`
-sobre `.joblib`/`.xlsx`/`.json` fuerza descarga en vez de render inline.
-
-```nginx
-server {
-    listen 80;
-    server_name _;
-    root /usr/share/nginx/html;
-
-    autoindex on;
-    autoindex_exact_size off;
-    autoindex_localtime on;
-
-    location / {
-        try_files $uri $uri/ =404;
-    }
-
-    location ~ \.(joblib|xlsx|json)$ {
-        add_header Content-Disposition 'attachment';
-    }
-}
-```
-
-#### 4.5.3 `docker-compose.yml`
-
-Seis servicios (`postgres`, `mlflow`, `reports`, `api`, `ui`, `trainer`),
+Cinco servicios (`postgres`, `mlflow`, `api`, `ui`, `trainer`),
 con decisiones de robustez que viven como comentarios in-line en el YAML:
 logging con rotación, healthchecks reales (no nominales), `--allowed-hosts`
 más artifacts en modo proxy (`--artifacts-destination --serve-artifacts`)
@@ -884,14 +852,17 @@ services:
       AWS_PROFILE: ${AWS_PROFILE:-default}
       AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mlflow}
+      S3_MLFLOW_BUCKET: ${S3_MLFLOW_BUCKET:-}
     volumes:
       - ~/.aws:/aws:ro
     command: >
-      sh -c "mlflow server
+      sh -c "test -n \"$${S3_MLFLOW_BUCKET}\" ||
+      { echo 'ERROR: falta S3_MLFLOW_BUCKET en .env. Corre: task setup' >&2; exit 1; };
+      mlflow server
       --host 0.0.0.0 --port 5000
       --allowed-hosts mlflow,mlflow:*,localhost,localhost:*,127.0.0.1,127.0.0.1:*
       --backend-store-uri postgresql://mlflow:$${POSTGRES_PASSWORD}@postgres:5432/mlflow
-      --artifacts-destination s3://${S3_MLFLOW_BUCKET:?Set S3_MLFLOW_BUCKET in .env}/artifacts
+      --artifacts-destination s3://$${S3_MLFLOW_BUCKET}/artifacts
       --serve-artifacts"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:5000/health',timeout=3).status==200 else 1)"]
@@ -903,15 +874,26 @@ services:
       - "127.0.0.1:5000:5000"
     logging: *default-logging
 
-  reports:
-    image: nginx:1.27-alpine
-    restart: unless-stopped
+  mlflow-init:
+    build:
+      context: .
+      dockerfile: docker/mlflow/Dockerfile
+    restart: "no"
+    depends_on:
+      mlflow: { condition: service_healthy }
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      S3_MLFLOW_BUCKET: ${S3_MLFLOW_BUCKET:-}
+      MODEL_REGISTRY_PREFIX: ${MODEL_REGISTRY_PREFIX:-rnd-forest-}
+      MLFLOW_EXPERIMENT_PREFIX: ${MLFLOW_EXPERIMENT_PREFIX:-}
+      AWS_SHARED_CREDENTIALS_FILE: /aws/credentials
+      AWS_CONFIG_FILE: /aws/config
+      AWS_PROFILE: ${AWS_PROFILE:-default}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
     volumes:
-      - ./reports:/usr/share/nginx/html/reports:ro
-      - ./artifacts:/usr/share/nginx/html/artifacts:ro
-      - ./docker/nginx-reports.conf:/etc/nginx/conf.d/default.conf:ro
-    ports:
-      - "127.0.0.1:8080:80"
+      - ~/.aws:/aws:ro
+      - ./scripts:/scripts:ro
+    entrypoint: ["python", "/scripts/mlflow_reconcile.py"]
     logging: *default-logging
 
   api:
@@ -923,13 +905,21 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       mlflow:   { condition: service_healthy }
+      mlflow-init: { condition: service_completed_successfully }
     environment:
       DATABASE_URL: postgresql://mlflow:${POSTGRES_PASSWORD:-mlflow}@postgres:5432/forecasts
       MLFLOW_TRACKING_URI: http://mlflow:5000
       MLFLOW_PRELOAD_MODELS: ${MLFLOW_PRELOAD_MODELS:-false}
+      MLFLOW_HTTP_REQUEST_TIMEOUT: ${MLFLOW_HTTP_REQUEST_TIMEOUT:-900}
       EXPERIMENT_PREFIX: ${MODEL_REGISTRY_PREFIX:-rnd-forest-}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
       LOG_LEVEL: ${LOG_LEVEL:-info}
+      AWS_SHARED_CREDENTIALS_FILE: /aws/credentials
+      AWS_CONFIG_FILE: /aws/config
+      AWS_PROFILE: ${AWS_PROFILE:-default}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+    volumes:
+      - ~/.aws:/aws:ro
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
@@ -940,8 +930,7 @@ services:
       start_period: 40s
     logging: *default-logging
 
-  # UI React (nginx sirve el bundle y proxya /api/* al FastAPI).
-  # Unica UI del stack desde 2026-08-07: reemplaza al dashboard Streamlit.
+  # nginx sirve el bundle y proxya /api/* al FastAPI. Unica UI desde 2026-08-07.
   ui-react:
     build:
       context: ui-react
@@ -953,9 +942,8 @@ services:
     environment:
       API_URL: ${UI_API_URL:-http://api:8000}
     ports:
-      # Default 127.0.0.1 (misma politica que el resto del stack). En WSL2 con
-      # networkingMode=mirrored, Windows NO alcanza el loopback de WSL: para
-      # abrirlo desde el navegador de Windows, UI_REACT_BIND=0.0.0.0 en .env.
+      # En WSL2 con networkingMode=mirrored Windows no alcanza el loopback de WSL:
+      # para abrirlo desde el navegador de Windows, UI_REACT_BIND=0.0.0.0 en .env.
       - "${UI_REACT_BIND:-127.0.0.1}:3000:80"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost/healthz"]
@@ -967,17 +955,21 @@ services:
 
   trainer:
     build: .
+    # Escribe en bind-mounts del host: el uid 1001 de la imagen falla si el host
+    # usa otro (1000 en Linux/WSL). El Taskfile exporta HOST_UID/HOST_GID; el
+    # default 1001 sirve a quien corra `docker compose` a pelo. No aplica en Batch.
+    user: "${HOST_UID:-1001}:${HOST_GID:-1001}"
     depends_on:
       mlflow: { condition: service_healthy }
     environment:
       MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
+      MLFLOW_HTTP_REQUEST_TIMEOUT: ${MLFLOW_HTTP_REQUEST_TIMEOUT:-900}
+      MLFLOW_HTTP_REQUEST_MAX_RETRIES: ${MLFLOW_HTTP_REQUEST_MAX_RETRIES:-2}
       AWS_SHARED_CREDENTIALS_FILE: /aws/credentials
       AWS_CONFIG_FILE: /aws/config
       AWS_PROFILE: ${AWS_PROFILE:-default}
       AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
-      S3_ARTIFACTS_BUCKET: ${S3_ARTIFACTS_BUCKET:?Set S3_ARTIFACTS_BUCKET in .env}
-      S3_ARTIFACTS_PREFIX: artifacts
-      S3_REPORTS_PREFIX: reports
+      S3_ARTIFACTS_BUCKET: ${S3_ARTIFACTS_BUCKET:-}
       S3_DATA_BUCKET: ${S3_DATA_BUCKET:-}
       S3_DATA_KEY: ${S3_DATA_KEY:-BD_HISTORICO_ACUMULADO.xlsx}
     volumes:
@@ -1004,9 +996,9 @@ volumes:
 
 > *Para verificar / re-ejecutar esta sección, ver #4.A.*
 
-#### 4.5.4 `docker/postgres/initdb/01-create-forecasts.sql`
+#### 4.5.3 `docker/postgres/initdb/01-create-forecasts.sql`
 
-El servicio `postgres` (4.5.3) monta `./docker/postgres/initdb` en
+El servicio `postgres` (4.5.2) monta `./docker/postgres/initdb` en
 `/docker-entrypoint-initdb.d`. La imagen oficial de Postgres corre los scripts
 de ese directorio **una sola vez**, al inicializar el volumen `pg-data`. Este
 crea la base `forecasts` (de la API) junto a `mlflow`, idempotente. En
@@ -1049,11 +1041,13 @@ ECS en este archivo.
 > |---|---|---|
 > | 0 · repo | `setup`, `build`, `up`, `data:split`, `eda`, `train`, `status`, `urls`, `down`, `lint`, `mlflow:reconcile` | committeado — corre recién clonado |
 > | 1 · buckets sandbox | `includes: local:` + `tasks/local.yml` | #4.6.2 |
-> | 2 · AWS | `includes:` de `infra:`/`ecr:`/`batch:`/`ops:`, sus `tasks/*.yml` + `tasks/lib/*.sh`, los atajos high-level (`deploy`, `wake`, `sleep`, `teardown`, `destroy`, `nuke`) y la task `data:upload` | [`02-produccion-aws.md` #4.1.3-4.1.8](02-produccion-aws.md) |
+> | 2 · AWS | un namespace por sección: `infra:` (#4.1.3), `ecr:` (#4.1.4), `batch:` (#4.1.5), `ops:` (#4.1.6), sus `tasks/lib/*.sh` (#4.1.7), y al final los atajos high-level + `data:upload` + el menú (#4.1.8) | [`02-produccion-aws.md` #4.1.3-4.1.8](02-produccion-aws.md) |
 >
-> Cada capa trae **su propio** bloque `includes:` y dice qué tasks de la capa
-> anterior reemplaza (`status`, `default`). Nunca al revés: no hay que borrar
-> nada del Taskfile local para empezar el Tramo II.
+> La capa 2 **crece sección a sección**: cada `tasks/*.yml` que pegás agrega solo
+> su entrada en `includes:` y las vars que ese namespace consume. **No se borra
+> nada** del Taskfile local — los dos atajos de prod que chocarían con una clave
+> local van namespaced (`prod:status`, `prod:urls`). Lo único que se expande es
+> `default`, que suma las secciones AWS al menú.
 
 > ⚠ Declarar un `include` cuyo `tasks/X.yml` no está en disco rompe **todo**
 > `task` — ni siquiera `task --list` corre (`open ./tasks/X.yml: no such
@@ -1142,7 +1136,7 @@ tasks:
 
           ── VER COMO VA ──────────────────────────────────────────────────────────
             task status   que servicio corre + URLs + como leer los logs
-            task urls     solo las URLs (UI, API, MLflow, reports)
+            task urls     solo las URLs (UI, API, MLflow)
             task --list   catalogo completo de tareas
 
         EOF
@@ -1214,14 +1208,14 @@ tasks:
     cmds:
       - task: _ensure_dirs
       - docker compose build trainer api ui-react
-      - docker compose up -d postgres mlflow reports api ui-react
+      - docker compose up -d postgres mlflow api ui-react
       - task: _print_urls
 
   up:
-    desc: "Levanta el stack local completo (db + mlflow + reports + api + ui-react) sin rebuild"
+    desc: "Levanta el stack local completo (db + mlflow + api + ui-react) sin rebuild"
     cmds:
       - task: _ensure_dirs
-      - docker compose up -d postgres mlflow reports api ui-react
+      - docker compose up -d postgres mlflow api ui-react
       - task: _print_urls
 
   mlflow:reconcile:
@@ -1312,7 +1306,7 @@ tasks:
         EOF
 
   urls:
-    desc: "Imprime las URLs locales (UI, API, MLflow, reports)"
+    desc: "Imprime las URLs locales (UI, API, MLflow)"
     silent: true
     cmds:
       - task: _print_urls
@@ -1321,7 +1315,7 @@ tasks:
     internal: true
     cmds:
       - task: _ensure_dirs
-      - docker compose up -d postgres mlflow reports
+      - docker compose up -d postgres mlflow
       - task: _print_urls
 
   _ensure_dirs:
@@ -1343,10 +1337,11 @@ tasks:
            API (Swagger)              http://localhost:8000/docs
            MLflow runs                http://localhost:5000
            MLflow Model Registry      http://localhost:5000/#/models
-           Reports (campeon HTML)     http://localhost:8080/reports/
-           Artifacts                  http://localhost:8080/artifacts/
            S3 backend                 s3://${S3_MLFLOW_BUCKET}/
         ────────────────────────────────────────────────────────────────────
+         Reportes: el campeon se ve en la UI (Reporte por variedad) y los
+         HTML quedan en ./reports/ (abri reports/index.html con el navegador)
+         y como artifacts del run en MLflow.
          Nota: en local NO hay :80 (eso es el ALB de produccion). Cada
          servicio expone su propio puerto. Entrena con: task train VARIETIES=POP TUNING=smoke
         ════════════════════════════════════════════════════════════════════
@@ -1605,23 +1600,24 @@ echo "  $name  OK (versioning + AES256 + no public)"
 ### 4.7 `.env.example` y `.env`
 
 > [!NOTE]
-> Este `.env.example` es **self-contained para Tramo I**. Las **únicas
-> variables obligatorias** son `S3_MLFLOW_BUCKET` y `S3_ARTIFACTS_BUCKET` (los
-> buckets sandbox de #4.8, que `task setup` crea y escribe por vos); el resto tiene
-> defaults sanos en `config.py` / `docker-compose.yml`, y las líneas comentadas
-> son overrides opcionales.
+> **La única variable que rompe el arranque si falta es `S3_MLFLOW_BUCKET`.** El resto tiene
+> defaults sanos en `config.py` / `docker-compose.yml`, y las líneas comentadas del `.env.example`
+> son overrides opcionales. `S3_ARTIFACTS_BUCKET` solo lo lee `scripts/mlflow_reconcile.py` como
+> fallback: en la práctica se completan las dos con el mismo bucket sandbox (#4.8), que `task setup`
+> crea y escribe por vos.
 >
-> En Tramo II se reusa **tal cual**: misma imagen y código, sólo cambia el
-> contenido — buckets sandbox → productivos (Terraform) y `MLFLOW_TRACKING_URI`
-> → ALB en vez de `mlflow:5000`.
+> En Tramo II se reusa **tal cual**: misma imagen y código, solo cambia el contenido — buckets
+> sandbox → productivos y `MLFLOW_TRACKING_URI` → ALB en vez de `mlflow:5000`.
 
-El `docker-compose.yml` valida en parse-time que `S3_MLFLOW_BUCKET` y
-`S3_ARTIFACTS_BUCKET` estén seteadas (la sintaxis `${VAR:?mensaje}`
-aborta con un error explícito si la variable está vacía o ausente).
-Todas las demás variables del compose tienen defaults sensatos via
-`${VAR:-default}` y no hace falta declararlas.
+**Dónde falla si te la olvidás**: no es en el parse del compose, es al arrancar. El `command` del
+servicio `mlflow` abre con un `test -n "$S3_MLFLOW_BUCKET"` y, si está vacía, muere con
+`ERROR: falta S3_MLFLOW_BUCKET en .env. Corre: task setup` — el mismo mensaje que verás en el
+troubleshooting de #4.12.
 
-#### 4.7.1 Crear `.env.example`
+#### 4.7.1 `.env.example` — ya está en el repo
+
+**No lo escribas: ya existe**, con todas las variables documentadas in-line. Estas son las cuatro
+que importan en Tramo I; las demás están comentadas con su porqué:
 
 ```bash
 AWS_PROFILE=default
@@ -1700,8 +1696,10 @@ aws s3api get-bucket-versioning --bucket "ml-training-artifacts-${SUFFIX}"
 > **Los dos buckets quedan vacíos — es lo esperado.** `ensure-buckets` solo los
 > **crea**, no sube datos:
 >
-> - `{project}-artifacts-<suffix>` lo puebla el trainer al final de `task train`
->   ([scripts/s3_sync.py](../scripts/s3_sync.py)) y el server MLflow durante el run.
+> - `{project}-artifacts-<suffix>` lo puebla el server MLflow durante el run
+>   (es su `--artifacts-destination`: todo va a `artifacts/<exp>/<run>/artifacts/`).
+>   El trainer ya no sube nada por su cuenta — ver la enmienda de
+>   [ADR-003](adr/ADR-003-s3-real-sin-localstack.md).
 > - `{project}-data-<suffix>` queda **vacío** todo Tramo I (la data se lee del
 >   bind-mount `./data → /app/data`); solo se puebla si validás el contrato
 >   `s3_hydrate` antes de Batch (procedimiento con `aws s3 cp`, ver #4.13). En
@@ -1711,17 +1709,13 @@ aws s3api get-bucket-versioning --bucket "ml-training-artifacts-${SUFFIX}"
 
 ### 4.9 Primera ejecución
 
-> [!TIP]
-> Este es el **smoke test del Tramo I** y el mismo camino que imprime `task` sin
-> argumentos. `task setup` deja hecho el setup de una sola vez (`.env` de #4.7 +
-> bucket de #4.8); sin eso, `task build` aborta **antes** de arrancar MLflow con
-> `falta S3_MLFLOW_BUCKET en .env`. Si los comandos de abajo terminan sin error,
-> tenés infra local sana y un loop de desarrollo cerrado en tu laptop. La
-> secuencia es estricta — cada paso asume el éxito del anterior. **El EDA va
-> antes del `train` intencionalmente**: es el gate de calidad de datos — si
-> muestra PSI alto, VIF explotado o BP/DW fuera de rango, entrenar es regalar CPU
-> a un modelo que el quality gate de Parte 7 va a rechazar igual. Si algo rompe:
-> #4.10 valida el resultado (7 checks) y #4.12 enumera fallos comunes con fixes.
+> [!IMPORTANT]
+> **Corré los 5 comandos en este orden. Cada uno asume que el anterior salió bien.**
+> `task setup` es de una sola vez (crea el `.env` de #4.7 y el bucket de #4.8); sin él, `task build`
+> aborta con `falta S3_MLFLOW_BUCKET en .env`.
+> **No saltees el `eda`**: es el gate de calidad de datos. Si muestra PSI alto, VIF explotado o
+> BP/DW fuera de rango, entrenar es regalar CPU a un modelo que el gate de la Parte 7 va a rechazar.
+> **Si algo rompe**: #4.10 valida el resultado (7 checks) y #4.12 lista los fallos comunes.
 
 ```bash
 task setup                              # una sola vez: requisitos + .env + bucket S3
@@ -1741,12 +1735,11 @@ Al terminar, la UI en <http://localhost:3000> ya muestra el resultado.
 
 ### 4.10 Verificación post-smoke (7 checks)
 
-Exit code 0 es **necesario pero no suficiente**: hay caminos donde el proceso
-termina limpio pero los artifacts no llegan a S3, MLflow registra el run sin
-params, o nginx no expone los reports. Los cinco primeros checks cubren cada
-componente del stack (MLflow, Postgres, S3, nginx, agregado); los dos últimos
-validan el **contrato del run MLflow** (Cap 1.5: joblib usable + tags
-obligatorios):
+**Corré los 7 checks aunque el train haya dado exit 0.** Exit 0 es necesario pero no suficiente: hay
+caminos donde el proceso termina limpio pero los artifacts no llegan a S3, el run queda sin params o
+el reporte del campeón nunca se sube. Los 5 primeros cubren cada componente (MLflow, Postgres, S3
+joblib, S3 reporte, agregado); los 2 últimos validan el contrato del run (Cap 1.5: joblib usable +
+tags obligatorios).
 
 ```bash
 curl -s -o /dev/null -w "%{http_code}\n" http://localhost:5000/health
@@ -1759,7 +1752,8 @@ SUFFIX=$(bash scripts/aws-suffix.sh)
 aws s3 ls "s3://ml-training-artifacts-${SUFFIX}/artifacts/" --recursive \
   | grep -E "final_pipeline_POP_.*\.joblib$"
 
-curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/reports/
+aws s3 ls "s3://ml-training-artifacts-${SUFFIX}/" --recursive \
+  | grep -E "winner_dashboard/Winner_POP_.*\.html$"
 
 cat artifacts/run_summary_AGGREGATE.json | jq '.champions'
 
@@ -1781,7 +1775,7 @@ WITH last_run AS (
 ),
 need AS (
   SELECT unnest(ARRAY['git_commit','git_dirty','dataset_sha256','dataset_n_rows',
-                      'dataset_s3_version_id','seed','tuning','variety']) AS k
+                      'tuning','variety']) AS k
 ),
 have AS (SELECT key AS k FROM tags WHERE run_uuid IN (SELECT run_uuid FROM last_run))
 SELECT n.k AS missing FROM need n LEFT JOIN have h USING(k) WHERE h.k IS NULL;
@@ -1793,22 +1787,23 @@ SELECT n.k AS missing FROM need n LEFT JOIN have h USING(k) WHERE h.k IS NULL;
 > imagen actual (cambiaron `requirements.txt`). Re-correr `task build`
 > y reintentar.
 >
-> **Si el check #7 lista filas**, falta tagear en el código. El
-> trainer (`src/orchestration/single_run.py` o similar) debe llamar
-> `mlflow.set_tags({...})` al inicio del run con los 8 keys
-> enumerados. Sin estos tags, `task ops:promote` aborta —
-> documentado en Parte 7.
+> **Si el check #7 lista filas**, falta tagear en el código: los seis los pone
+> `set_initial_run_tags` (`src/orchestration/_run_mlflow_logging.py`) + `collect_run_tags`
+> (`src/diagnostics/run_metadata.py`).
+>
+> **Tres tags que el gate de promoción pide y hoy NO existen**: `seed`, `dataset_s3_key` y
+> `dataset_s3_version_id`. No los busques en este check — nadie los setea todavía. Son deuda
+> conocida para la Parte 7 (`task ops:promote`) y el lineage de la Parte 10.
 
-Si los siete checks dan verde, **el setup local está validado**. El Tramo II no
-tiene urgencia: el stand-up de AWS toma 2–3 horas y no aporta nada hasta que el
-código del trainer esté donde lo querés. Iterá local lo que necesites antes de subir.
+**Con los siete en verde, el setup local está validado y podés pasar al Tramo II.** Pero no hay
+apuro: el stand-up de AWS toma 2-3 horas y no aporta nada hasta que el código del trainer esté donde
+lo querés. **Iterá local todo lo que necesites antes de subir.**
 
 ### 4.11 Workflow día a día
 
-Con la imagen ya cacheada, el ciclo cotidiano son unos pocos comandos: disparás
-entrenamientos con perfiles cada vez más exigentes a medida que confiás en los
-cambios, y apagás todo al final del día (los datos persisten en el volumen de
-Postgres y en S3, así que el `down` es seguro).
+Este es el ciclo cotidiano con la imagen ya cacheada. Subí de perfil (`dev` → `prod`) a medida que
+confiás en los cambios, y apagá al final del día: **`task down` es seguro**, los datos persisten en
+el volumen de Postgres y en S3.
 
 ```bash
 task train VARIETIES=POP TUNING=dev
@@ -1834,9 +1829,9 @@ task down
 
 ### 4.12 Troubleshooting local
 
-La tabla cataloga los quince fallos más frecuentes al construir el entorno por
-primera vez: **síntoma observable** (el mensaje exacto), causa raíz y fix mínimo.
-Si tu error no encaja literal, leelo igual — la mayoría son variantes de estos.
+**Buscá tu mensaje de error en la primera columna.** Son los 15 fallos más frecuentes al montar el
+entorno. Si el tuyo no encaja literal, leelos igual: la mayoría de los errores son variantes de
+estos.
 
 | Síntoma | Causa probable | Fix |
 |---|---|---|
@@ -1845,12 +1840,12 @@ Si tu error no encaja literal, leelo igual — la mayoría son variantes de esto
 | `NoSuchBucket` al arrancar mlflow | Buckets en `.env` no existen | `task setup` (o `task local:ensure-buckets` si ya pegaste #4.6.2) |
 | `Host header ... not allowed` | Cliente pega contra un host fuera del `--allowed-hosts` | Usar `mlflow:5000` o `localhost:5000`; o editar el `command:` del compose |
 | Trainer muere con `OOMKilled` (exit 137) | `mem_limit: 8g` insuficiente | `TRAINER_MEM=16g` en `.env`, después `task down && task build` |
-| `Port 5000/8080 already allocated` | Otro proceso usa esos puertos | `lsof -i :5000` (o `:8080`), matar o cambiar `ports:` |
+| `Port 5000/3000/8000 already allocated` | Otro proceso usa esos puertos | `lsof -i :5000` (o `:3000`, `:8000`), matar o cambiar `ports:` |
 | `task train` no encuentra `DB-HISTORICA.xlsx` | Saltaste `task data:split` | Correr `task data:split` primero |
 | `git_commit=unknown` en MLflow tag | El container no monta `.git/` (excluido por `.dockerignore`) | OK en dev local; `task train` ya inyecta `GIT_SHA` via `-e` |
 | Postgres healthcheck en `starting` para siempre | Imagen corrupta o disco lleno | `docker compose down -v` (DESTRUCTIVO: borra volumen Postgres), `docker system prune`, reintentar |
 | `Connection refused: mlflow:5000` desde trainer | Red Docker rota | `task down && task build`; si persiste, `docker network prune` |
-| `nginx 403 Forbidden` en `/reports/` | `reports/` vacío o sin permisos | Correr al menos un `task train`; revisar `ls -la reports/` |
+| UI: "Sin reporte disponible" | La variedad no tiene modelo registrado, o el run no subió `winner_dashboard/` | Correr un `task train` que **registre** (smoke no registra, invariante #2); revisar los artifacts del run en MLflow |
 | `task train TUNING=prod` se cuelga | `PARALLEL` alto + `TRAINER_CPUS` bajo → oversubscription | Bajar `PARALLEL` o subir `TRAINER_CPUS` |
 | `Stage 'builder' failed: target stage not found` o build mucho más lento que lo esperado | BuildKit no habilitado: la directiva `# syntax=docker/dockerfile:1.7` se ignora | `export DOCKER_BUILDKIT=1` en la shell, o instalar Docker Buildx (`docker buildx version`) |
 | MLflow UI muestra "No runs" después de un `task train` exitoso | `MLFLOW_EXPERIMENT_PREFIX` seteado y la UI filtra por el prefix antiguo | Limpiar la barra de búsqueda en la UI o quitar `MLFLOW_EXPERIMENT_PREFIX` del `.env` |
@@ -1867,23 +1862,20 @@ acá con una línea de cross-ref.
 |---|---|---|---|
 | **4.3** `.dockerignore` | `docker build --progress=plain --no-cache -t ml-training:dryrun . 2>&1 \| head -5` → `transferring context: ...kB` | Transfer >10 MB = `.dockerignore` no se aplicó (path o sintaxis); archivo debe estar en raíz junto al `Dockerfile` | `chore(docker): add .dockerignore` |
 | **4.4** `Dockerfile` | `docker build -t ml-training:local . && docker images ml-training:local` → SIZE ~1.2 GB | Stage 1 falla compilando wheels: falta `build-essential` o `# syntax=docker/dockerfile:1.7` (sin eso cache mount se ignora) | `feat(docker): Dockerfile multi-stage del trainer` |
-| **4.5.3** `docker-compose.yml` | `docker compose config` parsea sin errores y lista 6 servicios | CRLF en WSL rompe el YAML (`mapping values are not allowed here`); `dos2unix docker-compose.yml docker/*.conf docker/mlflow/Dockerfile` | `feat(docker): compose con mlflow + postgres + reports + trainer` |
+| **4.5.2** `docker-compose.yml` | `docker compose config` parsea sin errores y lista 6 servicios | CRLF en WSL rompe el YAML (`mapping values are not allowed here`); `dos2unix docker-compose.yml docker/mlflow/Dockerfile` | `feat(docker): compose con mlflow + postgres + api + ui + trainer` |
 | **4.6.2** `tasks/local.yml` | `task --list` muestra las públicas del root + `local:ensure-buckets` + `local:bucket-name` | Indentación con TABS rompe Task (`failed to read taskfile`); `expand -t 2` para reemplazar tabs | `feat(taskfile): tasks locales + namespace local:` |
 | **4.7** `.env.example` y `.env` | `cp .env.example .env && grep -c "^[A-Z]" .env` ≥ 5 (vars activas, no comentadas) | Placeholder `XXXXXX` en `S3_*_BUCKET` rompe `task build` con `falta S3_MLFLOW_BUCKET en .env`; completar tras #4.8 — o correr `task setup`, que hace ambas cosas | `chore(env): .env.example template` |
 | **4.8** Buckets S3 sandbox | `aws s3 ls \| grep ml-training` lista el bucket `-artifacts-` con el `ACCOUNT_SUFFIX` de #3.5 (más el `-data-` si corriste `local:ensure-buckets`) | `aws sts get-caller-identity` sin credenciales → `SUFFIX` vacío → nombre inválido; re-correr #3.3 antes (`task setup` aborta con ese mensaje antes de crear nada) | N/A (op AWS, no genera archivos) |
-| **4.9** Primera ejecución | Los 7 checks de #4.10 (`/health` 200, runs en Postgres, joblib en S3, nginx 200, `run_summary_AGGREGATE.json`, joblib predice, tags del run) | `task build` colgado en `waiting for mlflow healthcheck` >2 min → `docker logs ml_training-mlflow-1`: `NoSuchBucket` o `Unable to locate credentials` | `chore(smoke): primer entrenamiento local OK` |
+| **4.9** Primera ejecución | Los 7 checks de #4.10 (`/health` 200, runs en Postgres, joblib en S3, reporte del campeón en S3, `run_summary_AGGREGATE.json`, joblib predice, tags del run) | `task build` colgado en `waiting for mlflow healthcheck` >2 min → `docker logs ml_training-mlflow-1`: `NoSuchBucket` o `Unable to locate credentials` | `chore(smoke): primer entrenamiento local OK` |
 
 **Tiempos esperados**: #4.3 instantáneo · #4.4 ~5 min (1ª vez) / ~20s con
 cache · #4.8 ~30s · #4.9 5-10 min (1ª vez) / 1-2 min con cache.
 
 ### 4.13 Próximo paso: Tramo II
 
-Con el smoke local en verde, el **código del trainer está validado**:
-toma datos reales, entrena ambos algoritmos, elige campeón por la
-métrica compuesta, persiste artifacts en S3 y registra el run en
-MLflow. El Tramo II no reescribe nada de eso — promueve el **mismo
-binario** a AWS Batch, sustituyendo sólo la infraestructura que lo
-rodea. La promoción se hace en cuatro pasos:
+**Con el smoke en verde, seguí en [`02-produccion-aws.md`](02-produccion-aws.md).** El Tramo II no
+reescribe nada del trainer: promueve el **mismo binario** a AWS Batch cambiando solo la
+infraestructura alrededor. Son cuatro pasos:
 
 1. **Bootstrap del backend Terraform** (Parte 2) — operación irreversible
    que se ejecuta UNA sola vez por cuenta AWS.
@@ -1894,26 +1886,17 @@ rodea. La promoción se hace en cuatro pasos:
 4. **Smoke test en Batch** — equivalente productivo de `task train
    TUNING=smoke`, invocado con `task batch:smoke`.
 
-> **Antes de empujar a ECR, audita CVEs HIGH/CRITICAL de la imagen
-> local con `trivy image ml-training:local --severity HIGH,CRITICAL
-> --ignore-unfixed`** (en local es warn-only — solo te muestra la
-> superficie). CI debe construir una sola imagen candidata, escanearla y
-> desplegar exactamente su tag SHA o digest; no debe reconstruirla después del
-> gate. Conocer las vulnerabilidades acá te evita el push fallido en Tramo II Parte
-> 4, donde el scan-on-push del ECR puede bloquear el deploy.
+> **Antes de empujar a ECR, escaneá la imagen local**:
+> `trivy image ml-training:local --severity HIGH,CRITICAL --ignore-unfixed`. Acá es warn-only, pero
+> en el Tramo II el scan-on-push del ECR puede bloquearte el deploy — mejor enterarte ahora.
 
-Lo que **no cambia** entre tu laptop y AWS — la garantía central del
-diseño "una sola imagen":
+**Lo único que cambia entre tu laptop y AWS es de dónde salen las variables de entorno** (del `.env`
+en local, de la job definition en Batch). El `Dockerfile` y el contexto son los mismos.
 
-- El `Dockerfile` y el contexto son los mismos. La igualdad del artefacto se
-  garantiza únicamente si se promueve el mismo digest; dos builds separados no
-  son necesariamente bit a bit iguales.
-- El código (`main.py`, `src/`) se configura enteramente por variables
-  de entorno; sólo cambia el origen de esas variables (en local salen
-  del `.env`, en Batch de la job definition).
-- El resultado debe ser reproducible dentro de tolerancias documentadas: misma
-  data versionada, digest de imagen, seed y recursos comparables. No se promete
-  un `.joblib` byte a byte idéntico entre hosts.
+> Dos matices honestos: la igualdad del artefacto solo está garantizada si promovés **el mismo
+> digest** (dos builds separados no son bit a bit iguales), y la reproducibilidad del resultado es
+> dentro de tolerancias documentadas —misma data versionada, mismo digest, mismo seed, recursos
+> comparables—, no un `.joblib` idéntico byte a byte entre hosts.
 
 Lo que **sí cambia**, y es el alcance entero del Tramo II:
 
@@ -1956,12 +1939,12 @@ Lo que **sí cambia**, y es el alcance entero del Tramo II:
 > Si el run termina OK, el contrato `s3_hydrate` está validado:
 > en Tramo II #4.2 sólo cambian los nombres de bucket (sandbox →
 > productivos por SUFFIX), no la lógica del trainer. Para volver al
-> modo bind-mount comentá las dos líneas de `.env`. Ver #4.5.3
+> modo bind-mount comentá las dos líneas de `.env`. Ver #4.5.2
 > (docker-compose) y #4.7.1 (.env).
 
 > **Nota — el modo híbrido.** Entrenar **desde tu laptop** loggeando contra el
 > **MLflow productivo** (reproducir un run que regresionó, o validar features con
 > trazabilidad de prod sin gastar Batch). Configuración en
-> `docker-compose.override.yml.example` — ver también el callout de #4.5.3.
+> `docker-compose.override.yml.example` — ver también el callout de #4.5.2.
 
 ---

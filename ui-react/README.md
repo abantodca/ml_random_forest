@@ -1,12 +1,13 @@
 # UI React — RND Forest
 
-**Única UI del stack desde 2026-08-07**: es la que levantan `task build` / `task up`
-y la que se despliega en ECS. Nació como port del dashboard Streamlit (`ui/`),
-que se retiró en ese mismo cambio; consume la misma API FastAPI, con los mismos
-endpoints, y replica pantalla por pantalla la UX anterior.
+> **Antes de escribir código acá, leé los [invariantes](#invariantes-a-respetar) del final.** El #1
+> (endpoints solo en `src/client/endpoints.ts`) es el que más se rompe.
+> **Para validar tus cambios**: `npm run typecheck && npm run lint && npm run build` — el build de
+> Docker corre `tsc -b`, así que un error de tipos rompe la imagen.
 
-> Las referencias a `ui/app/…` que quedan más abajo son **históricas** — describen
-> de dónde vino cada pieza. Ese directorio ya no existe en el repo.
+**Única UI del stack desde 2026-08-07**: la que levantan `task build` / `task up` y la que se
+despliega en ECS. Es el port del dashboard Streamlit (`ui/`), retirado en ese mismo cambio.
+**Las referencias a `ui/app/…` de más abajo son históricas**: ese directorio ya no existe.
 
 ## Stack
 
@@ -20,7 +21,7 @@ endpoints, y replica pantalla por pantalla la UX anterior.
 | Excel | **ExcelJS** (carga diferida) | leer uploads, generar plantillas y el `.xlsx` de datos reales |
 | Rutas | **React Router v7** | conserva los `url_path` de `st.Page` |
 
-### Sobre Redux
+### Sobre Redux — no lo agregues
 
 El pedido mencionaba Zustand *y* Redux. Está implementado con **Zustand**
 únicamente: TanStack Query ya posee todo el estado de servidor (caché,
@@ -71,15 +72,13 @@ Widgets equivalentes: `st.data_editor` → `components/ui/EditableGrid.tsx`
 
 ## Conexión con la API (sin CORS)
 
-El navegador **siempre** pega a `/api/*` del mismo origen; quien reenvía al
-FastAPI es:
+**Nunca pongas una URL absoluta de la API en el front.** El navegador siempre pega a `/api/*` del
+mismo origen y el reenvío al FastAPI lo hace el proxy del dev-server de Vite (`DEV_API_URL`) en
+desarrollo, o nginx (`API_URL`, `nginx/default.conf.template`) en el contenedor. Por eso
+**tampoco hace falta tocar `CORS_ORIGINS`** de la API.
 
-- en desarrollo, el proxy del dev-server de Vite (`DEV_API_URL`);
-- en el contenedor, nginx (`API_URL`, ver `nginx/default.conf.template`).
-
-Por eso **no hace falta tocar `CORS_ORIGINS` de la API** ni ningún endpoint.
-`docker-entrypoint.sh` reescribe el proxy y `config.js` en cada arranque, así
-que cambiar `API_URL` o los timeouts no requiere reconstruir la imagen.
+`docker-entrypoint.sh` reescribe el proxy y `config.js` en cada arranque: cambiar `API_URL` o los
+timeouts **no** requiere reconstruir la imagen.
 
 ## Comandos
 
@@ -108,6 +107,8 @@ Ver `.env.example`. En el contenedor las lee `docker-entrypoint.sh`:
 `API_PROXY_READ_TIMEOUT`, `MAX_UPLOAD_SIZE`.
 
 ## Invariantes a respetar
+
+**Los 6 son bloqueantes en review.**
 
 1. **Los endpoints son contrato**: viven solo en `src/client/endpoints.ts` y son
    el espejo de la superficie de la API (`api/app/routers/`). No inventar rutas

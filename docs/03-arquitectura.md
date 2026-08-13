@@ -1,23 +1,18 @@
 # Arquitectura — ml_training
 
-Vista **visual** (C4 + secuencia + despliegue) del sistema end-to-end. Es la capa
-de diagramas que complementa, sin duplicar, las fuentes autoritativas:
+> **Este documento es para MIRAR, no para ejecutar.** Son los diagramas (C4 + secuencia +
+> despliegue) del sistema end-to-end.
+> **Lo único que tenés que respetar** está en [#7 — Invariantes](#7-invariantes-que-la-arquitectura-debe-preservar)
+> y [#9 — Gotchas](#9-los-gotchas-que-te-van-a-morder). Si vas a tocar código, leé esas dos secciones.
 
-- **`../README.md`** — diseño ML a fondo: features, champion, nested-CV, anti-overfitting,
-  convenciones MLflow (secciones "Mapa de la arquitectura" y "Flujo del pipeline").
-- **[`01-local.md`](01-local.md)** y **[`02-produccion-aws.md`](02-produccion-aws.md)** — los runbooks local y AWS.
-- **[`adr/`](adr/)** — las decisiones ratificadas (ADR-001..009), con su contexto y sus consecuencias.
-- **`../CLAUDE.md`** — invariantes no-obvios (leer antes de tocar código).
-
-> Los diagramas son Mermaid: GitHub los renderiza nativo. En local, cualquier
-> previsualizador de Markdown con Mermaid (VS Code + extensión) los muestra.
+**Si buscás otra cosa**: el diseño ML a fondo está en [`../README.md`](../README.md); los pasos para
+levantar el sistema, en [`01-local.md`](01-local.md) y [`02-produccion-aws.md`](02-produccion-aws.md);
+el porqué de cada decisión, en [`adr/`](adr/).
 
 > [!IMPORTANT]
-> La topología se mantiene: AWS Batch entrena; ECS Fargate sirve MLflow, API,
-> UI y reports; RDS guarda metadata; S3 guarda datos y artifacts. El perfil
-> económico con ALB público por HTTP se considera laboratorio. Para producción
-> expuesta son obligatorios HTTPS, autenticación, pruebas y los controles de la
-> Parte 10 de [`02-produccion-aws.md`](02-produccion-aws.md).
+> **Lo que ves acá es un laboratorio controlado, no producción expuesta.** El ALB es público por
+> HTTP. Antes de abrirlo a Internet son obligatorios HTTPS, autenticación, pruebas y los controles
+> de la Parte 10 de [`02-produccion-aws.md`](02-produccion-aws.md).
 
 ---
 
@@ -79,13 +74,11 @@ graph TB
         mlflowSrv["MLflow server<br/>--serve-artifacts"]
         pg[("Postgres<br/>mlflow + forecasts DB")]
         s3[("S3<br/>artifacts/ reports/ data/")]
-        nginx["nginx<br/>reports estáticos :8080"]
     end
 
     src -.COPY build-time.-> trainer
     src -.COPY build-time.-> api
-    trainer -->|log_model + sync| mlflowSrv
-    trainer -->|HTML/Excel| nginx
+    trainer -->|log_model + HTML/Excel| mlflowSrv
     trainer --> s3
     api -->|MLflow API + artifacts proxy| mlflowSrv
     api -->|forecasts| pg
@@ -104,7 +97,10 @@ graph TB
 | UI (React) | `:3000` | dashboard de gestión (nginx + proxy `/api/*`) | — |
 | MLflow | `:5000` | tracking + registry (backend **siempre** PG+S3, ADR-001/003) | [ADR-001](adr/ADR-001-mlflow-backend-postgres-s3.md) |
 | Postgres | interno | DB de MLflow **+** DB `forecasts` (separadas, invariante #7) | — |
-| nginx reports | `:8080` | HTML/Excel estáticos del dashboard | — |
+
+> **Los reportes HTML/Excel no tienen servicio propio** (ADR-006): se ven en la UI
+> (`GET /api/varieties/{v}/dashboard`, que baja el artifact de MLflow) o en el
+> `winner_dashboard/` del run. En disco quedan en `reports/` — `file://`.
 
 > **Ruteo en prod:** la API se enruta por prefijos específicos
 > (`/api/health*`, `/api/forecasts*`, …), **nunca** `/api/*` genérico — MLflow
@@ -186,7 +182,6 @@ sequenceDiagram
     participant CV as nested-CV (step_04)
     participant CH as select_champion (step_05)
     participant ML as MLflow (PG+S3)
-    participant N as nginx reports
     participant CI as GitHub Actions gate
 
     Op->>T: task train VARIETIES=POP TUNING=prod
@@ -199,7 +194,7 @@ sequenceDiagram
     T->>CH: gate gap → OOF MAPE → wall time
     CH-->>T: campeón de la variedad
     T->>ML: register rnd-forest-POP + validation_status=pending
-    T->>N: Winner_POP_*.html + index.html
+    T->>ML: Winner_POP_*.html como artifact (winner_dashboard/)
     T->>ML: sync artifacts/ + reports/ a S3
     CI->>ML: valida lineage + métricas vs @champion
     CI->>CI: approval environment production
@@ -241,16 +236,16 @@ sequenceDiagram
 ```mermaid
 graph TB
     subgraph compose["docker compose · una red"]
-        pg[(postgres)] --- mlflow --- reports
+        pg[(postgres)] --- mlflow
         mlflow --- api --- ui
         trainer
     end
-    dev["👤 dev"] -->|:3000 :8000 :5000 :8080| compose
+    dev["👤 dev"] -->|:3000 :8000 :5000| compose
 ```
 
-`postgres + mlflow + reports + api + ui-react` levantan como bloque; el trainer corre
-on-demand. URLs: UI `:3000`, API `:8000/docs`, MLflow `:5000`, reports `:8080`.
-**No hay `:80` local** (eso es el ALB de prod).
+`postgres + mlflow + api + ui-react` levantan como bloque; el trainer corre
+on-demand. URLs: UI `:3000`, API `:8000/docs`, MLflow `:5000`.
+**No hay `:80` local** (eso es el ALB de prod) **ni servidor de reports** (ADR-006).
 
 ### AWS (Terraform · `infra/modules/`)
 
@@ -258,13 +253,13 @@ on-demand. URLs: UI `:3000`, API `:8000/docs`, MLflow `:5000`, reports `:8080`.
 graph TB
     alb["ALB<br/>ruteo por path-prefix"]
     subgraph ecs["ECS"]
-        apis["api"] & uis["ui"] & mlflows["mlflow"] & reportss["reports (sync S3)"]
+        apis["api"] & uis["ui"] & mlflows["mlflow"]
     end
     batch["AWS Batch<br/>trainer job"]
     rds[("RDS Postgres")]
     s3[("S3")]
-    ecr["ECR ×5"]
-    alb --> apis & uis & mlflows & reportss
+    ecr["ECR ×4"]
+    alb --> apis & uis & mlflows
     mlflows --> rds & s3
     apis --> rds
     batch -->|HTTP interno · Cloud Map| mlflows
@@ -282,11 +277,10 @@ graph TB
 - El artifact store de MLflow se consume por proxy. `/artifacts/*` no se
   publica como directorio navegable.
 
-Módulos Terraform: `network · storage · mlflow · api · ui · reports · batch ·
-scheduler · lambdas · monitoring · cicd · _shared`. El módulo **`cicd` es
-opcional**: `enable_cicd=false` (default) levanta todo el stack **sin** depender
-del bootstrap OIDC (`task infra:bootstrap-oidc`); se activa después con
-`enable_cicd=true`. Detalle CI/CD en `[`02-produccion-aws.md` #3.11](02-produccion-aws.md#parte-3--modulos-terraform)`.
+Módulos Terraform (11 + `_shared`, que solo lleva los trust policies JSON): `network · storage ·
+mlflow · api · ui · batch · scheduler · lambdas · monitoring · cicd · consumer-iam`. Los dos últimos
+son **opcionales**: con `enable_cicd=false` (default) el stack completo levanta sin depender del
+bootstrap OIDC. Detalle en [`02-produccion-aws.md` #3.11](02-produccion-aws.md#parte-3--modulos-terraform).
 
 **Modelo de costo (sin cambiar la topología).** El stack opera **miércoles y
 jueves, 08:00-16:00 PET** (`workdays_cron = "WED,THU"`) y se destruye entre
@@ -305,7 +299,7 @@ orden de impacto:
   semanal** (la pausa jueves→miércoles roza el auto-arranque del RDS a los 7
   días). Libera ALB+NAT por default → piso ~$4/mes; con `RELEASE_NET=false`
   mantiene la red para wake instantáneo → piso ~$50/mes.
-- **Fargate Spot** en `reports` + `ui` (stateless, ~70% más baratos); MLflow y
+- **Fargate Spot** en `ui` (stateless, ~70% más barato); MLflow y
   API quedan on-demand a propósito (MLflow es crítico durante runs largos).
 - **RDS** `db.t4g.small` (no `micro`): hostea MLflow + `forecasts`, con
   `deletion_protection` por default (las tareas de teardown lo levantan vía AWS
@@ -358,8 +352,8 @@ los artifacts, por eso no es el modo para apagar y volver.
 
 ## 7. Invariantes que la arquitectura DEBE preservar
 
-Resumen accionable; el detalle vive en `../CLAUDE.md` (#1–#10) y el rationale
-completo, en los [ADR](adr/).
+**Romper cualquiera de estas 10 rompe el sistema de forma no obvia.** Si tu cambio toca alguna,
+necesitás un ADR antes. Detalle en `../CLAUDE.md` (#1–#10); rationale completo en los [ADR](adr/).
 
 | # | Invariante | Por qué | ADR |
 |---|---|---|---|
@@ -371,15 +365,15 @@ completo, en los [ADR](adr/).
 | 6 | Lags y preprocessing se ajustan dentro del Pipeline | evita leakage entre folds | [007](adr/ADR-007-lags-dentro-del-pipeline.md) |
 | 7 | MLflow backend siempre PG + artifacts proxy S3 | un solo camino local/prod; clientes sin acceso directo al store MLflow | [001](adr/ADR-001-mlflow-backend-postgres-s3.md) · [003](adr/ADR-003-s3-real-sin-localstack.md) |
 | 8 | Batch habla con MLflow por Cloud Map, nunca con Postgres | mantiene la frontera del tracking server y least privilege | — |
-| 9 | Todo run registra commit, digest, seed y dataset key/VersionId/SHA | reproducibilidad y lineage recuperable | — |
+| 9 | Todo run registra commit, dirty, `dataset_sha256` y filas. **`seed`, `dataset_s3_key` y `dataset_s3_version_id` son deuda**: nadie los taggea aún | reproducibilidad y lineage recuperable | — |
 | 10 | Serving registra la versión cargada e invalida cache al mover `@champion` | promoción efectiva y observable | — |
 
 ---
 
 ## 8. Qué NO usa (y por qué)
 
-Las ausencias son decisiones, y a esta escala pesan más que las presencias. Cada
-descarte con su **punto de cruce**: la condición concreta que lo volvería correcto.
+**No agregues ninguna de estas piezas sin que se cumpla su "punto de cruce"** — la condición
+concreta que la volvería correcta. Las ausencias son decisiones tomadas, no olvidos.
 
 | No se usa | Qué costaría | Por qué no, hoy | Punto de cruce |
 |---|---|---|---|
@@ -389,11 +383,12 @@ descarte con su **punto de cruce**: la condición concreta que lo volvería corr
 | **Kubernetes / EKS** | ~$73/mes solo el control plane | ECS Fargate cubre 4 servicios stateless sin plano de control que mantener | Cuando el equipo ya opere EKS para otra cosa |
 | **Multi-AZ en RDS** | ~2× el costo del RDS | El RPO real lo da el backup del ciclo teardown/rebuild ([ADR-009](adr/ADR-009-rds-secret-fuera-del-modulo.md)). Una caída de AZ cuesta un rebuild, no datos | Cuando la API pase a ser crítica de negocio en horario continuo |
 | **Airflow / MWAA** | otro plano de control | No hay DAGs: existe un job parametrizado con un único flujo | Cuando aparezcan dependencias, backfills y múltiples pipelines/equipos |
-| **Otro framework de testing** | complejidad adicional | `pytest` cubre unitarios, contratos e integración actuales | Cuando una necesidad concreta justifique otra herramienta |
+| **Suite de tests en el repo** | mantenimiento continuo | Se retiró junto con `pytest` el 2026-08-07 por decisión del owner ([ADR-008](adr/ADR-008-ci-sin-tests-todavia.md)); hoy la validación es lint + smoke | Cuando se declare un release productivo: el checklist de la Parte 10 la exige |
 
 ## 9. Los gotchas que te van a morder
 
-Cosas que ya fallaron o que fallan de forma que el mensaje de error no explica.
+**Leé esta tabla antes de tocar el código**: son fallas reales cuyo mensaje de error no señala la
+causa.
 
 | # | Gotcha | Síntoma | Solución |
 |---|---|---|---|
@@ -413,6 +408,9 @@ Cosas que ya fallaron o que fallan de forma que el mensaje de error no explica.
 | 14 | Desplegar `latest` o reconstruir después del gate | no se sabe qué bits están corriendo | tag SHA/digest único y registrado en MLflow |
 | 15 | Mover `@champion` sin invalidar cache | API sigue sirviendo la versión anterior | cache versionada + redeploy/prediction smoke |
 | 16 | ALB HTTP público sin auth | tracking, reportes o datos quedan expuestos | completar Parte 10 antes de Internet |
+| 17 | `--allowed-hosts` sin `localhost` ni `10.*` | la task **nunca queda healthy**: `timeout waiting for steady state` | Pasar el flag reemplaza los defaults de MLflow; los dos health checks (container y ALB) mandan esos hosts ([#3.5.2.e](02-produccion-aws.md)) |
+| 18 | `vars.MLFLOW_ALB_DNS` sin refrescar tras un `rebuild` | el training por CI le habla a un ALB que ya no existe | La var gana sobre `terraform output`; `deploy`/`wake` la republican con `ops:publish-alb-var` ([#6.2](02-produccion-aws.md)) |
+| 19 | Esperar el aviso de job caído de la alarma CloudWatch | AWS Batch no publica métricas de job: la alarma nunca dispara | El canal real es EventBridge → lambda notifier |
 
 ---
 
