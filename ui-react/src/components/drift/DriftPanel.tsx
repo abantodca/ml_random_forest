@@ -36,7 +36,7 @@ const FEATURE_COLUMNS: ReadonlyArray<Column<DriftPerFeature>> = [
   {
     key: 'z',
     header: 'Desvíos',
-    render: (f) => (f.zScore === null ? '—' : `${fmtSigned(f.zScore)}σ`),
+    render: (f) => (f.zScore === null ? '—' : `${fmtSigned(f.zScore)}`),
     numeric: true,
   },
   {
@@ -63,7 +63,7 @@ function formatBaselineRange(feature: DriftPerFeature): string {
 function alertReason(feature: DriftPerFeature): string {
   if (feature.isUnseenCategory) return 'categoría nunca vista en el entrenamiento';
   if (feature.zScore !== null && Math.abs(feature.zScore) >= Z_OK) {
-    return `${fmtSigned(feature.zScore)}σ respecto del rango habitual`;
+    return `distancia reportada ${fmtSigned(feature.zScore)} respecto del rango habitual`;
   }
   if (feature.baselineFreq !== null && feature.baselineFreq < 0.01) {
     return `sólo ${fmtPct(feature.baselineFreq * 100)} del histórico`;
@@ -142,11 +142,8 @@ function BaselineComparison({ features }: { features: readonly DriftPerFeature[]
     <div className="mt-3 card card-pad">
       <Plot figure={figure} ariaLabel="Distribución histórica de cada variable con el valor enviado" className="" />
       <FigureNote>
-        La caja cubre el rango intercuartílico del histórico de entrenamiento y los bigotes van del
-        percentil 5 al 95; el rombo es el valor enviado. Todo está en{' '}
-        <strong>desvíos respecto de la mediana medidos en IQR</strong>, para poder comparar
-        variables de escalas distintas en un mismo eje. La caja se dibuja simétrica porque el
-        backend expone el IQR, no los cuartiles por separado.
+        Se muestran mediana y percentiles 5/95 observados, en unidades IQR respecto de la mediana.
+        Los extremos ausentes no se dibujan. El rombo representa la entrada; no es una medida de confianza predictiva.
       </FigureNote>
     </div>
   );

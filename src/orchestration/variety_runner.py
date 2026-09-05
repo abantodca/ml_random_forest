@@ -30,13 +30,12 @@ from src.config import (
     REPORTS_DIR,
 )
 from src.orchestration.cleanup import cleanup_residual_reports, cleanup_state
-from src.orchestration.quality_gate import apply_quality_gate
+from src.orchestration.quality_gate import apply_quality_gate, select_quality_champion
 from src.orchestration.single_run import train_model
 from src.step_01_load.data_loader import load_business_columns, load_data
 from src.step_05_evaluate.champion import (
     ModelResult,
     champion_summary,
-    select_champion,
 )
 from src.step_05_evaluate.html.winner_dashboard import render_winner_dashboard
 from src.step_06_track.business_export import export_business_excel
@@ -88,8 +87,8 @@ def train_variety(
     winner_report_path: str | None = None
     winner_excel_path: str | None = None
     if results:
-        champion = select_champion(results)
-        champion_decision = champion_summary(results, champion)
+        champion, eligible_models = select_quality_champion(results, variety, logger)
+        champion_decision = champion_summary(results, champion, eligible_models=eligible_models)
         walkover = bool(failures)
         if walkover:
             champion_decision["walkover"] = True
@@ -111,9 +110,13 @@ def train_variety(
         logger.info(f"[{variety}] Decision: {champion_decision.get('justification', '')}")
 
         args_register = apply_quality_gate(champion, args, variety, logger)
+        if walkover:
+            args_register = False
+            logger.warning(
+                f"[{variety}] Registro BLOQUEADO: faltaron backends de la "
+                "competencia; un walkover no aporta evidencia comparativa válida."
+            )
         emit_mape_metric(variety=variety, mape_value=champion.oof_mape)
-
-        _delete_loser_runs(results, champion, variety, logger)
 
         try:
             X_full, _, business_full = _load_variety_inputs(variety)
@@ -153,6 +156,11 @@ def train_variety(
             winner_report_path=winner_report_path,
             winner_excel_path=winner_excel_path,
         )
+
+        from src.config import DELETE_LOSER_RUNS
+
+        if DELETE_LOSER_RUNS:
+            _delete_loser_runs(results, champion, variety, logger)
 
         if args_register:
             registered_name = _register_champion(
@@ -281,7 +289,7 @@ def _render_winner_and_cleanup(
             run_label=run_label,
         )
         logger.info(f"[{variety}] Winner dashboard: {winner_path}")
-        keep = [winner_path]
+        keep: list[str | Path] = [winner_path]
         if winner_excel_path:
             keep.append(winner_excel_path)
         deleted = cleanup_residual_reports(variety=variety, keep=keep)
@@ -428,13 +436,13 @@ def _export_winner_excel(
         return None
 
     bv = champion.business_validation
+    if champion.oof_y_true is None or champion.oof_y_pred is None or bv is None:
+        logger.warning(f"[{variety}] sin datos OOF/business para Excel del campeon")
+        return None
     oof = {
         "y_true": champion.oof_y_true,
         "y_pred": champion.oof_y_pred,
     }
-    if oof["y_true"] is None or oof["y_pred"] is None or bv is None:
-        logger.warning(f"[{variety}] sin datos OOF/business para Excel del campeon")
-        return None
 
     try:
         final_pipeline = joblib.load(champion.pipeline_path)
@@ -486,73 +494,83 @@ def _tag_champion(
     """
     try:
         client = mlflow.tracking.MlflowClient()
-
-        client.set_tag(champion.mlflow_run_id, "is_champion", "true")
-        client.set_tag(
-            champion.mlflow_run_id,
-            "champion_composite_score",
-            f"{champion.composite_score:.6f}",
-        )
-        client.set_tag(
-            champion.mlflow_run_id,
-            "champion_abs_gap",
-            f"{champion.abs_gap:.6f}",
-        )
-        client.set_tag(
-            champion.mlflow_run_id,
-            "champion_full_mape",
-            f"{champion.full_mape:.4f}",
-        )
-        client.set_tag(
-            champion.mlflow_run_id,
-            "champion_oof_mape",
-            f"{champion.oof_mape:.4f}",
-        )
-        if champion_decision.get("walkover"):
-            client.set_tag(champion.mlflow_run_id, "champion_walkover", "true")
-
+        _set_champion_tags(client, champion, champion_decision)
         _tag_drift_summary(client, champion, variety, logger)
-
-        for r in results:
-            if not r.mlflow_run_id:
-                continue
-            if r.mlflow_run_id != champion.mlflow_run_id:
-                client.set_tag(r.mlflow_run_id, "is_champion", "false")
-
-        decision_path = dump_json_artifact(
-            ARTIFACTS_DIR / f"champion_{variety}.json",
+        _tag_loser_runs(client, champion, results)
+        artifacts = _champion_artifacts(
+            variety,
             champion_decision,
+            winner_report_path,
+            winner_excel_path,
+            logger,
         )
-        summary_path = ARTIFACTS_DIR / f"variety_summary_{variety}.json"
-
-        candidate_artifacts: list[tuple[str | None, str]] = [
-            (str(decision_path), "champion"),
-            (winner_report_path, "winner_dashboard"),
-            (winner_excel_path, "winner_dashboard"),
-            (str(summary_path) if summary_path.exists() else None, "champion"),
-        ]
-
-        try:
-            from src.diagnostics.eda import find_latest_eda_sidecar
-
-            sidecar = find_latest_eda_sidecar(variety)
-            if sidecar is not None:
-                eda_html = sidecar.with_suffix(".html")
-                candidate_artifacts.append((str(sidecar), "eda"))
-                if eda_html.exists():
-                    candidate_artifacts.append((str(eda_html), "eda"))
-        except Exception:
-            logger.warning(f"[{variety}] no se pudo adjuntar EDA al run")
-
-        artifacts = [(p, sub) for p, sub in candidate_artifacts if p]
-
-        for r in results:
-            if not r.mlflow_run_id:
-                continue
-            for path, sub in artifacts:
-                client.log_artifact(r.mlflow_run_id, path, artifact_path=sub)
+        _attach_comparison_artifacts(client, results, artifacts)
     except Exception:
         logger.exception(f"[{variety}] no se pudo taggear campeon en MLflow")
+
+
+def _set_champion_tags(client, champion: ModelResult, champion_decision: dict) -> None:
+    tags = {
+        "is_champion": "true",
+        "champion_composite_score": f"{champion.composite_score:.6f}",
+        "champion_abs_gap": f"{champion.abs_gap:.6f}",
+        "champion_full_mape": f"{champion.full_mape:.4f}",
+        "champion_oof_mape": f"{champion.oof_mape:.4f}",
+    }
+    if champion_decision.get("walkover"):
+        tags["champion_walkover"] = "true"
+    for key, value in tags.items():
+        client.set_tag(champion.mlflow_run_id, key, value)
+
+
+def _tag_loser_runs(client, champion: ModelResult, results: list[ModelResult]) -> None:
+    for result in results:
+        if result.mlflow_run_id and result.mlflow_run_id != champion.mlflow_run_id:
+            client.set_tag(result.mlflow_run_id, "is_champion", "false")
+
+
+def _champion_artifacts(
+    variety: str,
+    champion_decision: dict,
+    winner_report_path: str | None,
+    winner_excel_path: str | None,
+    logger,
+) -> list[tuple[str, str]]:
+    decision_path = dump_json_artifact(
+        ARTIFACTS_DIR / f"champion_{variety}.json",
+        champion_decision,
+    )
+    summary_path = ARTIFACTS_DIR / f"variety_summary_{variety}.json"
+    candidates: list[tuple[str | None, str]] = [
+        (str(decision_path), "champion"),
+        (winner_report_path, "winner_dashboard"),
+        (winner_excel_path, "winner_dashboard"),
+        (str(summary_path) if summary_path.exists() else None, "champion"),
+    ]
+    try:
+        from src.diagnostics.eda import find_latest_eda_sidecar
+
+        sidecar = find_latest_eda_sidecar(variety)
+        if sidecar is not None:
+            candidates.append((str(sidecar), "eda"))
+            eda_html = sidecar.with_suffix(".html")
+            if eda_html.exists():
+                candidates.append((str(eda_html), "eda"))
+    except Exception:
+        logger.warning(f"[{variety}] no se pudo adjuntar EDA al run")
+    return [(path, subdir) for path, subdir in candidates if path]
+
+
+def _attach_comparison_artifacts(
+    client,
+    results: list[ModelResult],
+    artifacts: list[tuple[str, str]],
+) -> None:
+    for result in results:
+        if not result.mlflow_run_id:
+            continue
+        for path, subdir in artifacts:
+            client.log_artifact(result.mlflow_run_id, path, artifact_path=subdir)
 
 
 def _tag_drift_summary(client, champion: ModelResult, variety: str, logger) -> None:

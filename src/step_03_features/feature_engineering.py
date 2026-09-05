@@ -287,6 +287,82 @@ class FeatureGenerator(BaseEstimator, TransformerMixin):
             out["ANIO"] = s.dt.year.astype(int)
         return out
 
+    def _fit_interaction_categories(self, X: pd.DataFrame, cat_cols: list[str]) -> None:
+        self.ff_categories_: list[str] = []
+        if self.add_fundo_formato_interaction and {"FUNDO", "FORMATO"}.issubset(cat_cols):
+            interaction = X["FUNDO"].astype(str) + "__" + X["FORMATO"].astype(str)
+            self.ff_categories_ = sorted(interaction.dropna().unique().tolist())
+
+    def _fit_skew_features(self, X: pd.DataFrame, passthrough: list[str]) -> list[str]:
+        if SKEW_AUTO_DETECT:
+            log1p_names, sqrt_names, shifts = self._detect_skew_features(X)
+            self.skew_feature_names_ = log1p_names + sqrt_names
+            self.skew_shifts_ = shifts
+        else:
+            self.skew_feature_names_ = []
+            self.skew_shifts_ = {}
+
+        if SKEW_DROP_RAW and self.skew_shifts_:
+            dropped = set(self.skew_shifts_)
+            return [column for column in passthrough if column not in dropped]
+        return passthrough
+
+    def _fit_calendar(self, X: pd.DataFrame, date_col: str | None, y) -> None:
+        self.trend_anchor_ = None
+        if date_col is not None:
+            dates = pd.to_datetime(X[date_col], errors="coerce").dropna()
+            if not dates.empty:
+                self.trend_anchor_ = dates.min()
+
+        self.high_season_months_ = self.high_season_months
+        self.low_season_months_ = self.low_season_months
+        should_autodetect = (
+            SEASON_AUTODETECT
+            and date_col is not None
+            and y is not None
+            and (self.high_season_months is None or self.low_season_months is None)
+        )
+        if not should_autodetect:
+            return
+        high_months, low_months = self._derive_season_months(X[date_col], y)
+        if self.high_season_months is None and high_months is not None:
+            self.high_season_months_ = high_months
+        if self.low_season_months is None and low_months is not None:
+            self.low_season_months_ = low_months
+
+    def _calendar_feature_names(self, date_col: str | None) -> list[str]:
+        if date_col is None:
+            return []
+        names = [
+            "MES_SIN",
+            "MES_COS",
+            "MES_SIN2",
+            "MES_COS2",
+            "MES_SIN3",
+            "MES_COS3",
+            "SEMANA_SIN",
+            "SEMANA_COS",
+        ]
+        if self.calendar_extra_:
+            names.extend(["SEMANA_SIN2", "SEMANA_COS2"])
+        names.extend(["TEMPORADA_ALTA", "TEMPORADA_BAJA"])
+        if self.trend_anchor_ is not None:
+            names.extend(["t_index_days", "t_index_years"])
+        if self.add_year:
+            names.append("ANIO")
+        return names
+
+    def _fit_frequency_features(self, X: pd.DataFrame, cat_cols: list[str]) -> None:
+        self.freq_maps_: dict = {}
+        self.freq_feature_names_: list[str] = []
+        if not self.calendar_extra_:
+            return
+        for column in ("FUNDO", "FORMATO"):
+            if column not in cat_cols:
+                continue
+            self.freq_maps_[column] = X[column].astype(str).value_counts(normalize=True).to_dict()
+            self.freq_feature_names_.append(f"{column}_FREQ")
+
     def fit(self, X: pd.DataFrame, y=None) -> FeatureGenerator:
         self.calendar_extra_ = ENABLE_CALENDAR_EXTRA
         cat_cols = self._resolve_categorical(X)
@@ -297,80 +373,15 @@ class FeatureGenerator(BaseEstimator, TransformerMixin):
 
         self.categories_ = {c: sorted(map(str, X[c].dropna().unique().tolist())) for c in cat_cols}
 
-        self.ff_categories_: list[str] = []
-        if self.add_fundo_formato_interaction and "FUNDO" in cat_cols and "FORMATO" in cat_cols:
-            ff = (X["FUNDO"].astype(str) + "__" + X["FORMATO"].astype(str)).dropna()
-            self.ff_categories_ = sorted(ff.unique().tolist())
+        self._fit_interaction_categories(X, cat_cols)
 
         passthrough = [c for c in X.columns if c not in cat_cols and c != date_col]
-        self.passthrough_cols_ = passthrough
-
         self.structural_feature_names_ = self._resolve_structural(X)
-
-        if SKEW_AUTO_DETECT:
-            log1p_names, sqrt_names, shifts = self._detect_skew_features(X)
-            self.skew_feature_names_ = log1p_names + sqrt_names
-            self.skew_shifts_ = shifts
-        else:
-            self.skew_feature_names_ = []
-            self.skew_shifts_ = {}
-
-        if SKEW_DROP_RAW and self.skew_shifts_:
-            dropped = set(self.skew_shifts_.keys())
-            self.passthrough_cols_ = [c for c in self.passthrough_cols_ if c not in dropped]
-            passthrough = self.passthrough_cols_
-
-        self.trend_anchor_ = None
-        if date_col is not None:
-            dates = pd.to_datetime(X[date_col], errors="coerce").dropna()
-            if not dates.empty:
-                self.trend_anchor_ = dates.min()
-
-        self.high_season_months_ = self.high_season_months
-        self.low_season_months_ = self.low_season_months
-        if (
-            SEASON_AUTODETECT
-            and date_col is not None
-            and y is not None
-            and (self.high_season_months is None or self.low_season_months is None)
-        ):
-            alta_d, baja_d = self._derive_season_months(X[date_col], y)
-            if self.high_season_months is None and alta_d is not None:
-                self.high_season_months_ = alta_d
-            if self.low_season_months is None and baja_d is not None:
-                self.low_season_months_ = baja_d
-
-        if date_col is not None:
-            self.date_feature_names_ = (
-                [
-                    "MES_SIN",
-                    "MES_COS",
-                    "MES_SIN2",
-                    "MES_COS2",
-                    "MES_SIN3",
-                    "MES_COS3",
-                    "SEMANA_SIN",
-                    "SEMANA_COS",
-                ]
-                + (["SEMANA_SIN2", "SEMANA_COS2"] if self.calendar_extra_ else [])
-                + [
-                    "TEMPORADA_ALTA",
-                    "TEMPORADA_BAJA",
-                ]
-                + (["t_index_days", "t_index_years"] if self.trend_anchor_ is not None else [])
-                + (["ANIO"] if self.add_year else [])
-            )
-        else:
-            self.date_feature_names_ = []
-
-        self.freq_maps_: dict = {}
-        self.freq_feature_names_: list[str] = []
-        if self.calendar_extra_:
-            for c in ("FUNDO", "FORMATO"):
-                if c in cat_cols:
-                    vc = X[c].astype(str).value_counts(normalize=True)
-                    self.freq_maps_[c] = vc.to_dict()
-                    self.freq_feature_names_.append(f"{c}_FREQ")
+        passthrough = self._fit_skew_features(X, passthrough)
+        self.passthrough_cols_ = passthrough
+        self._fit_calendar(X, date_col, y)
+        self.date_feature_names_ = self._calendar_feature_names(date_col)
+        self._fit_frequency_features(X, cat_cols)
 
         dummy_cols = [f"{c}__{cat}" for c in cat_cols for cat in self.categories_[c]]
         ff_dummy_cols = [f"FUNDO_FORMATO__{cat}" for cat in self.ff_categories_]

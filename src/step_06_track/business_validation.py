@@ -15,7 +15,8 @@ Calculamos DOS escenarios para que el gerente vea ambas perspectivas:
 
   1. OOF (out-of-fold, honesto): usa las predicciones del Nested CV. Cada
      fila fue predicha por un modelo que NO la vio en train. Es la
-     metrica REAL que veras en produccion.
+     estimación bajo el protocolo de validación utilizado; no garantiza el
+     error futuro y requiere splits temporales para evaluar el cambio de campaña.
 
   2. In-sample (sesgado/optimista): usa el pipeline final entrenado en
      todo el dataset, prediciendo el mismo dataset. Mide AJUSTE, no
@@ -89,6 +90,8 @@ def _align_and_clean(
     y_pred_h = np.asarray(y_pred_h, dtype=float)
     h_ef = np.asarray(h_ef, dtype=float)
     kg_jr_real = np.asarray(kg_jr_real, dtype=float)
+    if y_pred_h.ndim != 1 or h_ef.shape != y_pred_h.shape or kg_jr_real.shape != y_pred_h.shape:
+        raise ValueError("Predicciones, H-EF y KG/JR deben ser vectores alineados")
 
     kg_jr_pred = y_pred_h * h_ef
     mask = np.isfinite(kg_jr_pred) & np.isfinite(kg_jr_real)

@@ -8,7 +8,6 @@
 
 import { useEffect, useMemo, useState } from 'react';
 
-import { Bullet, FigureNote } from '@/components/charts';
 import { Icon } from '@/components/layout/icons';
 import { Banner, SectionTitle } from '@/components/layout/primitives';
 import { DataTable, type Column } from '@/components/ui/DataTable';
@@ -31,7 +30,6 @@ import {
 } from '@/services/batchValidation';
 import { downloadForecastTemplate } from '@/services/templates';
 import { preSummaryText, type BatchRunResult } from '@/presenters/forecast';
-import { JORNADA_HORAS, MAPE_APTO, MAPE_LIMITE } from '@/services/business';
 import { useGridStore } from '@/store/gridStore';
 import { toast } from '@/store/toastStore';
 import { rowsFromSheet } from './uploadMapper';
@@ -276,48 +274,13 @@ export function NewForecastTab({ allNames }: { allNames: readonly string[] }) {
  */
 function ModelConfidence({ variety }: { variety: string }) {
   const { data: varieties } = useVarieties();
-  const model = varieties.find((item) => item.name === variety);
-  if (!model || !model.modelLoaded || !Number.isFinite(model.mape)) return null;
-
-  const tone = model.mape < MAPE_APTO ? 'success' : model.mape < MAPE_LIMITE ? 'warning' : 'danger';
-
-  return (
-    <div className="card card-pad">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <div className="metric-label">Precisión conocida del modelo · {model.name}</div>
-        <span className={`badge ${tone}`}>
-          {model.mape < MAPE_LIMITE ? 'Apto para planificar' : 'Usar con reservas'}
-        </span>
-      </div>
-
-      <p className="mt-2 text-sm leading-relaxed text-[var(--color-ink-secondary)]">
-        En validación se equivoca <strong>{fmt(model.mae)} kg por jornal-hora</strong> (
-        {fmt(model.mae * JORNADA_HORAS)} kg por jornada), un <strong>{fmtPct(model.mape)}</strong> del
-        valor real. Ese es el margen con el que hay que leer los números de abajo.
-      </p>
-
-      <div className="mt-3">
-        <Bullet
-          value={Math.min(model.mape, 30)}
-          max={30}
-          bands={[
-            { to: MAPE_APTO, tone: 'good', label: `Apto (<${MAPE_APTO}%)` },
-            { to: MAPE_LIMITE, tone: 'warn', label: `Con monitoreo (<${MAPE_LIMITE}%)` },
-            { to: 30, tone: 'bad', label: `No apto (≥${MAPE_LIMITE}%)` },
-          ]}
-          target={MAPE_LIMITE}
-          ticks={[0, MAPE_APTO, MAPE_LIMITE, 30]}
-          formatTick={(v) => `${v}%`}
-          ariaLabel={`Error de validación ${fmtPct(model.mape)} frente a los umbrales de aptitud`}
-        />
-      </div>
-      <FigureNote>
-        Métrica <strong>out-of-fold</strong>: cada predicción de la validación la hizo un modelo que
-        no vio esa cosecha al entrenar. Al predecir, cada fila se contrasta además contra el rango
-        histórico de sus variables (abajo, en confiabilidad).
-      </FigureNote>
-    </div>
-  );
+  const model = varieties.find(item => item.name === variety);
+  if (!model) return null;
+  return <div className="card card-pad">
+    <div className="metric-label">Evidencia del registro · {model.name} · versión {model.version ?? 'no disponible'}</div>
+    <p>MAE {fmt(model.mae)} kg/jornal-hora · MAPE {fmtPct(model.mape)}.</p>
+    <p className="caption">No acredita aptitud operativa. Horizonte autorizado, momento de disponibilidad de entradas y restricciones no expuestos en este contrato. Las entradas deben estar disponibles al decidir; si incluyen datos del día observado, la interpretación es retrospectiva.</p>
+  </div>;
 }
 
 function DefaultsSection({

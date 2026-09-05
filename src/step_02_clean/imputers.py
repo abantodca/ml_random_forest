@@ -81,6 +81,7 @@ class CustomKNNImputer(BaseEstimator, TransformerMixin):
 
         cols = self._resolve_cols(X)
         self.numeric_cols_ = cols
+        self.fallback_values_ = X[cols].median().fillna(0.0)
 
         miss_ratio = X[cols].isna().mean()
         if self.add_median_fallback:
@@ -90,7 +91,7 @@ class CustomKNNImputer(BaseEstimator, TransformerMixin):
         self.knn_cols_ = [c for c in cols if c not in self.median_cols_]
 
         if self.median_cols_:
-            self.median_imputer_ = SimpleImputer(strategy="median")
+            self.median_imputer_ = SimpleImputer(strategy="median", keep_empty_features=True)
             self.median_imputer_.fit(X[self.median_cols_])
 
         self.group_medians_: dict = {}
@@ -117,6 +118,7 @@ class CustomKNNImputer(BaseEstimator, TransformerMixin):
             self.knn_imputer_ = KNNImputer(
                 n_neighbors=int(self.n_neighbors),
                 weights=self.weights,
+                keep_empty_features=True,
             )
             self._knn_fit_cols_ = cols
             X_knn = X[cols].copy()
@@ -128,10 +130,8 @@ class CustomKNNImputer(BaseEstimator, TransformerMixin):
 
         return self
 
-    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
-        X = X.copy()
-        cols = self.numeric_cols_
-
+    def _apply_group_medians(self, X: pd.DataFrame) -> None:
+        """Rellena primero FUNDO+FORMATO y luego FUNDO, in-place."""
         if getattr(self, "group_medians_", None):
             ff_keys = (
                 X["FUNDO"].astype(str) + "__" + X["FORMATO"].astype(str)
@@ -150,21 +150,29 @@ class CustomKNNImputer(BaseEstimator, TransformerMixin):
                         X.loc[na, "FUNDO"].astype(str).map(self.fundo_medians_.get(col, {}))
                     )
 
+    def _apply_knn(self, X: pd.DataFrame, cols: list[str]) -> None:
+        if not self.knn_cols_:
+            return
+        X_knn_scaled = self.scaler_.transform(X[cols])
+        X_knn_out = self.scaler_.inverse_transform(self.knn_imputer_.transform(X_knn_scaled))
+        knn_idx = [cols.index(col) for col in self.knn_cols_]
+        for index, col in zip(knn_idx, self.knn_cols_, strict=True):
+            X[col] = X_knn_out[:, index]
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        X = X.copy()
+        cols = self.numeric_cols_
+        self._apply_group_medians(X)
+
         if self.median_cols_:
             X[self.median_cols_] = self.median_imputer_.transform(X[self.median_cols_])
+        self._apply_knn(X, cols)
 
-        if self.knn_cols_:
-            X_knn_in = X[cols].copy()
-            X_knn_scaled = self.scaler_.transform(X_knn_in)
-            X_knn_imputed_scaled = self.knn_imputer_.transform(X_knn_scaled)
-            X_knn_out = self.scaler_.inverse_transform(X_knn_imputed_scaled)
-            knn_idx = [cols.index(c) for c in self.knn_cols_]
-            for i, col in zip(knn_idx, self.knn_cols_, strict=True):
-                X[col] = X_knn_out[:, i]
-
-        for c in cols:
-            if X[c].isna().any():
-                X[c] = X[c].fillna(X[c].median())
+        for col in cols:
+            if X[col].isna().any():
+                # Nunca aprender una imputación del lote de inferencia.
+                fallback = getattr(self, "fallback_values_", {}).get(col, 0.0)
+                X[col] = X[col].fillna(fallback)
 
         return X
 

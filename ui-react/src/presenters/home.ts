@@ -1,169 +1,21 @@
-/**
- * Presenter de la portada ejecutiva. Responde, en orden:
- *
- *   1. ¿Puedo planificar? → `reading` (veredicto de negocio).
- *   2. ¿Donde esta el riesgo? → `risk` (variedades ordenadas por error).
- *   3. ¿Con que trabajo? → `coverage` (modelos disponibles).
- *
- * Funciones puras sobre lo que ya resolvieron los hooks: ni color (es del
- * componente) ni traduccion a negocio (es de `services/business`).
- */
-
-import type { AccuracyPoint, ServiceHealth, VarietyViewModel } from '@/schemas/models';
-import { mean, readAccuracy, riskLevel, type AccuracyReading } from '@/services/business';
-
-/* ─────────────────────────── Estado del sistema ───────────────────────── */
-
-export interface SystemVM {
-  readonly online: boolean;
-  readonly mlflowOk: boolean;
-  readonly dbOk: boolean;
-  readonly total: number;
-  readonly withModel: number;
-  readonly coveragePct: number;
-  readonly loaded: VarietyViewModel[];
+import type { AccuracyPoint } from '@/schemas/models';
+import { mean, meanAvailable, readAccuracy } from '@/services/business';
+export function buildAccuracyVM(_total: number, points: readonly AccuracyPoint[]) {
+  const pct = points.map(p => p.absPctError).filter((v): v is number => v !== null);
+  const reading = readAccuracy({mape: meanAvailable(pct), mae: mean(points.map(p => Math.abs(p.errorTotal))), bias: mean(points.map(p => p.errorTotal)), n: points.length, nMape: pct.length});
+  return { reading };
 }
 
-export function buildSystemVM(
-  health: ServiceHealth | null | undefined,
-  varieties: readonly VarietyViewModel[],
-): SystemVM {
-  const loaded = varieties.filter((variety) => variety.modelLoaded);
-  const total = varieties.length;
-  return {
-    online: Boolean(health?.isHealthy),
-    mlflowOk: Boolean(health?.mlflowConnected),
-    dbOk: Boolean(health?.databaseConnected),
-    total,
-    withModel: loaded.length,
-    coveragePct: total === 0 ? 0 : (loaded.length / total) * 100,
-    loaded,
-  };
-}
-
-/* ────────────────────────── Precision en vivo ─────────────────────────── */
-
-export interface TrendVM {
-  readonly variety: string;
-  readonly n: number;
-  readonly fechas: string[];
-  readonly pred: number[];
-  readonly real: number[];
-  readonly err: number[];
-}
-
-export interface VarietyRisk {
-  readonly name: string;
-  readonly mape: number;
-  readonly n: number;
-  readonly status: 'ok' | 'warning' | 'alert';
-}
-
-export interface AccuracyVM {
-  readonly reading: AccuracyReading;
-  readonly totalForecasts: number;
-  readonly risk: VarietyRisk[];
-  readonly trend: TrendVM | null;
-}
-
-function groupByVariety(points: readonly AccuracyPoint[]): Map<string, AccuracyPoint[]> {
-  const byVariety = new Map<string, AccuracyPoint[]>();
-  for (const point of points) {
-    const bucket = byVariety.get(point.variety);
-    if (bucket) bucket.push(point);
-    else byVariety.set(point.variety, [point]);
-  }
-  return byVariety;
-}
-
-const absPctErrors = (points: readonly AccuracyPoint[]): number[] =>
-  points.map((point) => point.absPctError).filter((value): value is number => value !== null);
-
-/**
- * Precision medida con los pares proyectado-real ya cargados (sin dry-run). La
- * tendencia sale de la variedad con mas pares, la mas representativa.
- */
-export function buildAccuracyVM(
-  totalForecasts: number,
-  points: readonly AccuracyPoint[],
-): AccuracyVM {
-  const errors = points.map((point) => point.errorTotal);
-  const reading = readAccuracy({
-    mape: mean(absPctErrors(points)),
-    mae: mean(errors.map(Math.abs)),
-    bias: mean(errors),
-    n: points.length,
-  });
-
-  if (points.length === 0) {
-    return { reading, totalForecasts, risk: [], trend: null };
-  }
-
-  const byVariety = groupByVariety(points);
-
-  const risk: VarietyRisk[] = [...byVariety.entries()]
-    .map(([name, bucket]) => {
-      const mape = mean(absPctErrors(bucket));
-      return { name, mape, n: bucket.length, status: riskLevel(mape) };
-    })
-    .sort((a, b) => b.mape - a.mape);
-
-  const [variety, bucket] = [...byVariety.entries()].reduce((best, current) =>
-    current[1].length > best[1].length ? current : best,
-  );
-  const sorted = [...bucket].sort((a, b) => a.fecha.localeCompare(b.fecha));
-
-  return {
-    reading,
-    totalForecasts,
-    risk,
-    trend: {
-      variety,
-      n: sorted.length,
-      fechas: sorted.map((point) => point.fecha),
-      pred: sorted.map((point) => point.predOriginal),
-      real: sorted.map((point) => point.real),
-      err: sorted.map((point) => point.errorTotal),
-    },
-  };
-}
-
-/* ─────────────────────────── Calidad de modelos ───────────────────────── */
-
-export interface QualityVM {
-  readonly hasModels: boolean;
-  readonly nLoaded: number;
-  readonly avgMape: number;
-  readonly avgR2: number;
-  readonly avgMae: number;
-  readonly worst: { name: string; mape: number } | null;
-  readonly best: { name: string; mape: number } | null;
-}
-
-const EMPTY_QUALITY: QualityVM = {
-  hasModels: false,
-  nLoaded: 0,
-  avgMape: 0,
-  avgR2: 0,
-  avgMae: 0,
-  worst: null,
-  best: null,
-};
-
-/** Calidad declarada por los modelos entrenados (metricas OOF del registry). */
-export function buildQualityVM(loaded: readonly VarietyViewModel[]): QualityVM {
-  if (loaded.length === 0) return EMPTY_QUALITY;
-
-  const worst = loaded.reduce((acc, current) => (current.mape > acc.mape ? current : acc));
-  const best = loaded.reduce((acc, current) => (current.mape < acc.mape ? current : acc));
-
-  return {
-    hasModels: true,
-    nLoaded: loaded.length,
-    avgMape: mean(loaded.map((variety) => variety.mape)),
-    avgR2: mean(loaded.map((variety) => variety.r2)),
-    avgMae: mean(loaded.map((variety) => variety.mae)),
-    worst: { name: worst.name, mape: worst.mape },
-    best: { name: best.name, mape: best.mape },
-  };
+export interface ExecutiveFilters { variety: string; fundo: string; formato: string; from: string; to: string }
+export function buildExecutiveVM(points: readonly AccuracyPoint[], reports: readonly {eligible:number;matched:number;excluded:number}[], filters: ExecutiveFilters) {
+  const {variety,fundo,formato,from,to} = filters;
+  const filtered = points.filter(p => (variety === 'Todas' || p.variety === variety) && (fundo === 'Todos' || p.fundo === fundo) && (formato === 'Todos' || p.formato === formato) && (!from || p.fecha >= from) && (!to || p.fecha <= to));
+  const {reading} = buildAccuracyVM(0,filtered);
+  const dates = [...new Set(filtered.map(p=>p.fecha))].sort();
+  const daily = dates.map(date=>{const rows=filtered.filter(p=>p.fecha===date); return {date,pred:mean(rows.map(p=>p.predOriginal)),real:mean(rows.map(p=>p.real)),n:rows.length};});
+  const risk = [...new Set(filtered.map(p=>p.variety))].map(name=>{const rows=filtered.filter(p=>p.variety===name); return {name,n:rows.length,mae:mean(rows.map(p=>Math.abs(p.errorTotal))),mape:meanAvailable(rows.map(p=>p.absPctError))};}).sort((a,b)=>b.mae-a.mae);
+  const eligible=reports.reduce((s,r)=>s+r.eligible,0);
+  const matched=reports.reduce((s,r)=>s+r.matched,0);
+  return {filtered,reading,daily,risk,eligible,matched,excluded:reports.reduce((s,r)=>s+r.excluded,0),coverage:eligible?matched/eligible*100:null,realMean:meanAvailable(filtered.map(p=>p.real)),
+    context:`${variety} · fundo ${fundo} · formato ${formato} · ${from || dates[0] || 'sin fecha'} / ${to || dates.at(-1) || 'sin fecha'} · n=${filtered.length} · medias por observación · corte: antes del día objetivo`};
 }

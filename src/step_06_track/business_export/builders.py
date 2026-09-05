@@ -58,12 +58,12 @@ def build_predictions_df(
     Filas con KG/JR_H_pred = NaN (folds no cubiertos en OOF) o con
     H-EF / KG/JR NaN se descartan: no se pueden traducir a unidad de negocio.
 
-    Bandas de confianza al 95% (en orden de preferencia):
-      - `conformal_residuals` no None -> Conformal Prediction (split conformal,
-        garantia estadistica de cobertura). Se prefiere a las heuristicas.
-      - `y_h_std` no None -> heuristica `mean +/- 1.96*std` (asume
-        homoscedasticidad + gaussianidad, no garantizada).
-      - Ninguna -> sin bandas.
+    Bandas empíricas (nivel solicitado mediante conformal_alpha):
+      - `conformal_residuals` no None -> intervalo por cuantil conformal. En
+        este proyecto solo se entrega desde OOF temporal nested y su cobertura
+        es evidencia empírica de backtest, no garantía futura incondicional.
+      - Sin residuos -> sin bandas. `y_h_std` se acepta por compatibilidad,
+        pero la dispersión entre estimadores no acredita cobertura predictiva.
     """
     h_ef = business_cols["H-EF"].to_numpy(dtype=float)
     kg_jr_real = business_cols["KG/JR"].to_numpy(dtype=float)
@@ -95,12 +95,6 @@ def build_predictions_df(
         )
         df["Estimación baja (kg/jornal)"] = y_h_lo * h_ef
         df["Estimación alta (kg/jornal)"] = y_h_hi * h_ef
-    elif y_h_std is not None:
-        y_h_std_arr = np.asarray(y_h_std, dtype=float)
-        kg_jr_lo = (y_h_pred - 1.96 * y_h_std_arr) * h_ef
-        kg_jr_hi = (y_h_pred + 1.96 * y_h_std_arr) * h_ef
-        df["Estimación baja (kg/jornal)"] = kg_jr_lo
-        df["Estimación alta (kg/jornal)"] = kg_jr_hi
 
     df["error_abs (kg/jornal)"] = abs_err
     df["error_pct (%)"] = pct_err

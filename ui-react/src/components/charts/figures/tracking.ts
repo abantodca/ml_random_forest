@@ -29,9 +29,9 @@ import {
 
 /** Media movil centrada con ventana `window` (`NaN` en los extremos sin datos). */
 function movingAverage(values: readonly number[], window: number): number[] {
-  const half = Math.floor(window / 2);
+
   return values.map((_, index) => {
-    const segment = values.slice(Math.max(0, index - half), Math.min(values.length, index + half + 1));
+    const segment = values.slice(Math.max(0, index - window + 1), index + 1);
     return segment.length ? segment.reduce((a, b) => a + b, 0) / segment.length : Number.NaN;
   });
 }
@@ -55,7 +55,7 @@ export function buildPredVsRealLine(
         type: 'scatter',
         x: [...fechas],
         y: [...proyectado],
-        mode: 'lines+markers',
+        mode: 'markers',
         name: 'Proyectado',
         line: { color: SERIE_1, width: 2, shape: 'linear' },
         marker: ringedMarker(SERIE_1, 8),
@@ -69,10 +69,10 @@ export function buildPredVsRealLine(
         type: 'scatter',
         x: [...fechas],
         y: [...real],
-        mode: 'lines+markers',
+        mode: 'markers',
         name: 'Real',
-        line: { color: SERIE_2, width: 2 },
-        marker: ringedMarker(SERIE_2, 8),
+        line: { color: SERIE_2, width: 2, dash: 'dash' },
+        marker: {...ringedMarker(SERIE_2, 8), symbol: 'diamond'},
         hovertemplate: '%{x}<br>Real: <b>%{y:.2f}</b> kg/jornal-h<extra></extra>',
       },
     ],
@@ -98,22 +98,22 @@ export function buildParityPlot(
   emptyMessage?: string,
 ): Figure {
   const n = real.length;
-  let r2 = 0;
-  let mape = 0;
+  let r2: number | null = null;
+  let mape: number | null = null;
   let mae = 0;
   let lo = 0;
   let hi = 1;
 
   if (n > 0) {
     const meanReal = real.reduce((a, b) => a + b, 0) / n;
-    const ssTot = real.reduce((acc, value) => acc + (value - meanReal) ** 2, 0) || 1e-9;
+    const ssTot = real.reduce((acc, value) => acc + (value - meanReal) ** 2, 0);
     const ssRes = real.reduce((acc, value, i) => acc + (value - proyectado[i]) ** 2, 0);
-    r2 = 1 - ssRes / ssTot;
+    r2 = n >= 2 && ssTot > 0 ? 1 - ssRes / ssTot : null;
 
     const pcts = real
       .map((value, i) => (value ? Math.abs(value - proyectado[i]) / value : null))
       .filter((value): value is number => value !== null);
-    mape = pcts.length ? (pcts.reduce((a, b) => a + b, 0) / pcts.length) * 100 : 0;
+    mape = pcts.length ? (pcts.reduce((a, b) => a + b, 0) / pcts.length) * 100 : null;
     mae = real.reduce((acc, value, i) => acc + Math.abs(value - proyectado[i]), 0) / n;
     lo = Math.min(...real, ...proyectado);
     hi = Math.max(...real, ...proyectado);
@@ -133,7 +133,7 @@ export function buildParityPlot(
       fill: 'toself',
       fillcolor: `rgba(${hexToRgb(SERIE_1)},0.07)`,
       line: { width: 0 },
-      name: `Margen del error típico (±${fmt(mae)})`,
+      name: `Referencia descriptiva ±MAE (±${fmt(mae)})`,
       hoverinfo: 'skip',
       showlegend: true,
     });
@@ -167,7 +167,9 @@ export function buildParityPlot(
     data: traces,
     layout: mergeLayout(axes('Real (kg/jornal-hora)', 'Proyectado (kg/jornal-hora)'), {
       title: chartTitle(`Paridad · R² ${fmt(r2)} · error ${fmt(mape, 1)}%`),
-      height: 400,
+      height: 440,
+      xaxis: {range: [lo - Math.max((hi-lo)*0.1,0.1), hi + Math.max((hi-lo)*0.1,0.1)]},
+      yaxis: {range: [lo - Math.max((hi-lo)*0.1,0.1), hi + Math.max((hi-lo)*0.1,0.1)], scaleanchor: 'x', scaleratio: 1},
       legend: horizontalLegend(),
       ...(emptyMessage ? { annotations: [emptyStateAnnotation(emptyMessage)] } : {}),
     }),
@@ -188,7 +190,8 @@ export function buildResidualBars(
 ): Figure {
   const traces: Record<string, unknown>[] = [
     {
-      type: 'bar',
+      type: 'scatter',
+      mode: 'markers',
       x: [...fechas],
       y: [...residuals],
       marker: {
@@ -235,15 +238,14 @@ export function buildResidualBars(
       font: { size: 10, color: AXIS_TEXT },
     });
 
-    const n = residuals.length;
-    const window = options.rollingWindow ?? (n >= 6 ? Math.min(7, Math.floor(n / 3)) : 0);
+    const window = options.rollingWindow ?? 0;
     if (window >= 3) {
       traces.push({
         type: 'scatter',
         x: [...fechas],
         y: movingAverage(residuals, window),
         mode: 'lines',
-        name: `Tendencia (${window} cosechas)`,
+        name: `Media retrospectiva (${window} observaciones)`,
         line: { color: TITLE_TEXT, width: 2 },
         hovertemplate: '%{x}<br>Tendencia: <b>%{y:+.2f}</b><extra></extra>',
       });
@@ -296,15 +298,15 @@ export function buildDecompScatter(
         customdata: errData.map((value, index) => [value + errModel[index]]),
         hovertemplate:
           '<b>%{text}</b><br>' +
-          'Error del dato: <b>%{x:+.2f}</b><br>' +
-          'Error del modelo: <b>%{y:+.2f}</b><br>' +
+          'Cambio de predicción: <b>%{x:+.2f}</b><br>' +
+          'Residuo con entradas disponibles: <b>%{y:+.2f}</b><br>' +
           'Error total: <b>%{customdata[0]:+.2f}</b> kg/jornal-h<extra></extra>',
       },
     ],
     layout: mergeLayout(
-      axes('Error del dato de entrada (kg/jornal-h)', 'Error del modelo (kg/jornal-h)'),
+      axes('Cambio de predicción (kg/jornal-h)', 'Residuo con entradas disponibles (kg/jornal-h)'),
       {
-        title: chartTitle('¿El error vino del dato o del modelo?'),
+        title: chartTitle('Sensibilidad retrospectiva; modelo actual'),
         height: 400,
         showlegend: false,
         shapes,
@@ -363,9 +365,9 @@ export function buildWeeklyBars(
 
   return {
     data: [series(proyectado, 'Proyectado', SERIE_1), series(real, 'Real', SERIE_2)],
-    layout: mergeLayout(axes('', 'kg/jornal-hora acumulado'), {
+    layout: mergeLayout(axes('', 'Media kg/jornal-hora por observación'), {
       barmode: 'group',
-      title: chartTitle('Cierre semanal'),
+      title: chartTitle('Productividad semanal media'),
       height: 340,
       legend: horizontalLegend(),
       annotations,

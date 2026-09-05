@@ -29,10 +29,9 @@ _BACKEND_SPECIFIC = dict(
 def get_xgb_model(**overrides) -> TransformedTargetRegressor:
     """XGBRegressor envuelto en TransformedTargetRegressor (log1p + cap p99.5).
 
-    `objective='reg:absoluteerror'` (XGB >=1.7) -> MAE nativo, alineado con la
-    metrica de seleccion (MAE de Optuna y MAPE de negocio del campeon). Antes
-    se usaba el default `reg:squarederror` (L2), lo que entrenaba penalizando
-    cuadraticamente y luego se evaluaba en MAE -> objetivo desalineado.
+    `objective='reg:absoluteerror'` minimiza MAE en el target transformado.
+    Optuna evalúa tras invertir log1p, en KG/JR_H; el campeón usa MAPE de
+    negocio. Son objetivos distintos y su desempeño se verifica con OOF.
 
     Usa `EarlyStoppingXGBRegressor`: cada fit carva un holdout interno y
     corta los arboles cuando el MAE de validacion deja de mejorar
@@ -45,4 +44,4 @@ def get_xgb_model(**overrides) -> TransformedTargetRegressor:
     return wrap_with_log_target(EarlyStoppingXGBRegressor(**params))
 
 
-get_xgb_model.__doc__ = get_xgb_model.__doc__.format(parallelism=_PARALLELISM_DOCSTRING)
+get_xgb_model.__doc__ = (get_xgb_model.__doc__ or "").format(parallelism=_PARALLELISM_DOCSTRING)

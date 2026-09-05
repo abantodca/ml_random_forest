@@ -1,3 +1,7 @@
+> Nota de vigencia: para lifecycle, archivos ejecutables y promoción, rige la
+> [guía AWS actual](../02-produccion-aws.md) y el [contrato ML](../07-contrato-validacion-modelos.md).
+> Los fragmentos que describen destrucción semanal o infraestructura solo documental son históricos.
+
 # ADR-009 — El secreto del RDS vive fuera del módulo que se destruye
 
 **Estado:** accepted

@@ -280,6 +280,7 @@ def _temporal_card(profile, fig_acf: go.Figure, idx: int) -> str:
     return f"""
     <div class="var-card">
       <div class="var-name">{escape(profile.name)} — temporal</div>
+      <p>{escape(profile.time_basis)}. {escape(profile.notes)}</p>
       {stl}
       {fig_to_html_div(fig_acf, f"acf_{idx}")}
       <table class="summary">
@@ -360,7 +361,7 @@ def _categorical_section(report) -> str:
 
     assoc_html = ""
     if report.associations:
-        rows = "".join(
+        assoc_rows = "".join(
             f"<tr><td>{escape(a.feature_a)}</td><td>{escape(a.feature_b)}</td>"
             f"<td class='num'>{a.cramers_v:.3f}</td>"
             f"<td class='num'>{format_pvalue(a.chi2_p_value)}</td>"
@@ -376,7 +377,7 @@ def _categorical_section(report) -> str:
         <table class="summary">
           <thead><tr><th>A</th><th>B</th><th class='num'>V</th>
                  <th class='num'>p</th><th>Severidad</th></tr></thead>
-          <tbody>{rows}</tbody>
+          <tbody>{assoc_rows}</tbody>
         </table>
         """
 

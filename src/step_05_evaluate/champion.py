@@ -177,7 +177,7 @@ def _gap_gate_failed(r: ModelResult) -> bool:
     Un modelo que falla el gate solo gana si TODOS fallan (en cuyo caso el
     quality gate posterior decide si se registra o no).
     """
-    return r.gap_rel > CHAMPION_MAX_GAP_REL
+    return not math.isfinite(r.gap_rel) or r.gap_rel > CHAMPION_MAX_GAP_REL
 
 
 def _decision_key(r: ModelResult) -> tuple:
@@ -204,8 +204,10 @@ def select_champion(results: list[ModelResult]) -> ModelResult:
     if not results:
         raise ValueError("select_champion: lista de results vacia")
 
-    passing_gap = [result for result in results if not _gap_gate_failed(result)]
-    eligible = passing_gap or list(results)
+    finite_mape = [result for result in results if math.isfinite(result.oof_mape)]
+    candidates = finite_mape or list(results)
+    passing_gap = [result for result in candidates if not _gap_gate_failed(result)]
+    eligible = passing_gap or candidates
     best_mape = min(result.oof_mape for result in eligible)
     if math.isfinite(best_mape):
         tied = [
@@ -231,6 +233,7 @@ def _rank_results(results: list[ModelResult]) -> list[ModelResult]:
 def _justification(
     champion: ModelResult,
     rivals: list[ModelResult],
+    eligible_models: list[str] | None = None,
 ) -> str:
     """Texto humano explicando por que `champion` gano sobre los rivales.
 
@@ -246,6 +249,12 @@ def _justification(
 
     lines: list[str] = []
     for rival in rivals:
+        if eligible_models and rival.model_type not in eligible_models:
+            lines.append(
+                f"{rival.model_type.upper()} descartado por no cumplir toda la "
+                "evidencia de calidad operativa/temporal; no se prioriza solo por MAPE."
+            )
+            continue
         d_mape = rival.oof_mape - champion.oof_mape
         d_time = rival.elapsed_seconds - champion.elapsed_seconds
 
@@ -278,6 +287,8 @@ def _justification(
 def champion_summary(
     results: list[ModelResult],
     champion: ModelResult,
+    *,
+    eligible_models: list[str] | None = None,
 ) -> dict[str, object]:
     """Diccionario serializable describiendo la decision (para JSON / dashboard).
 
@@ -285,12 +296,17 @@ def champion_summary(
     bloque de justificacion textual auto-generado.
     """
     ranking = _rank_results(results)
+    if eligible_models:
+        ranking = _rank_results([r for r in results if r.model_type in eligible_models])
+        ranking += _rank_results([r for r in results if r.model_type not in eligible_models])
     rivals = [r for r in ranking if r.model_type != champion.model_type]
     return {
         "champion_model": champion.model_type,
+        "quality_eligible_models": eligible_models,
         "champion_run_id": champion.mlflow_run_id,
         "champion_composite_score": champion.composite_score,
-        "decision_criteria": [
+        "decision_criteria": (["0_quality_eligibility (evidencia operativa y temporal)"]
+                              if eligible_models is not None else []) + [
             "1_gap_gate (gap_rel = |gap|/MAE_test <= CHAMPION_MAX_GAP_REL, restriccion)",
             "2_min_oof_mape (generalizacion honesta)",
             "3_min_elapsed_seconds (eficiencia)",
@@ -300,7 +316,7 @@ def champion_summary(
             "gap_gate_pp_legacy": CHAMPION_MAX_GAP,
             "oof_mape_pp": OOF_MAPE_TIE_TOLERANCE,
         },
-        "justification": _justification(champion, rivals),
+        "justification": _justification(champion, rivals, eligible_models),
         "ranking": [
             {
                 "model": r.model_type,

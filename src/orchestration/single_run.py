@@ -19,8 +19,12 @@ orquestador `train_model` (+ un helper trivial de serialización OOF).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import math
 import time
+
+import numpy as np
+import pandas as pd
 
 from src.config import ARTIFACTS_DIR, BACKEND_BUDGET_FRACTION
 from src.orchestration._run_mlflow_logging import (
@@ -47,6 +51,7 @@ from src.step_06_track.mlflow_registry import (
     log_params,
     next_run_version,
     safe_start_run,
+    set_tags,
 )
 from src.utils.logger import PrefixAdapter
 from src.utils.sklearn_helpers import dump_json_artifact
@@ -142,16 +147,37 @@ def train_model(
             variety_cfg=variety_cfg,
         )
 
+        evaluation_hash = hashlib.sha256(b"temporal-ensemble-evaluation-v1")
+        evaluation_hash.update(pd.util.hash_pandas_object(X, index=False).values.tobytes())
+        evaluation_hash.update(np.asarray(oof["y_true"], dtype="<f8").tobytes())
+        evaluation_hash.update(np.asarray(oof["fold_id"], dtype="<i8").tobytes())
+        evaluation_hash.update(np.isfinite(oof["y_pred"]).tobytes())
+        set_tags({"evaluation_contract_sha256": evaluation_hash.hexdigest(),
+                  "evaluation_procedure": (
+                      "nested_temporal_ensemble"
+                      if nested_metrics.get("temporal_validation_nested") == 1.0
+                      else "nested_non_temporal_ensemble"),
+                  "evaluation_ensemble_k": str(nested_metrics["evaluation_ensemble_k"])})
+
         try:
             from src.step_05_evaluate.conformal_bands import build_conformal_metadata
 
-            final_pipeline.conformal_ = build_conformal_metadata(
-                y_true=oof["y_true"],
-                y_pred_oof=oof["y_pred"],
-                fundo=X["FUNDO"],
-                formato=X["FORMATO"],
-                dates=X["FECHA"],
-            )
+            if nested_metrics.get("temporal_validation_nested") != 1.0:
+                final_pipeline.conformal_ = None
+                log.warning(
+                    "Bandas conformal OMITIDAS: la calibración requiere OOF "
+                    "temporal nested; OOF aleatorio/post-tuning no garantiza "
+                    "cobertura futura."
+                )
+            else:
+                final_pipeline.conformal_ = build_conformal_metadata(
+                    y_true=oof["y_true"],
+                    y_pred_oof=oof["y_pred"],
+                    fundo=X["FUNDO"],
+                    formato=X["FORMATO"],
+                    dates=X["FECHA"],
+                    temporal_nested=True,
+                )
             if final_pipeline.conformal_:
                 qbf = final_pipeline.conformal_["q_by_fundo"]
                 log.info(
@@ -208,6 +234,8 @@ def train_model(
 
         log.info("[5/6] Persistiendo pipeline en MLflow...")
         model_uri = log_pipeline_with_signature(final_pipeline, X)
+        set_tags({"model_uri": model_uri or "missing",
+                  "pipeline_sha256": hashlib.sha256(local_pipeline.read_bytes()).hexdigest()})
         log_artifact(str(local_pipeline), artifact_path="pipeline")
         log_artifact(str(oof_arr_path), artifact_path="oof")
 

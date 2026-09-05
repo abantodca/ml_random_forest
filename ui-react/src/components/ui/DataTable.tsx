@@ -6,7 +6,7 @@
  * Soporta seleccion de una fila (`onSelect`), como `selection_mode="single-row"`.
  */
 
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 
 export interface Column<TRow> {
   key: string;
@@ -40,6 +40,10 @@ export function DataTable<TRow>({
   emptyMessage = 'Sin datos',
   caption,
 }: DataTableProps<TRow>) {
+  const [page, setPage] = useState(0);
+  const pageSize = 50;
+  const pageCount = Math.max(1, Math.ceil(rows.length / pageSize));
+  const current = Math.min(page, pageCount - 1);
   if (rows.length === 0) {
     return <p className="caption">{emptyMessage}</p>;
   }
@@ -52,10 +56,16 @@ export function DataTable<TRow>({
       aria-label={caption ?? 'Tabla de datos'}
       tabIndex={0}
     >
+      {rows.length > pageSize ? <div className="flex items-center gap-3 p-3" aria-label="Paginación">
+        <button className="btn" type="button" disabled={current === 0} onClick={() => setPage(current-1)}>Anterior</button>
+        <span aria-live="polite">Página {current+1}/{pageCount} · {rows.length} registros</span>
+        <button className="btn" type="button" disabled={current === pageCount-1} onClick={() => setPage(current+1)}>Siguiente</button>
+      </div> : null}
       <table className="data-table">
         {caption ? <caption className="sr-only">{caption}</caption> : null}
         <thead>
           <tr>
+            {onSelect ? <th scope="col">Acción</th> : null}
             {columns.map((column) => (
               <th
                 key={column.key}
@@ -70,17 +80,19 @@ export function DataTable<TRow>({
           </tr>
         </thead>
         <tbody>
-          {rows.map((row, index) => {
+          {rows.slice(current * pageSize, (current+1) * pageSize).map((row, localIndex) => {
+            const index = current * pageSize + localIndex;
             const key = rowKey(row, index);
             const selected = selectedKey !== null && key === selectedKey;
             return (
               <tr
                 key={key}
-                aria-selected={selected || undefined}
+                data-selected={selected || undefined}
                 onClick={onSelect ? () => onSelect(row) : undefined}
                 className={onSelect ? 'cursor-pointer' : undefined}
               >
-                {columns.map((column) => (
+                {onSelect ? <td><button type="button" className="btn" aria-pressed={selected} aria-label={`Ver registro ${key}`} onClick={event => {event.stopPropagation(); onSelect(row);}}>Ver detalle</button></td> : null}
+            {columns.map((column) => (
                   <td key={column.key} className={column.numeric ? 'num' : undefined}>
                     {column.render(row)}
                   </td>

@@ -13,62 +13,33 @@ import { DataTable, type Column } from '@/components/ui/DataTable';
 import { Select } from '@/components/ui/controls';
 import { DRIFT_BADGE } from '@/core/constants';
 import { fmt, fmtGrouped } from '@/core/format';
-import { useVarieties } from '@/hooks/useVarieties';
 import { buildResultsVM, type BatchRunResult, type PredRow } from '@/presenters/forecast';
 import { JORNADA_HORAS } from '@/services/business';
-import { predictionInterval } from '@/services/statistics';
 
-/**
- * Cuando el lote es UNA fila, el pronostico se lee como decision individual:
- * el numero puntual solo no alcanza para dotar gente, hace falta el rango
- * probable. La banda sale del error de validacion del modelo de esa variedad.
- */
 function SinglePrediction({ rows }: { rows: readonly PredRow[] }) {
-  const { data: varieties } = useVarieties();
+  const [scenarioHours, setScenarioHours] = useState(JORNADA_HORAS);
   if (rows.length !== 1) return null;
-
   const row = rows[0];
-  const variety = varieties.find((item) => item.name === row.variedad);
-  if (!variety || !Number.isFinite(variety.mae) || variety.mae <= 0) return null;
-
-  const interval = predictionInterval(row.kghoraPred, variety.mae, 0.8);
-
-  return (
-    <div className="card card-pad">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <div className="metric-label">Rango probable de productividad</div>
-        <span className="caption">
-          {row.variedad} · {row.fundo} · {row.fecha}
-        </span>
-      </div>
-
-      <div className="mt-1 flex flex-wrap items-baseline gap-x-3">
-        <span className="hero-figure text-[var(--color-brand-ink)]">{fmt(row.kghoraPred, 2)}</span>
-        <span className="text-sm text-[var(--color-ink-muted)]">kg por jornal-hora</span>
-      </div>
-
-      <div className="mt-3">
-        <IntervalBar
-          point={interval.point}
-          lower={interval.lower}
-          upper={interval.upper}
-          format={(value) => fmt(value, 2)}
-          ariaLabel={`Pronóstico ${fmt(row.kghoraPred, 2)} kg por jornal-hora, con rango probable de ${fmt(interval.lower, 2)} a ${fmt(interval.upper, 2)}`}
-        />
-      </div>
-
-      <p className="metric-foot mt-2">
-        En una jornada de {JORNADA_HORAS} h eso son{' '}
-        <strong>{fmt(interval.lower * JORNADA_HORAS, 0)} a {fmt(interval.upper * JORNADA_HORAS, 0)} kg</strong>{' '}
-        por jornal, con centro en {fmt(row.kghoraPred * JORNADA_HORAS, 0)} kg.
-      </p>
-      <FigureNote>{interval.assumption} No es una garantía: es la dispersión histórica del error del modelo proyectada sobre este pronóstico.</FigureNote>
-    </div>
-  );
+  const lo = row.kghoraLo;
+  const hi = row.kghoraHi;
+  const validBand = lo !== null && hi !== null && lo <= row.kghoraPred && hi >= row.kghoraPred;
+  const hours = row.horasEfectivas ?? scenarioHours;
+  return <section className="card card-pad" aria-label="Predicción individual">
+    <div className="metric-label">Productividad pronosticada</div>
+    <p className="caption">{row.variedad} · {row.fundo} · {row.formato} · {row.fecha}</p>
+    <p className="metric-value">{fmt(row.kghoraPred)} <span className="unit">kg/jornal-hora</span></p>
+    {validBand ? <IntervalBar point={row.kghoraPred} lower={lo} upper={hi} format={v => fmt(v)} ariaLabel={`Límites entregados: ${fmt(lo)} a ${fmt(hi)} kg/jornal-hora`} /> : <p>Intervalo no disponible.</p>}
+    <FigureNote>Límites de la respuesta del servicio. Método y cobertura nominal no disponibles en este contrato; no se infieren del MAE. Versión de emisión no disponible.</FigureNote>
+    <label className="mt-3 block text-sm">Horas del escenario por jornal
+      <input className="input ml-2 w-24" type="number" min="0.5" max="24" step="0.5" value={hours} disabled={row.horasEfectivas !== null}
+        onChange={e => {const v = Number(e.target.value); if (v > 0 && v <= 24) setScenarioHours(v);}} />
+    </label>
+    <p className="metric-foot">Escenario de {hours} h: {fmt(row.kghoraPred * hours)} kg/jornal{validBand ? `; límites ${fmt(lo * hours)}–${fmt(hi * hours)}` : ''}. No equivale a dotación óptima.</p>
+  </section>;
 }
 
 const RESULT_COLUMNS: ReadonlyArray<Column<PredRow>> = [
-  { key: 'confiabilidad', header: 'Confiabilidad', render: (row) => row.confiabilidad },
+  { key: 'confiabilidad', header: 'Drift de entradas', render: (row) => row.confiabilidad },
   { key: 'variedad', header: 'Variedad', render: (row) => row.variedad },
   { key: 'fecha', header: 'Fecha', render: (row) => row.fecha },
   { key: 'kghora', header: 'KGHORA pred', render: (row) => fmt(row.kghoraPred, 3), numeric: true },
@@ -118,6 +89,7 @@ export function ResultsSection({ result }: { result: BatchRunResult }) {
         />
       </CardGrid>
 
+      <p className="caption">Bandas disponibles: {vm.rows.filter(r => r.kghoraLo !== null && r.kghoraHi !== null).length}/{vm.nPreds}. Sin reporte de drift: {vm.nPreds - vm.nOk - vm.flagged}. Fallos por variedad: {result.errors.length}.</p>
       <SinglePrediction rows={vm.rows} />
 
       {vm.alertMsg ? <Banner variant="danger" message={vm.alertMsg} /> : null}
@@ -150,7 +122,7 @@ function BatchDriftSection({ result }: { result: BatchRunResult }) {
 
   return (
     <div>
-      <SectionTitle>Confiabilidad del lote</SectionTitle>
+      <SectionTitle>Drift del lote</SectionTitle>
       {result.batchDrifts.length === 1 ? (
         <p className="caption mb-2">
           <strong>Variedad:</strong> <code>{current.variety}</code>
@@ -185,7 +157,7 @@ function RecordDriftSection({ result }: { result: BatchRunResult }) {
 
   return (
     <div>
-      <SectionTitle>Confiabilidad por pronóstico</SectionTitle>
+      <SectionTitle>Drift por pronóstico</SectionTitle>
       <div className="mb-2 max-w-xl">
         <Select
           label="Registro"

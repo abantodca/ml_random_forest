@@ -17,7 +17,7 @@ Acá se decidió lo contrario, y el motivo está en el argumento de fidelidad de
 Es decir: emular S3 mueve el descubrimiento del fallo al peor momento posible —el primer despliegue—
 en vez de al desarrollo.
 
-`src/config.py:62-68` lo fija:
+La configuración S3 y el encabezado de arquitectura de `src/config.py` lo fijan:
 
 > "Apunta SIEMPRE a un bucket S3 real (ADR-003: no usamos LocalStack). En local lo configurás vía
 > `.env` (`S3_ARTIFACTS_BUCKET=<tu-bucket>`). En AWS Batch lo inyecta la job-def. El upload ocurre al
@@ -29,8 +29,8 @@ en vez de al desarrollo.
 El entorno local usa **buckets S3 reales** con sufijo de cuenta, creados por
 `task local:ensure-buckets`:
 
-> "Crea los buckets con el mismo `ACCOUNT_SUFFIX` pero **sin versioning**, asi local y prod comparten
-> nombres sin colisionar."
+La implementación vigente (`scripts/ensure-s3-bucket.sh`) habilita **versioning**, cifrado y bloqueo
+público también en el bucket sandbox. Esto permite ejercitar lineage por VersionId en local.
 
 ## Consecuencias
 
@@ -72,7 +72,7 @@ corrida de dos horas.
 
 ## Dónde vive en el código
 
-- `src/config.py:62-74`
+- `src/config.py` — configuración S3 y contrato de backend
 - `scripts/ensure-s3-bucket.sh` — creación idempotente del bucket
 - `src/orchestration/_run_outputs.py::persist_pipeline_and_oof_locally` — persistencia local previa
   a MLflow (lo que antes cubría el comportamiento defensivo de `s3_sync.py`, ya retirado)

@@ -65,9 +65,9 @@ export const DRIFT_STATUS_VARIANT: Record<DriftStatus, Variant> = {
 };
 
 export const DRIFT_STATUS_HEADER: Record<DriftStatus, string> = {
-  ok: 'Predicción confiable',
-  warning: 'Confianza moderada',
-  alert: 'El modelo está extrapolando',
+  ok: 'Entradas dentro de referencia',
+  warning: 'Entradas inusuales',
+  alert: 'Entradas fuera de referencia',
 };
 
 /**
@@ -76,9 +76,9 @@ export const DRIFT_STATUS_HEADER: Record<DriftStatus, string> = {
  * entrenar: cuando no se parecen, la prediccion es una extrapolacion.
  */
 export const DRIFT_STATUS_MEANING: Record<DriftStatus, string> = {
-  ok: 'Los datos enviados se parecen a los del entrenamiento: la predicción está dentro de lo conocido.',
+  ok: 'Los datos enviados se parecen a los del entrenamiento: esto no acredita precisión predictiva.',
   warning:
     'Algunos datos enviados son inusuales respecto del histórico. Conviene contrastar el resultado con criterio agronómico.',
   alert:
-    'Los datos enviados quedan fuera de lo que el modelo vio al entrenar: está extrapolando y el error puede ser mucho mayor al típico.',
+    'Los datos enviados se alejan de la referencia de entrenamiento. Revise la extrapolación y la evidencia de precisión por separado.',
 };

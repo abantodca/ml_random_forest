@@ -127,12 +127,13 @@ async def upload_excel_forecasts(
         404: variedad inexistente
         503: modelo no disponible
     """
-    logger.info("Upload started: variety=%s file=%s", variety, file.filename)
+    filename = file.filename or "upload.xlsx"
+    logger.info("Upload started: variety=%s file=%s", variety, filename)
 
-    validate_upload_size(file.size, file.filename)
+    validate_upload_size(file.size, filename)
 
     contents = await file.read()
-    forecasts_data = parse_excel_to_forecasts(contents, file.filename)
+    forecasts_data = parse_excel_to_forecasts(contents, filename)
 
     result = await forecasts.create_batch(db, variety, forecasts_data)
     logger.info("Upload completed: variety=%s count=%d", variety, result.total)

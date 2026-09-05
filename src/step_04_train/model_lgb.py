@@ -29,8 +29,9 @@ _BACKEND_SPECIFIC = dict(
 def get_lgb_model(**overrides) -> TransformedTargetRegressor:
     """LGBMRegressor envuelto en TransformedTargetRegressor (log1p + cap p99.5).
 
-    `objective='regression_l1'` (= MAE nativo). Alinea la loss interna con la
-    metrica de seleccion (MAE en Optuna y MAPE de negocio para el campeon).
+    `objective='regression_l1'` minimiza MAE en el target transformado.
+    Optuna evalúa tras invertir log1p, en KG/JR_H; el campeón usa MAPE de
+    negocio. Son objetivos distintos y su desempeño se verifica con OOF.
 
     Usa `EarlyStoppingLGBMRegressor`: cada fit carva un holdout interno y
     corta los arboles cuando el MAE de validacion deja de mejorar
@@ -47,4 +48,4 @@ def get_lgb_model(**overrides) -> TransformedTargetRegressor:
     return wrap_with_log_target(EarlyStoppingLGBMRegressor(**params))
 
 
-get_lgb_model.__doc__ = get_lgb_model.__doc__.format(parallelism=_PARALLELISM_DOCSTRING)
+get_lgb_model.__doc__ = (get_lgb_model.__doc__ or "").format(parallelism=_PARALLELISM_DOCSTRING)

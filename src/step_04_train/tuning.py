@@ -26,12 +26,14 @@ import logging
 import time
 import warnings
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import optuna
 import pandas as pd
 from optuna.exceptions import ExperimentalWarning
 from optuna.trial import TrialState
+from sklearn.base import clone
 from sklearn.metrics import mean_absolute_error, r2_score
 from sklearn.pipeline import Pipeline
 
@@ -41,6 +43,8 @@ from src.config import (  # noqa: E402  (filterwarnings debe ir antes)
     ADAPT_FOLDS_ROWS_PER_INNER,
     ADAPT_FOLDS_ROWS_PER_OUTER,
     ADAPT_FOLDS_TO_N,
+    CV_OUTER_STRATEGY,
+    DUAL_CV_REPORT,
     INNER_CV_FOLDS,
     OOF_ENSEMBLE_K,
     OUTER_CV_FOLDS,
@@ -111,7 +115,6 @@ def _make_study(
         if ENABLE_PRUNER
         else optuna.pruners.NopPruner()
     )
-    common = {"direction": "minimize", "sampler": sampler, "pruner": pruner}
     study = None
     if study_name and OPTUNA_STORAGE_URL:
         try:
@@ -119,7 +122,9 @@ def _make_study(
                 study_name=study_name,
                 storage=OPTUNA_STORAGE_URL,
                 load_if_exists=True,
-                **common,
+                direction="minimize",
+                sampler=sampler,
+                pruner=pruner,
             )
             done = sum(t.state.is_finished() for t in study.get_trials(deepcopy=False))
             if done:
@@ -128,7 +133,11 @@ def _make_study(
             logger.warning(f"Optuna storage no disponible ({exc}); estudio en memoria (sin resume)")
             study = None
     if study is None:
-        study = optuna.create_study(**common)
+        study = optuna.create_study(
+            direction="minimize",
+            sampler=sampler,
+            pruner=pruner,
+        )
     if warm_start_params:
         with contextlib.suppress(Exception):
             study.enqueue_trial(warm_start_params, skip_if_exists=True)
@@ -138,7 +147,7 @@ def _make_study(
 def _build_pipeline(preprocessor: Pipeline, model_type: str) -> Pipeline:
     return Pipeline(
         steps=[
-            ("preprocessor", preprocessor),
+            ("preprocessor", clone(preprocessor)),
             ("regressor", _build_model(model_type)),
         ]
     )
@@ -221,6 +230,7 @@ def _objective(
     params = suggest_full_params(trial, model_type, n_rows=n_rows)
     scores: list[float] = []
     gaps: list[float] = []
+    fold_diagnostics: list[dict] = []
     for step, (tr_i, te_i) in enumerate(inner_cv.split(X_train, strat_label_train)):
         Xt = X_train.iloc[tr_i]
         Xv = X_train.iloc[te_i]
@@ -240,28 +250,87 @@ def _objective(
         fit_with_optional_sample_weight(pipe_local, Xt, yt, sample_weight=sw_fold)
         val_mae = _fold_score(yv, pipe_local.predict(Xv))
         scores.append(val_mae)
+        fitted_model = pipe_local["regressor"].regressor_
+        best_iteration = getattr(fitted_model, "best_iteration_", None)
+        if best_iteration is None:
+            iteration_zero_based = getattr(fitted_model, "best_iteration", None)
+            best_iteration = (iteration_zero_based + 1 if iteration_zero_based is not None else None)
+        estimator_limit = fitted_model.get_params().get("n_estimators")
+        n_features = getattr(fitted_model, "n_features_in_", None)
+        fold_diagnostics.append({
+            "n_train": len(Xt), "n_validation": len(Xv), "score": val_mae,
+            "n_features": int(n_features) if n_features is not None else None,
+            "best_iteration": int(best_iteration) if best_iteration is not None else None,
+            "estimator_limit": estimator_limit,
+            "near_estimator_limit": bool(best_iteration and estimator_limit
+                                         and best_iteration >= 0.95 * estimator_limit),
+        })
+        trial.set_user_attr("inner_fold_diagnostics", fold_diagnostics)
         trial.report(float(np.mean(scores)), step)
         if trial.should_prune():
             raise optuna.TrialPruned()
         if track_gap:
             train_mae = _fold_score(yt, pipe_local.predict(Xt))
             gaps.append(max(0.0, val_mae - train_mae))
+    if not scores:
+        raise ValueError("Inner CV no produjo folds; revisar fechas y tamaño del train")
     penalty = OPTUNA_OBJECTIVE_STD_PENALTY * float(np.std(scores))
     if track_gap and gaps:
         penalty += OPTUNA_OBJECTIVE_GAP_PENALTY * float(np.mean(gaps))
     return float(np.mean(scores)) + penalty
 
 
-def _data_fingerprint(X: pd.DataFrame) -> str:
-    """Hash corto y determinista de los datos de la variedad.
+def _data_fingerprint(
+    X: pd.DataFrame,
+    y: pd.Series,
+    model_type: str,
+    variety_cfg=None,
+    training_contract=None,
+) -> str:
+    """Hash corto del contrato completo que determina un estudio Optuna.
 
-    Sirve para nombrar el estudio persistido: data nueva -> fingerprint nuevo
-    -> estudio nuevo (no se mezclan valores calculados sobre otro dataset).
+    Incluye X, y, backend, configuración por variedad y el código Python de
+    `src/`. Así nunca se reanudan trials calculados con otro target, objetivo,
+    feature engineering o implementación, aunque X no haya cambiado.
     """
     import hashlib
 
-    payload = pd.util.hash_pandas_object(X, index=False).values.tobytes()
-    return hashlib.sha1(payload).hexdigest()[:12]
+    from src import config as cfg
+    from src.config import BASE_DIR
+
+    digest = hashlib.sha256()
+    digest.update(pd.util.hash_pandas_object(X, index=True).values.tobytes())
+    digest.update(pd.util.hash_pandas_object(y, index=True).values.tobytes())
+    digest.update(repr(tuple(zip(X.columns, X.dtypes.astype(str), strict=True))).encode())
+    digest.update(str(y.dtype).encode())
+    digest.update(model_type.encode())
+    # Los valores efectivos pueden cambiar vía entorno sin cambiar src/.
+    # Solo se guardan sus hashes; no se incluyen credenciales ni conexiones.
+    prefixes = ("OPTUNA_OBJECTIVE", "OBJECTIVE_", "SAMPLE_WEIGHT", "ENABLE_",
+                "IMPUTER_", "EARLY_STOPPING_", "CV_", "OOF_", "ADAPT_",
+                "RARE_", "SKEW_", "TARGET_", "EXANTE_", "SEASON_", "MAPE_",
+                "TEMPORAL_", "NUMERIC_", "CATEGORICAL_", "MISSING_",
+                "RANDOM_STATE", "INNER_", "OUTER_", "N_ESTIMATORS")
+    effective = sorted((name, value) for name, value in vars(cfg).items()
+                       if name.startswith(prefixes))
+    digest.update(repr(effective).encode())
+    from src.step_04_train import search_spaces
+
+    space_config = sorted((name, value) for name, value in vars(search_spaces).items()
+                          if name.isupper() and isinstance(value, (str, int, float, bool)))
+    digest.update(repr(space_config).encode())
+    digest.update(repr(training_contract).encode())
+    if variety_cfg is not None:
+        digest.update(repr(sorted(vars(variety_cfg).items())).encode())
+    for path in sorted((BASE_DIR / "src").rglob("*.py")):
+        digest.update(str(path.relative_to(BASE_DIR)).encode())
+        digest.update(path.read_bytes())
+    for name in ("pyproject.toml", "uv.lock"):
+        path = BASE_DIR / name
+        if path.exists():
+            digest.update(name.encode())
+            digest.update(path.read_bytes())
+    return digest.hexdigest()[:16]
 
 
 def _adapt_folds_to_n(n: int, outer_folds: int, inner_folds: int) -> tuple[int, int]:
@@ -459,19 +528,28 @@ def _run_outer_cv_loop(
             emit_log=False,
         )
         study = _make_study(random_state + fold_idx)
-        study.optimize(
-            lambda trial, X_tr=X_tr, y_tr=y_tr, sw_tr=sw_tr, strat_tr=strat_tr: _objective(
+
+        def fold_objective(
+            trial: optuna.Trial,
+            X_fold: pd.DataFrame = X_tr,
+            y_fold: pd.Series = y_tr,
+            strat_fold: pd.Series | None = strat_tr,
+        ) -> float:
+            return _objective(
                 trial,
-                X_tr,
-                y_tr,
+                X_fold,
+                y_fold,
                 preprocessor,
                 inner_cv,
                 model_type,
                 use_sample_weights=use_sample_weights,
                 variety_cfg=variety_cfg,
-                strat_label_train=strat_tr,
+                strat_label_train=strat_fold,
                 n_rows=n,
-            ),
+            )
+
+        study.optimize(
+            fold_objective,
             n_trials=n_trials,
             show_progress_bar=False,
             gc_after_trial=True,
@@ -480,12 +558,14 @@ def _run_outer_cv_loop(
 
         best_pipeline = _build_pipeline(preprocessor, model_type)
         best_pipeline.set_params(**study.best_params)
-        fit_with_optional_sample_weight(best_pipeline, X_tr, y_tr, sample_weight=sw_tr)
+        evaluated_pipeline = OOFEnsembleRegressor(
+            base_pipeline=best_pipeline, n_models=OOF_ENSEMBLE_K, random_state=random_state,
+        ).fit(X_tr, y_tr, sample_weight=sw_tr)
 
-        y_pred_te = best_pipeline.predict(X_te)
+        y_pred_te = evaluated_pipeline.predict(X_te)
         mae_test = float(mean_absolute_error(y_te, y_pred_te))
         r2_test = float(r2_score(y_te, y_pred_te))
-        y_pred_tr = best_pipeline.predict(X_tr)
+        y_pred_tr = evaluated_pipeline.predict(X_tr)
         mae_train = float(mean_absolute_error(y_tr, y_pred_tr))
 
         baseline = HierarchicalMedianRegressor().fit(X_tr, y_tr)
@@ -532,6 +612,39 @@ def _aggregate_nested_metrics(res: _OuterFoldResults) -> dict[str, float]:
         "baseline_hierarchical_mae_mean": baseline_mae,
         "baseline_hierarchical_mae_std": float(np.std(res.baseline_mae)),
         "baseline_skill_mae": mae_skill_score(model_mae, baseline_mae),
+    }
+
+
+def _temporal_metrics_from_nested_oof(
+    res: _OuterFoldResults,
+    y: pd.Series,
+) -> dict[str, float]:
+    """Promoción-safe: métricas del outer temporal con tuning dentro del fold."""
+    from src.config import TEMPORAL_MAPE_REL_FLOOR
+    from src.step_05_evaluate.metrics import mape_safe
+
+    y_arr = np.asarray(y, dtype=float)
+    mask = np.isfinite(y_arr) & np.isfinite(res.oof_pred)
+    if not mask.any():
+        return {"temporal_validation_nested": 0.0}
+    median_abs = float(np.nanmedian(np.abs(y_arr[mask])))
+    floor = max(1e-9, TEMPORAL_MAPE_REL_FLOOR * median_abs)
+    model_mae = float(mean_absolute_error(y_arr[mask], res.oof_pred[mask]))
+    baseline_mask = mask & np.isfinite(res.baseline_oof_pred)
+    baseline_mae = (
+        float(mean_absolute_error(y_arr[baseline_mask], res.baseline_oof_pred[baseline_mask]))
+        if baseline_mask.any()
+        else float("nan")
+    )
+    return {
+        "temporal_mape_oof": mape_safe(y_arr[mask], res.oof_pred[mask], min_denom=floor),
+        "temporal_r2_oof": float(r2_score(y_arr[mask], res.oof_pred[mask])),
+        "temporal_mae_test_mean": model_mae,
+        "temporal_baseline_mae_mean": baseline_mae,
+        "temporal_baseline_skill_mae": mae_skill_score(model_mae, baseline_mae),
+        "temporal_n_oof": float(mask.sum()),
+        "temporal_n_folds": float(len(res.mae_test)),
+        "temporal_validation_nested": 1.0,
     }
 
 
@@ -663,6 +776,9 @@ def _temporal_honesty_check(
             "temporal_n_oof": float(base_mask.sum()),
             "temporal_n_folds": float(k_folds),
             "temporal_mape_n_excluded": float(n_mape_excl),
+            # Params elegidos antes con todos los años: diagnóstico útil,
+            # pero no evidencia independiente para promoción.
+            "temporal_validation_nested": 0.0,
         }
         if final_holdout is not None:
             holdout_y, holdout_pred, holdout_baseline_pred, holdout_year = final_holdout
@@ -813,6 +929,133 @@ def _fit_final_ensemble(
     return ensemble
 
 
+@dataclass(frozen=True)
+class _CVPlan:
+    outer_cv: Any
+    inner_cv: Any
+    strat_label: pd.Series | None
+    strategy: str
+    outer_folds: int
+    inner_folds: int
+
+
+def _build_cv_plan(
+    X: pd.DataFrame,
+    *,
+    outer_folds: int,
+    inner_folds: int,
+    random_state: int,
+    outer_strategy: str | None,
+    logger,
+) -> _CVPlan:
+    requested_outer, requested_inner = outer_folds, inner_folds
+    outer_folds, inner_folds = _adapt_folds_to_n(len(X), outer_folds, inner_folds)
+    if (outer_folds, inner_folds) != (requested_outer, requested_inner):
+        logger.info(
+            f"Folds n-adaptativos (n={len(X)}): outer {requested_outer}->{outer_folds}, "
+            f"inner {requested_inner}->{inner_folds}"
+        )
+
+    outer_cv, inner_cv, strat_label, strategy = build_cv_splitters(
+        X,
+        outer_folds,
+        inner_folds,
+        random_state,
+        outer_strategy=outer_strategy,
+    )
+    effective_outer_folds = outer_cv.get_n_splits(X)
+    if effective_outer_folds < 1:
+        raise ValueError(
+            "La historia no permite construir ningún outer fold temporal; "
+            "revisa fechas y TEMPORAL_CV_MIN_TRAIN_YEARS."
+        )
+    return _CVPlan(
+        outer_cv=outer_cv,
+        inner_cv=inner_cv,
+        strat_label=strat_label,
+        strategy=strategy,
+        outer_folds=effective_outer_folds,
+        inner_folds=inner_folds,
+    )
+
+
+def _log_cv_plan(
+    plan: _CVPlan,
+    *,
+    model_type: str,
+    n_trials: int,
+    final_trials: int,
+    skip_final_tuning: bool,
+    logger,
+) -> None:
+    final_trial_count = 0 if skip_final_tuning else final_trials
+    total_trials = plan.outer_folds * n_trials + final_trial_count
+    logger.info(
+        f"Nested CV inicio | model={model_type} | outer={plan.outer_folds} | "
+        f"inner={plan.inner_folds} | trials/fold={n_trials} | "
+        f"final_trials={final_trial_count} | trials_total={total_trials}"
+    )
+    if plan.strategy.startswith("temporal_"):
+        logger.info(
+            f"CV temporal | outer={plan.strategy} | inner=purged_date | gap_periods configurado"
+        )
+    elif plan.strat_label is not None:
+        logger.info(
+            f"CV stratified by {plan.strategy} | "
+            f"n_estratos={plan.strat_label.nunique()} | "
+            f"min_n_per_strato={int(plan.strat_label.value_counts().min())}"
+        )
+    else:
+        logger.info(
+            "CV NO estratificado (variedad sin variabilidad util en FUNDO/FORMATO; KFold normal)"
+        )
+
+
+def _select_final_training_window(
+    X: pd.DataFrame,
+    y: pd.Series,
+    strat_label: pd.Series | None,
+    variety_cfg,
+    logger,
+) -> tuple[pd.DataFrame, pd.Series, pd.Series | None, int | None]:
+    from src.config import DATE_COLUMN
+
+    window_days = getattr(variety_cfg, "training_window_days", None)
+    if window_days is None:
+        return X, y, strat_label, None
+
+    reference_date = pd.to_datetime(X[DATE_COLUMN]).max()
+    X_final, y_final, keep_final = recent_training_window(
+        X,
+        y,
+        window_days=window_days,
+        reference_date=reference_date,
+    )
+    strat_final = strat_label.loc[keep_final] if strat_label is not None else None
+    logger.info(
+        f"Refit temporal | ventana={window_days}d | "
+        f"train_rows={len(X)}->{len(X_final)} | "
+        f"reference={reference_date.date()}"
+    )
+    return X_final, y_final, strat_final, window_days
+
+
+def _final_study_name(
+    X: pd.DataFrame,
+    y: pd.Series,
+    model_type: str,
+    variety_cfg,
+    training_contract=None,
+) -> str | None:
+    from src.config import OPTUNA_STORAGE_URL
+
+    if not OPTUNA_STORAGE_URL:
+        return None
+    variety = getattr(variety_cfg, "variety", None) or "novar"
+    fingerprint = _data_fingerprint(X, y, model_type, variety_cfg, training_contract)
+    return f"final_{variety}_{model_type}_{fingerprint}"
+
+
 def perform_nested_cv(
     X: pd.DataFrame,
     y: pd.Series,
@@ -856,75 +1099,29 @@ def perform_nested_cv(
     nested_metrics   : dict con MAE/R2 mean y std (test, train, gap).
     oof              : dict con `y_true`, `y_pred` y `fold_id`.
     """
-    outer_folds = outer_folds or OUTER_CV_FOLDS
-    inner_folds = inner_folds or INNER_CV_FOLDS
+    requested_outer_folds = outer_folds or OUTER_CV_FOLDS
+    requested_inner_folds = inner_folds or INNER_CV_FOLDS
     final_trials = final_trials if final_trials is not None else n_trials
-
-    _o0, _i0 = outer_folds, inner_folds
-    outer_folds, inner_folds = _adapt_folds_to_n(len(X), outer_folds, inner_folds)
-    if (outer_folds, inner_folds) != (_o0, _i0):
-        logger.info(
-            f"Folds n-adaptativos (n={len(X)}): outer {_o0}->{outer_folds}, "
-            f"inner {_i0}->{inner_folds}"
-        )
-
     effective_outer_strategy = getattr(variety_cfg, "cv_outer_strategy", None)
-    outer_cv, inner_cv, strat_label, strat_strategy = build_cv_splitters(
+    cv_plan = _build_cv_plan(
         X,
-        outer_folds,
-        inner_folds,
-        random_state,
+        outer_folds=requested_outer_folds,
+        inner_folds=requested_inner_folds,
+        random_state=random_state,
         outer_strategy=effective_outer_strategy,
+        logger=logger,
     )
-    outer_folds = outer_cv.get_n_splits(X)
-    if outer_folds < 1:
-        raise ValueError(
-            "La historia no permite construir ningún outer fold temporal; "
-            "revisa fechas y TEMPORAL_CV_MIN_TRAIN_YEARS."
-        )
-
-    total_trials = outer_folds * n_trials + (0 if skip_final_tuning else final_trials)
-    logger.info(
-        f"Nested CV inicio | model={model_type} | outer={outer_folds} | "
-        f"inner={inner_folds} | trials/fold={n_trials} | "
-        f"final_trials={0 if skip_final_tuning else final_trials} | "
-        f"trials_total={total_trials}"
+    _log_cv_plan(
+        cv_plan,
+        model_type=model_type,
+        n_trials=n_trials,
+        final_trials=final_trials,
+        skip_final_tuning=skip_final_tuning,
+        logger=logger,
     )
-    if strat_strategy.startswith("temporal_"):
-        logger.info(
-            f"CV temporal | outer={strat_strategy} | inner=purged_date | gap_periods configurado"
-        )
-    elif strat_label is not None:
-        logger.info(
-            f"CV stratified by {strat_strategy} | "
-            f"n_estratos={strat_label.nunique()} | "
-            f"min_n_per_strato={int(strat_label.value_counts().min())}"
-        )
-    else:
-        logger.info(
-            "CV NO estratificado (variedad sin variabilidad util en FUNDO/FORMATO; KFold normal)"
-        )
-
-    from src.config import DATE_COLUMN
-
-    X_final, y_final = X, y
-    strat_final = strat_label
-    window_days = getattr(variety_cfg, "training_window_days", None)
-    if window_days is not None:
-        reference_date = pd.to_datetime(X[DATE_COLUMN]).max()
-        X_final, y_final, keep_final = recent_training_window(
-            X,
-            y,
-            window_days=window_days,
-            reference_date=reference_date,
-        )
-        if strat_label is not None:
-            strat_final = strat_label.loc[keep_final]
-        logger.info(
-            f"Refit temporal | ventana={window_days}d | "
-            f"train_rows={len(X)}->{len(X_final)} | "
-            f"reference={reference_date.date()}"
-        )
+    X_final, y_final, strat_final, window_days = _select_final_training_window(
+        X, y, cv_plan.strat_label, variety_cfg, logger
+    )
 
     from src.step_04_train.warm_start import build_warm_start_params
 
@@ -932,12 +1129,13 @@ def perform_nested_cv(
         getattr(variety_cfg, "variety", None), model_type, logger
     )
 
-    from src.config import OPTUNA_STORAGE_URL
-
-    final_study_name = None
-    if OPTUNA_STORAGE_URL:
-        variety = getattr(variety_cfg, "variety", None) or "novar"
-        final_study_name = f"final_{variety}_{model_type}_{_data_fingerprint(X_final)}"
+    final_study_name = _final_study_name(
+        X_final, y_final, model_type, variety_cfg,
+        training_contract=(random_state, use_sample_weights,
+                           sorted(preprocessor.get_params(deep=True).items()),
+                           type(cv_plan.inner_cv).__name__,
+                           sorted(vars(cv_plan.inner_cv).items())),
+    )
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     t0 = time.perf_counter()
@@ -947,20 +1145,24 @@ def perform_nested_cv(
         y=y,
         preprocessor=preprocessor,
         model_type=model_type,
-        outer_cv=outer_cv,
-        inner_cv=inner_cv,
-        strat_label=strat_label,
+        outer_cv=cv_plan.outer_cv,
+        inner_cv=cv_plan.inner_cv,
+        strat_label=cv_plan.strat_label,
         use_sample_weights=use_sample_weights,
         variety_cfg=variety_cfg,
         n_trials=n_trials,
         final_trials=final_trials,
         skip_final_tuning=skip_final_tuning,
-        outer_folds=outer_folds,
+        outer_folds=cv_plan.outer_folds,
         random_state=random_state,
         t0=t0,
         logger=logger,
     )
     nested_metrics = _aggregate_nested_metrics(fold_results)
+    nested_metrics["evaluation_ensemble_k"] = float(OOF_ENSEMBLE_K)
+    active_outer_strategy = effective_outer_strategy or CV_OUTER_STRATEGY
+    if active_outer_strategy == "temporal_year":
+        nested_metrics.update(_temporal_metrics_from_nested_oof(fold_results, y))
     if window_days is not None:
         nested_metrics["training_window_days"] = float(window_days)
         nested_metrics["training_window_rows"] = float(len(X_final))
@@ -977,7 +1179,7 @@ def perform_nested_cv(
         X=X_final,
         y=y_final,
         preprocessor=preprocessor,
-        inner_cv=inner_cv,
+        inner_cv=cv_plan.inner_cv,
         model_type=model_type,
         use_sample_weights=use_sample_weights,
         variety_cfg=variety_cfg,
@@ -990,9 +1192,6 @@ def perform_nested_cv(
         study_name=final_study_name,
     )
 
-    from src.config import CV_OUTER_STRATEGY, DUAL_CV_REPORT
-
-    active_outer_strategy = effective_outer_strategy or CV_OUTER_STRATEGY
     if DUAL_CV_REPORT and active_outer_strategy != "temporal_year":
         nested_metrics.update(
             _temporal_honesty_check(

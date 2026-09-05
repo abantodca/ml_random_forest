@@ -154,7 +154,7 @@ export function Verdict({
           {sub ? <p className="verdict-sub">{sub}</p> : null}
         </div>
         {figure ? (
-          <div className="shrink-0 text-right">
+          <div className="w-full min-w-0 text-left sm:max-w-xs sm:text-right">
             <div className="hero-figure-label">{figure.label}</div>
             <div className="hero-figure">{figure.value}</div>
             {figure.foot ? <div className="hero-figure-foot">{figure.foot}</div> : null}

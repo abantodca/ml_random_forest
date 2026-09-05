@@ -37,7 +37,7 @@ const COLUMNS: ReadonlyArray<Column<ForecastRecord>> = [
     header: 'KGHORA Pred',
     render: (item) => fmt(item.kghoraPred),
     numeric: true,
-    help: 'kg/h',
+    help: 'kg/jornal-hora',
   },
 ];
 
@@ -95,7 +95,7 @@ export function HistoryTab({ allNames }: { allNames: readonly string[] }) {
       {error ? <Banner variant="danger" message={`Error: ${error.message}`} /> : null}
       {isFetching ? <Spinner text="Cargando pronósticos..." /> : null}
 
-      {applied !== null && !isFetching && items.length === 0 ? (
+      {applied !== null && !isFetching && !error && items.length === 0 ? (
         <EmptyState
           title="Sin pronósticos con esos filtros"
           icon="search"
@@ -177,6 +177,9 @@ function DetailPanel({ item }: { item: ForecastRecord }) {
     ['Horas Efectivas', item.horasEfectivas === null ? '—' : String(item.horasEfectivas)],
     ['KGHORA Pred', fmt(item.kghoraPred, 4)],
     ['KGJN Pred', fmt(item.kgjnPred, 4)],
+    ['Límite inferior API', fmt(item.kghoraLo, 4)],
+    ['Límite superior API', fmt(item.kghoraHi, 4)],
+    ['Versión de emisión', 'No disponible'],
   ];
 
   return (

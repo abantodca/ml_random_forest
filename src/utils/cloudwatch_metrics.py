@@ -10,11 +10,17 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Final
 
 log = logging.getLogger(__name__)
 
-NAMESPACE: Final[str] = "ml-training/Training"
+
+def _metric_namespace() -> str:
+    """Namespace alineado con Terraform, también para PROJECT no default."""
+    explicit = os.environ.get("CLOUDWATCH_METRIC_NAMESPACE", "").strip()
+    if explicit:
+        return explicit
+    project = os.environ.get("PROJECT", "ml-training").strip() or "ml-training"
+    return f"{project}/Training"
 
 
 def emit_mape_metric(variety: str, mape_value: float) -> None:
@@ -34,7 +40,7 @@ def emit_mape_metric(variety: str, mape_value: float) -> None:
     try:
         cw = boto3.client("cloudwatch")
         cw.put_metric_data(
-            Namespace=NAMESPACE,
+            Namespace=_metric_namespace(),
             MetricData=[
                 {
                     "MetricName": "MAPE",

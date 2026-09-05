@@ -35,7 +35,10 @@ Decisiones de ROBUSTEZ y SEGURIDAD (lo que lo hace seguro):
 
 from __future__ import annotations
 
+from typing import SupportsFloat, cast
+
 from src import config
+from src.utils.model_registry import SERVING_ALIASES, registered_model_name
 
 _SIGNATURE_KEY: dict[str, str] = {
     "lgb": "regressor__regressor__num_leaves",
@@ -150,13 +153,17 @@ def _clip_to_grid(params: dict[str, object], model_type: str) -> dict[str, objec
     p = dict(params)
     depth = TREE_MAX_DEPTH
     if _DEPTH_KEY in p:
-        depth = max(3, min(int(p[_DEPTH_KEY]), TREE_MAX_DEPTH))
+        depth = max(
+            3,
+            min(int(float(cast(SupportsFloat | str, p[_DEPTH_KEY]))), TREE_MAX_DEPTH),
+        )
         p[_DEPTH_KEY] = depth
 
     leaves_key = _LEAVES_KEY.get(model_type)
     if leaves_key and leaves_key in p:
         lo, hi = leaves_bounds(model_type, depth, TREE_MAX_LEAVES)
-        p[leaves_key] = max(lo, min(int(p[leaves_key]), hi))
+        leaves = int(float(cast(SupportsFloat | str, p[leaves_key])))
+        p[leaves_key] = max(lo, min(leaves, hi))
     return p
 
 
@@ -168,14 +175,22 @@ def _is_same_backend(space_params: dict, model_type: str) -> bool:
 
 
 def _fetch_champion_space(client, model_name: str) -> tuple[dict, str, str, dict] | None:
-    """(params del search space, version, run_id, metrics) del campeon registrado
-    mas reciente, o None si no hay versiones. Filtra metadata (git/sha/n_rows...):
+    """(params del search space, version, run_id, metrics) del campeón servido
+    por alias, o None si no hay alias servido. Filtra metadata (git/sha/n_rows...):
     deja solo las claves del espacio (regressor__/preprocessor__). `metrics` trae
     las metricas del run (para el guard anti-overfit del caller)."""
-    versions = client.search_model_versions(f"name='{model_name}'")
-    if not versions:
+    from mlflow.exceptions import MlflowException
+
+    latest = None
+    for alias in SERVING_ALIASES:
+        try:
+            latest = client.get_model_version_by_alias(model_name, alias)
+            break
+        except MlflowException as exc:
+            if getattr(exc, "error_code", "") != "RESOURCE_DOES_NOT_EXIST":
+                raise
+    if latest is None:
         return None
-    latest = max(versions, key=lambda mv: int(mv.version))
     run_data = client.get_run(latest.run_id).data
     raw = run_data.params or {}
     space = {k: v for k, v in raw.items() if k.startswith(_SPACE_PREFIXES)}
@@ -210,7 +225,7 @@ def build_warm_start_params(variety: str | None, model_type: str, logger) -> dic
         return None
 
     tag = f"[{variety}/{model_type}] warm-start"
-    model_name = f"{config.MODEL_REGISTRY_PREFIX}{variety}".strip("_")
+    model_name = registered_model_name(variety)
     try:
         import mlflow
 
@@ -236,7 +251,7 @@ def build_warm_start_params(variety: str | None, model_type: str, logger) -> dic
         logger.info(
             f"{tag} ON | siembra desde {model_name} v{version} (run={run_id[:8]}) | "
             f"{len(seed)} params (depth={seed.get(_DEPTH_KEY)}, "
-            f"leaves={seed.get(_LEAVES_KEY.get(model_type))})"
+            f"leaves={seed.get(_LEAVES_KEY.get(model_type, ''))})"
             + (f" | {dropped} descartados (fuera del espacio vigente)" if dropped else "")
         )
         return seed

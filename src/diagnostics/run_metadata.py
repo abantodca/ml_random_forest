@@ -40,7 +40,7 @@ def _git_info(repo_root: Path | None = None) -> dict[str, str]:
     env_sha = os.environ.get("GIT_SHA", "").strip()
     if env_sha and env_sha != "unknown":
         return {
-            "git_commit": env_sha[:12],
+            "git_commit": env_sha,
             "git_dirty": os.environ.get("GIT_DIRTY", "unknown"),
         }
 
@@ -59,7 +59,7 @@ def _git_info(repo_root: Path | None = None) -> dict[str, str]:
             stderr=subprocess.DEVNULL,
         ).decode("utf-8")
         dirty = "true" if status.strip() else "false"
-        return {"git_commit": sha[:12], "git_dirty": dirty}
+        return {"git_commit": sha, "git_dirty": dirty}
     except (subprocess.CalledProcessError, FileNotFoundError):
         return {"git_commit": "unknown", "git_dirty": "unknown"}
 
@@ -75,7 +75,7 @@ def _dataset_hash(file_path: Path, chunk: int = 1024 * 1024) -> str:
             if not block:
                 break
             h.update(block)
-    return h.hexdigest()[:16]
+    return h.hexdigest()
 
 
 def collect_run_metadata(
@@ -95,8 +95,45 @@ def collect_run_metadata(
     tags["dataset_path"] = str(training_file.name)
     tags["dataset_n_rows"] = str(n_rows)
     tags["dataset_n_cols"] = str(n_cols)
+    tags["seed"] = os.environ.get("SEED", "42")
+    env_lineage = {
+        "training_invocation_id": "TRAINING_INVOCATION_ID",
+        "image_digest": "IMAGE_DIGEST",
+        "dataset_s3_bucket": "DATASET_S3_BUCKET",
+        "dataset_s3_key": "DATASET_S3_KEY",
+        "dataset_s3_version_id": "DATASET_S3_VERSION_ID",
+        "dataset_s3_etag": "DATASET_S3_ETAG",
+        "dataset_s3_size": "DATASET_S3_SIZE",
+    }
+    for tag_name, env_name in env_lineage.items():
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            tags[tag_name] = value
     if "IMAGE_TAG" in os.environ:
         tags["docker_image_tag"] = os.environ["IMAGE_TAG"]
     if "GIT_SHA" in os.environ:
-        tags["docker_git_sha"] = os.environ["GIT_SHA"][:12]
+        tags["docker_git_sha"] = os.environ["GIT_SHA"]
     return tags
+
+
+def build_run_key(
+    *,
+    dataset_sha256: str,
+    dataset_s3_version_id: str,
+    git_commit: str,
+    tuning: str,
+    variety: str,
+    model_type: str,
+    seed: str,
+) -> str:
+    """Identidad determinista de un intento de entrenamiento."""
+    fields = (
+        dataset_sha256,
+        dataset_s3_version_id or "unversioned",
+        git_commit,
+        tuning,
+        variety,
+        model_type,
+        seed,
+    )
+    return hashlib.sha256("|".join(fields).encode("utf-8")).hexdigest()

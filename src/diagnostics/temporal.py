@@ -46,6 +46,13 @@ class TemporalProfile:
     kpss: TestResult
     stl_trend_strength: float | None = None
     stl_seasonal_strength: float | None = None
+    n_observations: int = 0
+    n_calendar_periods: int = 0
+    n_missing_periods: int = 0
+    period_start: str | None = None
+    period_end: str | None = None
+    time_basis: str = "observaciones"
+    notes: str = ""
 
 
 @dataclass
@@ -68,7 +75,7 @@ def compute_acf_pacf(x: pd.Series, n_lags: int = 20) -> tuple[list[float], list[
 
     x_clean = x.dropna()
     n = len(x_clean)
-    if n < n_lags + 5:
+    if n < 8:
         return [], [], []
     actual_lags = min(n_lags, n // 2 - 1)
     try:
@@ -112,6 +119,15 @@ def profile_temporal(name: str, x: pd.Series, period: int = 12) -> TemporalProfi
     `period` = perido estacional asumido (12 = mensual). Si la serie viene
     diaria, ajustar a 365; semanal, 52.
     """
+    if x.dropna().nunique() < 2:
+        def unavailable(test_name: str) -> TestResult:
+            return TestResult(name=test_name, notes="Serie constante o sin datos suficientes")
+        return TemporalProfile(
+            name=name, acf=[], pacf=[], significant_lags=[],
+            durbin_watson=unavailable("Durbin-Watson"),
+            ljung_box_10=unavailable("Ljung-Box"), adf=unavailable("ADF"),
+            kpss=unavailable("KPSS"), n_observations=int(x.notna().sum()),
+        )
     acf_v, pacf_v, sig = compute_acf_pacf(x, n_lags=20)
     ts, ss = stl_strengths(x, period=period)
     return TemporalProfile(
@@ -119,13 +135,45 @@ def profile_temporal(name: str, x: pd.Series, period: int = 12) -> TemporalProfi
         acf=acf_v,
         pacf=pacf_v,
         significant_lags=sig,
-        durbin_watson=durbin_watson(x),
+        durbin_watson=durbin_watson(x - x.mean()),
         ljung_box_10=ljung_box(x, lags=10),
         adf=adf_test(x),
         kpss=kpss_test(x),
         stl_trend_strength=ts,
         stl_seasonal_strength=ss,
+        n_observations=int(x.notna().sum()),
     )
+
+
+def monthly_temporal_profile(name: str, values: pd.Series, dates: pd.Series) -> TemporalProfile:
+    """Diagnóstico mensual sobre el bloque observado continuo más largo.
+
+    Varias cosechas por día no equivalen a varios días. No se interpolan
+    meses sin observaciones ni se comprime el calendario eliminando huecos.
+    Es una serie global descriptiva, no un efecto causal dentro de cada fundo.
+    """
+    if len(values) != len(dates):
+        raise ValueError("Valores y fechas deben estar alineados")
+    frame = pd.DataFrame({
+        "date": pd.to_datetime(dates.to_numpy(), errors="coerce"),
+        "value": pd.to_numeric(values.to_numpy(), errors="coerce"),
+    }).dropna(subset=["date"])
+    frame.loc[~np.isfinite(frame["value"]), "value"] = np.nan
+    monthly = frame.set_index("date")["value"].resample("MS").median()
+    blocks = [block.dropna() for _, block in monthly.groupby(monthly.isna().cumsum())]
+    longest = max(blocks, key=len) if blocks else pd.Series(dtype=float)
+    profile = profile_temporal(name, longest, period=12)
+    profile.time_basis = "meses consecutivos (mediana mensual)"
+    profile.n_calendar_periods = len(monthly)
+    profile.n_missing_periods = int(monthly.isna().sum())
+    profile.period_start = str(longest.index.min()) if len(longest) else None
+    profile.period_end = str(longest.index.max()) if len(longest) else None
+    profile.notes = (
+        f"Bloque mensual continuo más largo: {len(longest)}/{len(monthly)} meses; "
+        f"{profile.n_missing_periods} meses sin datos. Sin interpolación. "
+        "Mezcla global de fundos/formatos; no prueba causalidad ni necesidad de lags."
+    )
+    return profile
 
 
 def population_stability_index(

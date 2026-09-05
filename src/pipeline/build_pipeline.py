@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from sklearn.feature_selection import VarianceThreshold
 from sklearn.pipeline import Pipeline
 
 from src.config import (
     ENABLE_FUNDO_FORMATO_INTERACTION,
+    ENABLE_LAG_FEATURES,
     ENABLE_LOF_BEFORE_CAPPER,
     ENABLE_OUTLIER_CASCADE_FF,
 )
@@ -57,7 +60,8 @@ def create_preprocessing_pipeline(
     componentes (clone-safe) y serializados con el pipeline.
     """
     cfg = variety_cfg or VarietyConfig(variety="")
-    imputer_kwargs = (
+    use_lags = ENABLE_LAG_FEATURES if cfg.enable_lag_features is None else cfg.enable_lag_features
+    imputer_kwargs: dict[str, Any] = (
         {"fallback_threshold": cfg.imputer_knn_threshold}
         if cfg.imputer_knn_threshold is not None
         else {}
@@ -76,7 +80,7 @@ def create_preprocessing_pipeline(
                 "rare_categories",
                 RareCategoryGrouper(min_count=cfg.rare_min_count),
             ),
-            ("lag_features", LagFeatureTransformer()),
+            ("lag_features", LagFeatureTransformer() if use_lags else "passthrough"),
             ("missing_flags", MissingFlagger()),
             ("imputer", CustomKNNImputer(**imputer_kwargs)),
             *middle_steps,

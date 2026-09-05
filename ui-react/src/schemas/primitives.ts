@@ -40,11 +40,11 @@ export const asRecord = (value: unknown): Record<string, unknown> =>
 
 export const asArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 
-/** Primer valor numerico presente entre los nombres candidatos; 0.0 si ninguno. */
-export function resolveMetric(metrics: Record<string, unknown>, candidates: readonly string[]): number {
+/** Primer valor numerico presente entre los nombres candidatos; null si ninguno. */
+export function resolveMetric(metrics: Record<string, unknown>, candidates: readonly string[]): number | null {
   for (const key of candidates) {
     const parsed = asNumberOrNull(metrics[key]);
     if (parsed !== null) return parsed;
   }
-  return 0;
+  return null;
 }

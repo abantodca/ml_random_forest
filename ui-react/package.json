@@ -9,7 +9,9 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "lint": "eslint .",
-    "typecheck": "tsc -b --noEmit"
+    "typecheck": "tsc -b --noEmit",
+    "test": "node tests/run.mjs",
+    "test:browser": "node tests/browser.mjs"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.62.0",
@@ -27,10 +29,12 @@
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^5.0.0",
+    "esbuild": "0.28.1",
     "eslint": "^9.17.0",
     "eslint-plugin-react-hooks": "^5.1.0",
     "eslint-plugin-react-refresh": "^0.4.16",
     "globals": "^15.14.0",
+    "playwright": "1.63.0",
     "tailwindcss": "^4.0.0",
     "typescript": "~5.9.0",
     "typescript-eslint": "^8.18.0",

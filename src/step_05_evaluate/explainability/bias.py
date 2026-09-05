@@ -29,6 +29,36 @@ class GroupBias:
     direction: str
 
 
+def _group_bias(
+    category: str,
+    mask: np.ndarray,
+    real: np.ndarray,
+    pred: np.ndarray,
+    *,
+    min_n: int,
+    bias_threshold_pct: float,
+) -> GroupBias | None:
+    n_rows = int(mask.sum())
+    if n_rows < min_n:
+        return None
+    category_real = real[mask]
+    mean_real = float(np.mean(category_real))
+    if abs(mean_real) < 1e-9:
+        return None
+    signed_bias = float(np.mean(pred[mask] - category_real))
+    bias_pct = signed_bias / mean_real * 100.0
+    if abs(bias_pct) < bias_threshold_pct:
+        return None
+    direction = "sobreestima" if bias_pct > 0 else "subestima" if bias_pct < 0 else "neutro"
+    return GroupBias(
+        group_value=str(category),
+        n=n_rows,
+        mean_signed_bias=signed_bias,
+        bias_pct_of_real_mean=bias_pct,
+        direction=direction,
+    )
+
+
 def residual_bias_by_group(
     *,
     real: np.ndarray,
@@ -54,32 +84,14 @@ def residual_bias_by_group(
         if pd.isna(cat) or cat == "":
             continue
         mask = (groups == cat).to_numpy()
-        if mask.sum() < min_n:
-            continue
-        cat_real = real[mask]
-        cat_pred = pred[mask]
-        if cat_real.size == 0:
-            continue
-        mean_real = float(np.mean(cat_real))
-        if abs(mean_real) < 1e-9:
-            continue
-        signed_bias = float(np.mean(cat_pred - cat_real))
-        bias_pct = signed_bias / mean_real * 100.0
-        if abs(bias_pct) < bias_threshold_pct:
-            continue
-        if bias_pct > 0:
-            direction = "sobreestima"
-        elif bias_pct < 0:
-            direction = "subestima"
-        else:
-            direction = "neutro"
-        out.append(
-            GroupBias(
-                group_value=str(cat),
-                n=int(mask.sum()),
-                mean_signed_bias=signed_bias,
-                bias_pct_of_real_mean=bias_pct,
-                direction=direction,
-            )
+        bias = _group_bias(
+            cat,
+            mask,
+            real,
+            pred,
+            min_n=min_n,
+            bias_threshold_pct=bias_threshold_pct,
         )
+        if bias is not None:
+            out.append(bias)
     return sorted(out, key=lambda g: -abs(g.bias_pct_of_real_mean))

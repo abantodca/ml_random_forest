@@ -33,18 +33,8 @@ class Action:
     body: str
 
 
-def recommended_actions(
-    *,
-    abs_errors: np.ndarray,
-    real: np.ndarray,
-    X_aligned: pd.DataFrame | None,
-    global_mape: float,
-    abs_gap: float,
-    full_mape: float,
-) -> list[Action]:
-    """Genera 0-5 acciones a partir de subgroups y metricas globales."""
+def _global_actions(abs_gap: float, full_mape: float) -> list[Action]:
     actions: list[Action] = []
-
     if full_mape > FULL_MAPE_CRITICAL_PCT:
         actions.append(
             Action(
@@ -73,40 +63,86 @@ def recommended_actions(
                 ),
             )
         )
+    return actions
 
-    if X_aligned is not None and len(X_aligned) == abs_errors.size and global_mape > 0:
-        warn_thr = global_mape * REPORT_SUBGROUP_WARN_RATIO
-        for col in ("FORMATO", "FUNDO"):
-            if col not in X_aligned.columns:
+
+def _subgroup_action(
+    *,
+    column: str,
+    category: str,
+    mask: np.ndarray,
+    real: np.ndarray,
+    abs_errors: np.ndarray,
+    global_mape: float,
+    warning_threshold: float,
+) -> Action | None:
+    if mask.sum() < REPORT_SUBGROUP_MIN_N:
+        return None
+    category_real = real[mask]
+    category_errors = abs_errors[mask]
+    if not (category_real != 0).any():
+        return None
+    category_mape = mape_safe(category_real, category_real - category_errors)
+    if category_mape < warning_threshold:
+        return None
+    ratio = category_mape / global_mape
+    return Action(
+        severity="warning",
+        icon="⚠",
+        title=f"{column} '{category}': error {ratio:.1f}× mayor que el promedio",
+        body=(
+            f"En este segmento ({int(mask.sum())} cosechas) el error "
+            f"medio es {category_mape:.1f}% vs {global_mape:.1f}% del global. "
+            "Recomendamos NO automatizar predicciones aquí — usar "
+            "criterio operativo o entrenar modelo dedicado."
+        ),
+    )
+
+
+def _subgroup_actions(
+    abs_errors: np.ndarray,
+    real: np.ndarray,
+    X_aligned: pd.DataFrame | None,
+    global_mape: float,
+) -> list[Action]:
+    if X_aligned is None or len(X_aligned) != abs_errors.size or global_mape <= 0:
+        return []
+
+    actions: list[Action] = []
+    warning_threshold = global_mape * REPORT_SUBGROUP_WARN_RATIO
+    for column in ("FORMATO", "FUNDO"):
+        if column not in X_aligned.columns:
+            continue
+        groups = X_aligned[column].astype(str).reset_index(drop=True)
+        for category in groups.unique():
+            if pd.isna(category) or category == "":
                 continue
-            groups = X_aligned[col].astype(str).reset_index(drop=True)
-            for cat in groups.unique():
-                if pd.isna(cat) or cat == "":
-                    continue
-                mask = (groups == cat).to_numpy()
-                if mask.sum() < REPORT_SUBGROUP_MIN_N:
-                    continue
-                cat_real = real[mask]
-                cat_err = abs_errors[mask]
-                nonzero = cat_real != 0
-                if nonzero.sum() == 0:
-                    continue
-                cat_mape = mape_safe(cat_real, cat_real - cat_err)
-                if cat_mape >= warn_thr:
-                    ratio = cat_mape / global_mape if global_mape > 0 else float("inf")
-                    actions.append(
-                        Action(
-                            severity="warning",
-                            icon="⚠",
-                            title=f"{col} '{cat}': error {ratio:.1f}× mayor que el promedio",
-                            body=(
-                                f"En este segmento ({int(mask.sum())} cosechas) el error "
-                                f"medio es {cat_mape:.1f}% vs {global_mape:.1f}% del global. "
-                                "Recomendamos NO automatizar predicciones aquí — usar "
-                                "criterio operativo o entrenar modelo dedicado."
-                            ),
-                        )
-                    )
+            action = _subgroup_action(
+                column=column,
+                category=category,
+                mask=(groups == category).to_numpy(),
+                real=real,
+                abs_errors=abs_errors,
+                global_mape=global_mape,
+                warning_threshold=warning_threshold,
+            )
+            if action is not None:
+                actions.append(action)
+    return actions
+
+
+def recommended_actions(
+    *,
+    abs_errors: np.ndarray,
+    real: np.ndarray,
+    X_aligned: pd.DataFrame | None,
+    global_mape: float,
+    abs_gap: float,
+    full_mape: float,
+) -> list[Action]:
+    """Genera 0-5 acciones a partir de subgroups y metricas globales."""
+    actions = _global_actions(abs_gap, full_mape)
+    actions.extend(_subgroup_actions(abs_errors, real, X_aligned, global_mape))
 
     if not actions:
         actions.append(

@@ -82,7 +82,7 @@ class OutlierCapper(BaseEstimator, TransformerMixin):
     def _resolve_cols(self, X: pd.DataFrame) -> list[str]:
         return resolve_cols(X, self.numeric_cols, NUMERIC_FEATURES, "OutlierCapper")
 
-    def _compute_bounds(self, X: pd.DataFrame, cols: list[str]) -> dict[str, float]:
+    def _compute_bounds(self, X: pd.DataFrame, cols: list[str]) -> dict[str, dict[str, float]]:
         """IQR/percentile bounds sobre un subset de filas. Devuelve dict
         plano {col: {lower, upper}} para guardar en self."""
         if self.method == "iqr":

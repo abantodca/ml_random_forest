@@ -101,15 +101,10 @@ class OOFEnsembleRegressor(BaseEstimator, RegressorMixin):
     def predict_with_std(self, X) -> tuple[np.ndarray, np.ndarray]:
         """Devuelve (mean, std) de las K predicciones.
 
-        `std` por fila es un proxy directo de incertidumbre del modelo:
-        cuando los K pipelines (entrenados en train folds distintos pero
-        misma configuracion) coinciden, el modelo es confiable; cuando
-        divergen, hay incertidumbre alta sobre esa prediccion.
-
-        Util para construir intervalos en negocio:
-            estimacion = mean
-            banda_inf  = mean - 1.96 * std
-            banda_sup  = mean + 1.96 * std
+        `std` mide dispersión entre estimadores correlacionados. No mide
+        todo el error predictivo: un acuerdo entre modelos puede coexistir
+        con sesgo común. Las bandas de negocio necesitan residuos de
+        validación y evidencia de cobertura; ±1.96*std no acredita un IC 95%.
 
         Cuando `n_models=1`, std es 0 para todas las filas (un solo modelo
         no tiene varianza interna). En ese caso usar `predict()` directo.

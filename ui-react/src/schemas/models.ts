@@ -24,7 +24,7 @@ import {
 export type Confidence = 'alta' | 'media' | 'baja';
 
 const MAE_KEYS = ['test_mae', 'mae', 'nested_cv_mae_mean'] as const;
-const R2_KEYS = ['test_r2', 'r2', 'nested_cv_r2_mean', 'full_model_r2'] as const;
+const R2_KEYS = ['test_r2', 'r2', 'nested_cv_r2_mean'] as const;
 const MAPE_KEYS = ['test_mape', 'mape', 'business_oof_mape'] as const;
 
 const DRIFT_STATUSES: readonly string[] = ['ok', 'warning', 'alert'];
@@ -44,9 +44,9 @@ export interface VarietyViewModel {
   readonly version: number | null;
   readonly bestParams: Record<string, unknown>;
   /** Computados en el parseo (antes `@computed_field`). */
-  readonly mae: number;
-  readonly r2: number;
-  readonly mape: number;
+  readonly mae: number | null;
+  readonly r2: number | null;
+  readonly mape: number | null;
   readonly modelType: string;
 }
 
@@ -57,7 +57,7 @@ export function parseVariety(raw: unknown, fallbackName: string): VarietyViewMod
   const bestParams = asRecord(data.best_params);
   return Object.freeze({
     name: asString(data.name, fallbackName) || fallbackName,
-    modelLoaded: asBool(data.model_loaded, true),
+    modelLoaded: asBool(data.model_loaded, false),
     metrics,
     version: asIntOrNull(data.version),
     bestParams,

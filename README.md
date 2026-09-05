@@ -5,8 +5,8 @@ XGBoost y LightGBM con Optuna sobre Nested CV, elige campeón automáticamente y
 
 **Un solo proyecto con tres piezas y un `src/` compartido**: el **trainer** (`main.py` + `src/`), la
 **API** de inferencia (`api/`, FastAPI, sirve los modelos `rnd-forest-*` y persiste pronósticos) y la
-**UI** gerencial (`ui-react/`, React 19 + Vite). Mismo `docker-compose` en local, misma infra
-Terraform en producción (ECS Fargate + ALB).
+**UI** gerencial (`ui-react/`, React 19 + Vite). `docker-compose` es el entorno local; la
+arquitectura AWS objetivo está documentada, pero su hardening productivo sigue pendiente.
 
 > **Dos cosas que confunden al llegar:**
 > **(1)** El repo se llama `ml_random_forest` por historia, pero **no entrena Random Forest**: son
@@ -15,7 +15,9 @@ Terraform en producción (ECS Fargate + ALB).
 > `file://mlruns`, sqlite ni LocalStack (ADR-001 / ADR-003).
 
 **Dónde seguir**: [`docs/01-local.md`](docs/01-local.md) para montar el entorno local paso a paso ·
-[`docs/02-produccion-aws.md`](docs/02-produccion-aws.md) para AWS · este README para el diseño ML.
+[`docs/02-produccion-aws.md`](docs/02-produccion-aws.md) para AWS ·
+[`docs/05-readiness-produccion.md`](docs/05-readiness-produccion.md) para el estado real de
+producción · este README para el diseño ML.
 
 ---
 
@@ -72,8 +74,9 @@ desincroniza en silencio.
 
 **Base de datos de pronósticos.** La API usa una base `forecasts` separada de la
 de MLflow. En local viven ambas en el mismo Postgres (initdb crea `forecasts`).
-En producción **reusa el RDS de MLflow**: la API auto-crea la base `forecasts`
-en su primer arranque (`api/app/models/database.ensure_database`, idempotente).
+La guía AWS de laboratorio reutiliza el RDS y hoy entrega a la API el usuario master para crear
+`forecasts`. Eso **no es el diseño productivo aprobado**: R-04 exige bootstrap/migraciones y roles
+separados antes de exponer el servicio.
 
 **Producción — ruteo en el mismo ALB** (path-based, sin colisiones):
 
@@ -113,26 +116,15 @@ El **scheduler** (Lambda + EventBridge) enciende/apaga RDS + MLflow +
 **API + UI** en bloque, así que el costo de cómputo sigue el patrón on/off. No
 hay instancia extra que gestionar: la API reusa el RDS de MLflow.
 
-> Ojo: el scheduler **no toca el ALB ni el NAT**, que facturan mientras existan
-> aunque todo lo demás esté apagado. Eso lo resuelve el `teardown` semanal — de
-> ahí sale el grueso del ahorro, no del scheduler. Ver `docs/02-produccion-aws.md` #9.
+El `Taskfile.yml` raíz (Parte 0), la infraestructura de producción, las tareas AWS y los workflows se documentan como bloques
+copy-paste en [la guía AWS](docs/02-produccion-aws.md). No están materializados en este
+repositorio. La implementación es un paso posterior del operador; editar o auditar la guía
+no autoriza crear esos archivos. Los hallazgos pendientes están conservados en la misma guía.
 
-**Palancas de costo aplicadas (sin cambiar la arquitectura):**
-
-> Las tasks `teardown` / `rebuild` / `sleep` / `wake` / `destroy` que menciona la
-> tabla **no están en el repo**: el `Taskfile.yml` committeado es solo local. Se
-> pegan desde `docs/02-produccion-aws.md` #4.1.8 al levantar producción, igual
-> que `tasks/*.yml` y el Terraform de `infra/`.
-
-| Palanca | Qué hace | Ahorro |
-|---|---|---|
-| **`task teardown` / `task rebuild`** ← **el ciclo semanal** | `teardown` el jueves destruye los volátiles (**RDS incluido, respaldado antes**) **y libera el NAT** preservando VPC + storage; `rebuild` el miércoles los recrea **restaurando el RDS desde el backup**. Piso **~$1/mes** mientras tanto. Es de acá que sale el 90% del ahorro: sin esto, ALB+NAT facturan 24/7 (~$42/mes) aunque el scheduler apague todo. **Nunca uses `task destroy` para esto** — vacía los buckets S3 con modelos y reports. | NAT + ALB + cómputo + RDS |
-| **`task sleep`** (pausa corta, 1-2 noches) | Scheduler escala Fargate a 0 + para RDS **y libera ALB + NAT** (destroy targeted del ALB + `enable_nat=false`; arrastra services/lambdas dependientes, todos stateless). `task wake` recrea todo con un apply completo (~3-5 min; **el DNS del ALB cambia**). Piso **~$4/mes**. **No es el camino del ciclo semanal**: la pausa jueves→miércoles es de ~6 días y a los 7 el RDS auto-arranca sin que nadie lo re-pare (la lambda `keepstop` se destruye junto con el ALB). | NAT + ALB + cómputo |
-| **Fargate Spot** | `ui` corre en `FARGATE_SPOT` (~70% más barato, stateless). MLflow + API quedan on-demand a propósito (MLflow es crítico durante runs largos de training). | ~70% en ui |
-| **RDS `db.t4g.small`** | No se baja a `micro`: hostea MLflow + `forecasts` y, con 32 variedades + training en paralelo, micro queda justo en RAM/conexiones (ahorro de solo ~$1.4/mes). `deletion_protection` + snapshot final por default; las tareas de teardown levantan la protección vía AWS CLI para permitir el destroy. | — (decisión consciente) |
-
-Detalle completo por servicio y por modo de lifecycle en `docs/02-produccion-aws.md`
-#9 (Costos detallados).
+UI, MLflow y API usan Fargate On-Demand. Dimensiona RDS y Batch con memoria, conexiones y duración
+medidas; no se garantiza capacidad ni pérdida cero por disponer de snapshots.
+El procedimiento de release, seguridad, recuperación y presupuesto está en
+[la guía AWS](docs/02-produccion-aws.md).
 
 ## CLI directa (sin Taskfile, sin Docker — requiere venv + MLflow server)
 
@@ -200,17 +192,29 @@ textual de por qué ganó el campeón se persiste en `champion_summary["justific
 `composite_score` aún se computa y loguea como tag de MLflow para compatibilidad
 con dashboards históricos, pero **no** participa en la decisión.
 
-Para un uso de **forecast futuro** (no solo interpolación/nowcasting), puede
-activarse `REQUIRE_TEMPORAL_GATE=1`. La promoción exigirá entonces al menos
+Para registrar cualquier candidato, `REQUIRE_TEMPORAL_GATE=1` está activo por
+default. La promoción exige al menos
 `MIN_TEMPORAL_FOLDS` ventanas expanding-window, MAPE temporal bajo
 `CHAMPION_MAX_TEMPORAL_MAPE` y skill MAE no negativo frente al baseline temporal.
-El default permanece apagado para no cambiar silenciosamente el historial.
+Además, `PRODUCT_MODE` debe declarar explícitamente `nowcasting`; vacío,
+`experimental` o el actual `forecast_exante` bloquean el registro. El CV outer
+temporal tunea dentro de cada ventana; el chequeo post-tuning estratificado es
+solo diagnóstico y no satisface el gate.
 La política y el procedimiento están en
-[`docs/04-guia-validacion-estadistica.md`](docs/04-guia-validacion-estadistica.md).
+[`docs/07-contrato-validacion-modelos.md`](docs/07-contrato-validacion-modelos.md).
 
-El chequeo temporal reporta además el año más reciente como
-`final_holdout_*`: ese bloque no participa en Optuna y permite auditar por
-separado el último periodo. Los umbrales temporales pueden declararse por
+Una promoción explícita a `Production` compara además contra el alias servido:
+el candidato debe reducir `business_oof_mape` al menos 0.10 puntos porcentuales
+y aumentar `business_oof_r2` al menos 0.005. Si solo mejora una de las dos, la
+versión puede conservarse como `pending`, pero no reemplaza `@champion`. La
+comparación exige el mismo `dataset_sha256`, outer `temporal_year` y evidencia
+nested en ambos runs; con data nueva hace falta una evaluación común antes de
+promover.
+
+El chequeo temporal reporta además el año más reciente como `final_holdout_*`. **No es un holdout
+virgen**: los hiperparámetros evaluados pueden provenir de la ronda final sobre el dataset completo;
+se interpreta como diagnóstico de drift temporal, no como estimación independiente de
+generalización. Los umbrales temporales pueden declararse por
 variedad en `VARIETY_OVERRIDES`; si no existen, aplican los globales.
 
 Existe un tercer candidato híbrido experimental, desactivado por defecto. Para
@@ -258,8 +262,8 @@ ml_training/
 │   ├── aws-suffix.sh                       # últimos 7 dígitos del account ID — fuente única del sufijo de buckets (task setup)
 │   ├── ensure-s3-bucket.sh                 # crea el bucket + hardening (versioning + AES256 + no public) (task setup)
 │   ├── metadata.sh                         # git-sha / git-dirty / data-sha para los tags de trazabilidad (task train)
-│   ├── prod.env                            # `source scripts/prod.env` — PROJECT/ACCOUNT_ID/ACCOUNT_SUFFIX/región (solo Tramo II)
-│   └── ensure-env.sh                       # deriva DATA_BUCKET/ARTIFACTS_BUCKET; lo sourcea prod.env (solo Tramo II)
+│   ├── prod.env                            # POR CREAR en Tramo II; plantilla docs/01-local.md §3.5
+│   └── ensure-env.sh                       # POR CREAR en Tramo II; plantilla docs/01-local.md §3.5
 └── src/
     ├── config.py                            # Esquema, rutas, seeds, MLflow URI, branding del reporte
     ├── utils/logger.py                      # setup_logging() archivo + consola
@@ -286,7 +290,7 @@ ml_training/
     │   ├── target_transform.py              # log1p + cap p99.5 vía TransformedTargetRegressor (CV-safe)
     │   ├── oof_ensemble.py                  # K refits sobre folds; predict promedia las K
     │   ├── sample_weights.py                # weights ∝ 1/freq sobre bins del target (cap=5×, sqrt)
-    │   ├── temporal_cv.py                   # TemporalYearSplit (chequeo de honestidad: CV_OUTER_STRATEGY=temporal_year; default=stratified)
+    │   ├── temporal_cv.py                   # TemporalYearSplit (outer CV default; stratified queda como diagnóstico)
     │   └── tuning.py                        # perform_nested_cv() + sample_weights + CV adaptativo
     ├── step_05_evaluate/
     │   ├── metrics.py                       # MAE, RMSE, R², MAPE
@@ -416,17 +420,18 @@ Las divisiones usan `np.where(den > 0, num/den, NaN)`; los NaN resultantes son t
 - **El preprocesador también se tunea**: `imputer__n_neighbors`, `outliers__method`, `outliers__factor`. El espacio de búsqueda es el pipeline completo, no solo el modelo.
 - **Search spaces aislados por backend** (`search_spaces.py`): registry extensible — añadir un backend implica un solo archivo, sin tocar `tuning.py`.
 
-### Nested CV adaptativo
+### Nested CV temporal
 
-- **Outer (k=5)** mide generalización del PROCEDIMIENTO completo (preproc + tuning + entrenamiento). **Inner (k=3)** selecciona hiperparámetros sin contaminar el outer test.
-- **Estratificación adaptativa por variedad**: cascada `FUNDO_FORMATO` → `FUNDO` → `FORMATO` → `KFold` simple. En cada nivel se valida que tras colapsar clases con `n<min_count` a `RARE` queden ≥2 clases distintas con tamaño suficiente para el inner.
-- `min_count = max(outer, ceil(inner × outer / (outer−1)))` — garantiza que el inner Stratified tenga ≥`inner_folds` por clase tras el split del outer.
+El default es `temporal_year`: ventanas externas temporales y tuning interno con splits
+purgados dentro de cada training. Se evalúa el mismo procedimiento de ensemble del refit.
+La estratificación adaptativa queda como diagnóstico de interpolación y no habilita promoción.
+Los folds dependen del historial disponible y del preset; no se prometen cinco ventanas válidas.
 
 ### Anti-overfitting / estabilidad
 
 - **`TransformedTargetRegressor`** (`target_transform.py`): aplica `log1p(min(y, p99.5))` en el espacio de y antes de fittear el modelo y `expm1` al predecir. CV-safe porque el cap se calcula DENTRO de cada fold sobre `y_train`. Estabiliza varianza y aplasta ~0.5% de outliers extremos sin tocar `y_test` del scoring.
 - **Sample weights** (`tuning.compute_sample_weights`): pesos inversos a la densidad del target con bins de IGUAL ANCHO (no qcut), cap=5× + `sqrt` para saturar la cola larga (max post-norm ~2.8 vs ~8 sin sqrt), normalizados a media=1. Compensa el sesgo "regresión a la media" de los árboles dando más peso a deciles raros sin amplificar outliers.
-- **`OOFEnsembleRegressor`** (`oof_ensemble.py`): refit final = K=5 pipelines clonados, cada uno entrenado en `(K−1)/K` del dataset según un `KFold`; `predict()` promedia las K predicciones. Reduce varianza ~5–10% del modelo de producción a costa de 5× el tiempo del refit final (despreciable vs nested CV). `K=1` degenera al modo legacy bit-for-bit.
+- **`OOFEnsembleRegressor`** (`oof_ensemble.py`): refit final = K=5 pipelines clonados, cada uno entrenado en `(K−1)/K` del dataset según un `KFold`; `predict()` promedia las K predicciones. Su efecto sobre varianza debe medirse; agrega costo en cada outer fold y en el refit final. `K=1` degenera al modo legacy bit-for-bit.
 
 ### Validación en unidad de negocio
 
@@ -467,7 +472,7 @@ Esto es el **inventario de lo que se puede mover sin tocar código, no una recom
 los defaults son los del código. Las variables de infraestructura (AWS, buckets, MLflow, hydrate S3)
 están en `.env.example`, no acá.
 
-**Gates del campeón** (`champion.py`; ver también `docs/04-guia-validacion-estadistica.md`)
+**Gates del campeón** (`champion.py`; ver también `docs/07-contrato-validacion-modelos.md`)
 
 | Var | Default | Efecto |
 |---|---|---|
@@ -496,7 +501,7 @@ están en `.env.example`, no acá.
 
 | Var | Default | Efecto |
 |---|---|---|
-| `CV_OUTER_STRATEGY` | `stratified` | `stratified` (FUNDO_FORMATO con fallback) \| `temporal_year` (expanding window). |
+| `CV_OUTER_STRATEGY` | `temporal_year` | `temporal_year` (expanding window, promoción-safe) \| `stratified` (diagnóstico/interpolación). |
 | `ADAPT_FOLDS_TO_N` | `1` | Ajusta outer/inner folds al tamaño de la variedad. |
 | `ADAPT_FOLDS_ROWS_PER_OUTER` / `ADAPT_FOLDS_ROWS_PER_INNER` | `120` / `150` | Filas mínimas por fold que usa ese ajuste. |
 | `TEMPORAL_CV_MIN_TRAIN_YEARS` | `2` | Años mínimos de train en el split temporal. |

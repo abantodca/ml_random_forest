@@ -102,15 +102,27 @@ RANDOM_STATE: int = int(os.environ.get("SEED", "42"))
 
 MAPE_MIN_DENOM: float = float(os.environ.get("MAPE_MIN_DENOM", "1.0"))
 
+STRICT_DATA_VALIDATION: bool = _env_bool("STRICT_DATA_VALIDATION", True)
+TARGET_IDENTITY_ABS_TOL: float = float(os.environ.get("TARGET_IDENTITY_ABS_TOL", "1e-8"))
+TARGET_IDENTITY_REL_TOL: float = float(os.environ.get("TARGET_IDENTITY_REL_TOL", "1e-6"))
+
 CHAMPION_MAX_MAPE: float = float(os.environ.get("CHAMPION_MAX_MAPE", "25.0"))
 CHAMPION_MAX_GAP: float = float(os.environ.get("CHAMPION_MAX_GAP", "18.0"))
 CHAMPION_MAX_GAP_REL: float = float(os.environ.get("CHAMPION_MAX_GAP_REL", "0.40"))
 CHAMPION_MIN_BASELINE_SKILL: float = float(os.environ.get("CHAMPION_MIN_BASELINE_SKILL", "0.05"))
 
+# Mejora mínima frente al alias servido antes de mover @champion. Se exige
+# mejorar simultáneamente error y capacidad explicativa para que una variación
+# de ruido no reemplace un modelo que ya funciona.
+PROMOTION_MIN_MAPE_IMPROVEMENT_PP: float = float(
+    os.environ.get("PROMOTION_MIN_MAPE_IMPROVEMENT_PP", "0.10")
+)
+PROMOTION_MIN_R2_IMPROVEMENT: float = float(os.environ.get("PROMOTION_MIN_R2_IMPROVEMENT", "0.005"))
+
 CHAMPION_WARN_TEMPORAL_MAPE: float = float(os.environ.get("CHAMPION_WARN_TEMPORAL_MAPE", "30.0"))
 CHAMPION_WARN_TEMPORAL_R2: float = float(os.environ.get("CHAMPION_WARN_TEMPORAL_R2", "0.20"))
 
-REQUIRE_TEMPORAL_GATE: bool = _env_bool("REQUIRE_TEMPORAL_GATE", False)
+REQUIRE_TEMPORAL_GATE: bool = _env_bool("REQUIRE_TEMPORAL_GATE", True)
 MIN_TEMPORAL_FOLDS: int = int(os.environ.get("MIN_TEMPORAL_FOLDS", "2"))
 CHAMPION_MAX_TEMPORAL_MAPE: float = float(os.environ.get("CHAMPION_MAX_TEMPORAL_MAPE", "35.0"))
 CHAMPION_MIN_TEMPORAL_BASELINE_SKILL: float = float(
@@ -174,6 +186,7 @@ SAMPLE_WEIGHT_INV_Y_CAP: float = float(os.environ.get("SAMPLE_WEIGHT_INV_Y_CAP",
 ENABLE_OUTLIER_CASCADE_FF: bool = _env_bool("ENABLE_OUTLIER_CASCADE_FF", False)
 
 ENABLE_SIMPLE_LAGS: bool = _env_bool("ENABLE_SIMPLE_LAGS", False)
+ENABLE_LAG_FEATURES: bool = _env_bool("ENABLE_LAG_FEATURES", True)
 
 ENABLE_FUNDO_FORMATO_INTERACTION: bool = _env_bool(
     "ENABLE_FUNDO_FORMATO_INTERACTION",
@@ -193,11 +206,17 @@ ENABLE_CALENDAR_EXTRA: bool = _env_bool("ENABLE_CALENDAR_EXTRA", False)
 
 EXANTE_MODE: bool = _env_bool("EXANTE_MODE", False)
 
+# Contrato de producto explicito. Sin PRODUCT_MODE el entrenamiento puede
+# ejecutarse y dejar evidencia en MLflow Experiments, pero nunca registrar.
+# `forecast_exante` permanece experimental mientras sus inputs no sean
+# observables al horizonte real de prediccion (ver step_03_features/exante.py).
+PRODUCT_MODE: str = os.environ.get("PRODUCT_MODE", "").strip().lower()
+
 DUAL_CV_REPORT: bool = _env_bool("DUAL_CV_REPORT", True)
 DUAL_CV_FOLDS: int = int(os.environ.get("DUAL_CV_FOLDS", "3"))
 TEMPORAL_MAPE_REL_FLOOR: float = float(os.environ.get("TEMPORAL_MAPE_REL_FLOOR", "0.05"))
 
-CV_OUTER_STRATEGY: str = os.environ.get("CV_OUTER_STRATEGY", "stratified")
+CV_OUTER_STRATEGY: str = os.environ.get("CV_OUTER_STRATEGY", "temporal_year")
 TEMPORAL_CV_MIN_TRAIN_YEARS: int = int(os.environ.get("TEMPORAL_CV_MIN_TRAIN_YEARS", "2"))
 TEMPORAL_CV_GAP_PERIODS: int = int(os.environ.get("TEMPORAL_CV_GAP_PERIODS", "1"))
 
@@ -208,6 +227,10 @@ MODEL_REGISTRY_PREFIX: str = os.environ.get("MODEL_REGISTRY_PREFIX", "rnd-forest
 WARM_START_FROM_REGISTRY: bool = bool(int(os.environ.get("WARM_START_FROM_REGISTRY", "1")))
 
 REGISTER_ENABLED: bool = _env_bool("REGISTER_ENABLED", True)
+
+# Retener candidatos es parte del rastro de auditoria. El borrado sigue
+# disponible como opt-in y usa el soft-delete recuperable de MLflow.
+DELETE_LOSER_RUNS: bool = _env_bool("DELETE_LOSER_RUNS", False)
 
 REPORT_PROJECT_NAME: str = "Pronostico de productividad de cosecha (POP)"
 REPORT_BUSINESS_UNIT: str = "Operaciones Agricolas"

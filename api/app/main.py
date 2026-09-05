@@ -107,11 +107,14 @@ def create_app() -> FastAPI:
     )
     app.add_middleware(RequestLoggingMiddleware)
 
-    app.add_exception_handler(RequestValidationError, validation_exception_handler)
-    app.add_exception_handler(VarietyNotFoundError, variety_not_found_handler)
-    app.add_exception_handler(ModelNotAvailableError, model_not_available_handler)
-    app.add_exception_handler(ForecastNotFoundError, forecast_not_found_handler)
-    app.add_exception_handler(ValueError, value_error_handler)
+    app.add_exception_handler(
+        RequestValidationError,
+        validation_exception_handler,  # type: ignore[arg-type]
+    )
+    app.add_exception_handler(VarietyNotFoundError, variety_not_found_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(ModelNotAvailableError, model_not_available_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(ForecastNotFoundError, forecast_not_found_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(ValueError, value_error_handler)  # type: ignore[arg-type]
     app.add_exception_handler(Exception, generic_exception_handler)
 
     app.include_router(health.router, prefix="/api")

@@ -13,6 +13,16 @@ from sklearn.metrics import (
 from src.config import MAPE_MIN_DENOM
 
 
+def _aligned_vectors(y_true, y_pred) -> tuple[np.ndarray, np.ndarray]:
+    yt = np.asarray(y_true, dtype=float)
+    yp = np.asarray(y_pred, dtype=float)
+    if yt.ndim != 1 or yp.shape != yt.shape:
+        raise ValueError("Las métricas requieren vectores unidimensionales alineados")
+    if not np.isfinite(yt).all() or not np.isfinite(yp).all():
+        raise ValueError("Las métricas requieren valores finitos; filtrar OOF ausente explícitamente")
+    return yt, yp
+
+
 def _mape_valid_mask(y_true: np.ndarray, min_denom: float) -> np.ndarray:
     """Filas cuyo denominador es utilizable para el MAPE.
 
@@ -21,6 +31,8 @@ def _mape_valid_mask(y_true: np.ndarray, min_denom: float) -> np.ndarray:
     Ver `MAPE_MIN_DENOM` en config.py para el porque fisico.
     """
     yt = np.asarray(y_true, dtype=float)
+    if not np.isfinite(min_denom) or min_denom <= 0:
+        raise ValueError("min_denom debe ser finito y mayor que cero")
     return np.abs(yt) >= min_denom
 
 
@@ -34,8 +46,7 @@ def mape_safe(y_true, y_pred, min_denom: float = MAPE_MIN_DENOM) -> float:
     `calculate_regression_metrics`, el bootstrap de IC y los MAPE por subgrupo
     del dashboard.
     """
-    yt = np.asarray(y_true, dtype=float)
-    yp = np.asarray(y_pred, dtype=float)
+    yt, yp = _aligned_vectors(y_true, y_pred)
     valid = _mape_valid_mask(yt, min_denom)
     if not valid.any():
         return float("nan")
@@ -53,8 +64,7 @@ def calculate_regression_metrics(
     descartaron (transparencia: aparece en la auditoria de negocio). Si no
     queda ninguna observacion valida, MAPE = NaN.
     """
-    y_true = np.asarray(y_true, dtype=float)
-    y_pred = np.asarray(y_pred, dtype=float)
+    y_true, y_pred = _aligned_vectors(y_true, y_pred)
 
     mae = float(mean_absolute_error(y_true, y_pred))
     rmse = float(np.sqrt(mean_squared_error(y_true, y_pred)))

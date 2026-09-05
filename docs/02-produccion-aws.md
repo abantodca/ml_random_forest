@@ -1,80 +1,70 @@
 # Guía experta — Producción en AWS (Terraform, AWS Batch + ECS Fargate + MLflow)
 
-> [!WARNING]
-> El camino base conserva el perfil económico del proyecto. Con ALB público por
-> HTTP y sin autenticación aplicada a todos los paths, es un **entorno de
-> laboratorio controlado**, no una exposición productiva segura.
-> **Qué te toca hacer:** si es tu laboratorio personal, nada — seguí el camino base tal cual.
-> Si vas a permitir acceso desde Internet, la Parte 10 es **obligatoria antes de exponerlo**:
-> HTTPS, autenticación, secretos separados, pruebas, imágenes inmutables y
-> observabilidad de inferencia.
+## Alcance y recorrido
 
-> Tramo II del stack: promover a AWS el **mismo contrato de imagen** que validaste en local
-> ([`docs/01-local.md`](01-local.md)). Terraform copy-paste por módulos, estado remoto en S3, apply
-> incremental en olas con checkpoint, y un lifecycle de cuatro modos —STAND-UP, TEAR-DOWN, REBUILD,
-> DESTROY— para que la infra se apague cuando no la usás.
->
-> **Prerrequisito obligatorio, y lo hacés en #4.1.3-4.1.7 — no ahora**: los namespaces `infra:`,
-> `ecr:`, `batch:` y `ops:` que usan todos los comandos de aquí en adelante viven en `tasks/`, que
-> **no está versionado**: lo pegás vos desde este documento (`tasks/local.yml` sale de
-> [`01-local.md` #4.6.2](01-local.md)). Hasta que lo hagas, **ningún** comando `task` de esta guía
-> funciona, ni siquiera `task --list`. Las Partes 1-3 no lo necesitan.
+Esta guía construye un entorno **MLOps** con entrenamiento en AWS Batch, MLflow y Model Registry,
+API FastAPI y UI React en ECS Fargate, PostgreSQL en RDS y artefactos en S3.
+La metodología toma como referencia la guía DataOps: en cada etapa se indica qué necesitas,
+qué archivo crear o ampliar, qué ejecutar y qué resultado comprobar antes de avanzar.
+La arquitectura se mantiene propia de este proyecto; no se trasladan Airflow ni EMR a MLOps.
 
-> [!IMPORTANT]
-> **De este bloque ejecutás exactamente un comando; el resto es referencia.** En cada terminal
-> nueva, parado en la raíz del repo, antes de cualquier `task`/`terraform`/`aws` de este documento:
->
-> ```bash
-> source scripts/prod.env    # [LOCAL] una vez por terminal. Sin esto, los comandos fallan con nombres vacíos.
-> ```
->
-> **De dónde salen los valores de cada comando.** Ningún bloque de este documento vuelve a
-> calcular lo que un paso anterior ya dejó resuelto. Hay exactamente tres fuentes, y la columna
-> derecha dice qué te toca hacer con cada una:
->
-> | Fuente | Qué aporta | Qué hacés vos |
-> |---|---|---|
-> | `scripts/prod.env` | `PROJECT`, `ACCOUNT_ID`, `ACCOUNT_SUFFIX`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_PROFILE` | **Ejecutar** `source scripts/prod.env`, una vez por terminal nueva ([`01-local.md` #3.5](01-local.md)) |
-> | `.env` | Buckets y URIs del stack local (`DATA_BUCKET`, `ARTIFACTS_BUCKET`, `MLFLOW_TRACKING_URI`) | **Nada.** Lo deriva `scripts/ensure-env.sh` y `task` lo carga solo vía `dotenv:` — no lo sourcees a mano |
-> | `terraform output` | Todo lo creado por Terraform: `alb_dns`, `data_bucket`, `job_queue_spot`, `rds_instance_id`, `tracking_uri`, … | **Leerlo, nunca tipearlo**: `task infra:output`, o `terraform -chdir="$TF_DIR" output -raw <nombre>`. Es la única fuente que no queda desfasada tras un `rebuild` |
->
-> Si un comando de validación falla con un nombre de recurso vacío —no con un error de
-> permisos—, la causa es casi siempre una terminal nueva sin `source scripts/prod.env`.
+**Todo el código de despliegue se entrega aquí como copy-paste.** Auditar o editar este documento
+no crea archivos en la raíz, infraestructura, Taskfiles ni workflows. El operador los materializa
+solo cuando implementa cada paso. Los anexos conservan versiones de revisión; no son otra receta.
 
-**Arquitectura — solo lectura, acá no hay nada que ejecutar.** El **entrenamiento** corre en
-**AWS Batch** (colas Spot + On-Demand, `c6i.2xlarge`, escala a cero entre corridas); **MLflow** vive
-en **ECS Fargate** detrás de un ALB con **RDS Postgres** + S3 como backend
-([ADR-001](adr/ADR-001-mlflow-backend-postgres-s3.md)); la **API FastAPI** y la **UI React** corren
-como servicios ECS en ese mismo cluster y ALB. Alrededor: **Lambdas** para disparar jobs y notificar,
-un **scheduler** que prende y apaga RDS + Fargate por cron, **CloudWatch + SNS** para alarmas, y
-**GitHub Actions con OIDC** (sin access keys) para deploy, training y destroy.
+**Límite verificable:** esta edición corrige el orden y los contratos documentales; no acredita
+un despliegue AWS. El camino histórico contiene controles productivos pendientes, identificados
+en la matriz final. No declares producción aceptada hasta cerrar esos controles con evidencia.
+El producto ML admitido es nowcasting: requiere disponer de las variables al inferir.
 
-Regla mental: **almacenar es barato y constante; computar es lo que cuesta, y solo cuando corrés.**
-Por eso Batch escala a cero, el scheduler apaga RDS y Fargate fuera de horario, y los artefactos
-viven en S3. **~$27/mes** con el ciclo miercoles+jueves 08-16 PET y teardown semanal (#9).
+### Antes de ejecutar
 
-Índice:
+1. Trabaja desde la raíz del proyecto. Completa primero el Taskfile y el smoke de `01-local.md`; la Parte 0 comprueba ese punto de partida.
+2. Completa el smoke local y los checks antes de crear recursos de producción.
+3. En #1.3 define el perfil de acceso; en #2.0 crea y valida el contexto AWS. No hagas `source`
+   de un archivo que aún no has creado ni inventes outputs de recursos que todavía no existen.
+4. No ejecutes una orden del mapa, de un ejemplo ni de un anexo. Ejecuta los bloques marcados
+   como pasos operativos solo después de sus prerrequisitos.
+5. Si un checkpoint falla, corrige esa etapa y repítelo. Un `apply` exitoso no demuestra
+   entrenamiento, promoción, predicción ni recuperación.
 
-- **Parte 1** — [Overview del lifecycle y stand-up](#parte-1--overview-del-lifecycle-y-stand-up)
-- **Parte 2** — [Bootstrap irreversible](#parte-2--bootstrap-irreversible)
-- **Parte 3** — [Módulos Terraform](#parte-3--modulos-terraform)
-- **Parte 4** — [Apply incremental + smoke test](#parte-4--apply-incremental--smoke-test)
-- **Parte 5** — [Patch del trainer (emitir MAPE a CloudWatch)](#parte-5--patch-del-trainer-emitir-mape-a-cloudwatch)
-- **Parte 6** — [CI/CD con GitHub Actions](#parte-6--cicd-con-github-actions)
-- **Parte 7** — [Promotion gate](#parte-7--promotion-gate-aliases-de-mlflow)
-- **Parte 8** — [Runbook operativo](#parte-8--runbook-operativo-extendido)
-- **Parte 9** — [Costos detallados](#parte-9--costos-detallados)
-- **Parte 10** — [Aseguramiento MLOps y hardening mínimo](#parte-10--aseguramiento-mlops-y-hardening-mínimo)
-- **Parte 11** — [Troubleshooting](#parte-11--troubleshooting-catalogo)
-- **Parte 12** — [Apéndices](#parte-12--apendices)
+### Mapa de avance y resultados
 
-> La Parte 10 ocupa el hueco histórico sin renumerar ninguna referencia
-> existente. Reúne los controles que separan un laboratorio económico de una
-> plataforma MLOps realmente publicable.
+| Etapa | Entrada | Resultado que habilita continuar |
+|---|---|---|
+| [0 — Continuidad local](#parte-0--continuar-desde-el-taskfile-local) | Archivos de aplicación y Docker locales | Setup, datos, smoke local y checks preparados por etapas |
+| [1 — Arquitectura](#parte-1--overview-del-lifecycle-y-stand-up) | Smoke local aprobado | Perfil de acceso y alcance de operación decididos |
+| [2 — Contexto y bootstrap](#parte-2--bootstrap-irreversible) | Cuenta/región identificadas | Contexto cargado y backend privado/versionado comprobado |
+| [3 — Contratos Terraform](#parte-3--modulos-terraform) | Backend disponible | Archivos de módulos completos, sin recursos aplicados aún |
+| [4 — Despliegue incremental](#parte-4--apply-incremental--smoke-test) | Contratos completos | Storage → imágenes → servicios → Batch → smoke técnico |
+| [5 — Métricas](#parte-5--patch-del-trainer-emitir-mape-a-cloudwatch) | Smoke técnico | Imagen revisada y telemetría del run identificable |
+| [6 — CI/CD](#parte-6--cicd-con-github-actions) | Despliegue manual comprobado | Workflows y dependencias listos para validar un candidato |
+| [7 — Modelo servido](#parte-7--promotion-gate-aliases-de-mlflow) | Candidato elegible, no smoke | Gate, aprobación, recarga y predicción comprobados |
+| [8 — Operación y recuperación](#parte-8--runbook-operativo-extendido) | Modelo servido | Ensayo de recuperación y evidencia de continuidad |
+| [9 — Costos](#parte-9--costos-detallados) | Inventario y mediciones | Presupuesto y política de encendido definidos |
+| [10 — Aceptación](#parte-10--aseguramiento-mlops-y-hardening-mínimo) | Evidencia de todas las etapas | Seguridad, ML, serving y recuperación aceptados |
+| [11 — Incidentes](#parte-11--troubleshooting-catalogo) y [12 — referencias](#parte-12--apendices) | Consulta según el síntoma | Diagnóstico; no agregan una ruta alternativa |
 
----
+Las Partes 8–10 incluyen comprobaciones obligatorias para cerrar producción. Las acciones de
+apagado o destrucción son condicionales al objetivo operativo; no son pasos del primer stand-up.
 
 ## Cómo leer esta guía
+
+### Acciones de cada bloque
+
+| Rótulo | Qué haces exactamente |
+|---|---|
+| 📝 CREAR/COPIAR | Crea el archivo indicado con el bloque completo; si existe por una etapa previa, no lo sobrescribas |
+| ➕ AGREGAR | Incorpora el bloque en la clave o archivo indicado, conservando lo anterior |
+| ♻️ REEMPLAZAR | Sustituye únicamente el bloque identificado |
+| ▶️ EJECUTAR — terminal local | Ejecuta desde la raíz con el contexto de la etapa cargado |
+| ✅ VALIDAR | Comprueba el resultado descrito; si falla, no avances |
+| ℹ️ REFERENCIA | Explica una operación o conserva historia; no se copia ni ejecuta en el recorrido |
+
+En Terraform, agregar un `module` al `main.tf` raíz no reemplaza módulos anteriores. Publica
+sus outputs antes de consumirlos. Durante la Parte 3 se construye el grafo de archivos; la
+Parte 4 aplica el grafo por olas. Validar el formato de un módulo aislado no prueba ese grafo.
+
 
 **Cada bloque dice dónde corre — ejecutá cada uno donde dice, no donde te quede cómodo.** `[LOCAL]`
 es tu máquina, parada en la raíz del repo, con tus credenciales AWS. `[AWS]` es un recurso gestionado
@@ -84,8 +74,7 @@ nada de lo que ese bloque valida. La distinción no es cosmética: `[LOCAL]` pru
 **existe**; `[CI]` prueba que el **rol de OIDC** tiene los permisos, que es un fallo completamente
 distinto y se diagnostica distinto.
 
-**Terraform es la fuente de verdad — no toques recursos a mano en la consola.** Todo lo que esta guía
-crea está en `infra/` y se aplica con `task`. Si editás algo por consola, el próximo `apply` revierte
+**Terraform administra los recursos declarados.** La guía contiene los archivos de `infra/` que el operador crea por etapas; las tareas se agregan antes de utilizarlas. Si editás algo por consola, el próximo `apply` revierte
 el cambio en silencio, y a los tres meses nadie sabe por qué el security group tiene esa regla. Si
 algo ya lo creaste a mano y querés pasarlo a Terraform, corré `terraform import` **antes** del
 siguiente apply.
@@ -96,8 +85,8 @@ olas (Parte 4) porque el grafo tiene puntos donde conviene frenar y verificar an
 Saltarse el orden funciona hasta que falla, y cuando falla el error no señala la causa.
 
 **No rediscutas las decisiones ya tomadas mientras seguís esta guía.** Están ratificadas en
-[`docs/adr/`](adr/) y en la tabla de *Decisiones fijas* de
-[`docs/01-local.md` Capítulo 2](01-local.md#capítulo-2--decisiones-fijas). Cambiar alguna implica un
+[`docs/adr/`](adr/) y en el contrato local de
+[`docs/01-local.md` Capítulo 2](01-local.md#capítulo-2--qué-demuestra-el-entorno-local). Cambiar alguna implica un
 ADR previo y reescribir las secciones afectadas — no un parche local.
 
 > **Estado real del repo, para que no busques archivos que no existen — ni asumas que ya están.**
@@ -107,12 +96,12 @@ ADR previo y reescribir las secciones afectadas — no un parche local.
 > | Ruta | Estado | Qué hacés vos |
 > |---|---|---|
 > | `infra/` (`envs/prod` + 11 módulos + `_shared/` + `lambdas/`) | **por crear** | **Escribirlo**, bloque por bloque, en la Parte 3 |
-> | `tasks/` (`infra.yml`, `ecr.yml`, `batch.yml`, `ops.yml` + `lib/`) | **por crear** | **Pegarlo** de #4.1.3-4.1.7 (y `local.yml` de [`01-local.md` #4.6.2](01-local.md)) antes de correr cualquier `task` de este documento |
+> | `tasks/` (`infra.yml`, `ecr.yml`, `batch.yml`, `ops.yml` + `lib/`) | **por crear** | **Pegarlo** de #4.1.3-4.1.7 (y `local.yml` de [`01-local.md` #4.6.2](01-local.md)) según el momento de uso; `task --list` funciona desde local #4.6.1.1 |
 > | `.github/workflows/{deploy,training,destroy}.yml` | **por crear** | **Pegarlo** en la Parte 6 |
-> | `tests/` | **no existe y no se planea** | **Nada: no lo crees.** [ADR-008](adr/ADR-008-ci-sin-tests-todavia.md); el CI de la Parte 6 **no** corre `pytest` |
+> | `tests/` | **existe en el proyecto** | Conservar la suite local; `task check` se agrega en local #4.6.1.6 |
 >
 > Lo que **sí** existe y no tenés que tocar: el código del trainer (`src/`, `main.py`), la API
-> (`api/`), la UI (`ui-react/`), los Dockerfiles, `scripts/`, el `Taskfile.yml` raíz (solo Tramo I) y
+> (`api/`), la UI (`ui-react/`), los Dockerfiles, `scripts/`, y
 > los ADR en [`docs/adr/`](adr/). El módulo `infra/modules/cicd/` que vas a escribir viene con
 > `enable_cicd = false` por defecto: el stand-up completo corre sin él, así que **no lo habilites**
 > hasta la Parte 6.
@@ -139,45 +128,84 @@ ADR previo y reescribir las secciones afectadas — no un parche local.
 | **3** | **Escribir** los 11 módulos Terraform + `_shared/` (copy-paste) | Incluye `api` + `ui` (Capa 4.5). Solo escribís archivos: **no se aplica nada todavía** |
 | **4** | **Ejecutar**: pegar `tasks/`, apply incremental en olas, smoke en AWS | Es el único punto donde la infra se crea de verdad |
 | **5-7** | **Ejecutar** | Patch del trainer (métricas), CI/CD, promotion gate |
-| **8-12** | **Consultar cuando haga falta** — no se leen de corrido | Runbook, costos, hardening, troubleshooting, apéndices |
+| **8-10** | **Completar la aceptación** | Recuperación, presupuesto y controles de producción; apagado/destrucción solo si corresponde |
+| **11-12** | **Consultar** | Troubleshooting y referencias |
 
 ---
+
+### Criterio de cierre de esta guía
+
+La ruta vigente es incremental: crear solo el archivo indicado, agregar los bloques señalados,
+validar el checkpoint y continuar. El código de producción se materializa cuando ejecutes la
+guía. Los anexos históricos conservan antecedentes y propuestas; no se copian sobre la ruta
+vigente ni sustituyen sus versiones corregidas.
+
+La revisión documental comprueba sintaxis y referencias, integración de los Taskfiles,
+contratos de error y freeze de artifacts. Los casilleros de AWS, autenticación real, calidad,
+serving, notificaciones y restauración son pruebas **que ejecutarás al implementar**, no
+resultados atribuidos a esta edición del documento. Su evidencia se registra en #10.8.
+
+**Validación documental de esta revisión (2026-09-05):** Terraform extraído en un entorno
+temporal: válido, sin errores ni advertencias; tres planes con proveedores simulados aprobados
+(primer bootstrap, activación pública y rechazo de release incompleto); 30 bloques YAML y catálogo incremental de
+75 tareas sin referencias de tareas ausentes; 98 bloques Bash con sintaxis válida; 15 archivos
+Python documentados con lint correcto. Pasaron 25 pruebas de contratos de admisión/backup/
+scheduler y un ensayo local de freeze con MLflow 3.12 (modelo, reportes, métricas, alias intacto
+y rechazo de alteraciones). Los 282 archivos de aplicación/configuración comparados permanecen
+idénticos; no se materializaron `infra/`, `tasks/`, `.github/` ni `Taskfile.yml` en el proyecto.
+
+## Parte 0 — Continuar desde el Taskfile local
+
+La base se crea y amplía en [la guía local, #4.6.1](01-local.md#461-base-y-ampliaciones-locales).
+Completa allí helpers, Docker, setup, datos, smoke verificado y checks. No copies un segundo
+Taskfile ni reemplaces el que ya funciona. Esta guía incorpora únicamente las etapas AWS.
+
+EJECUTAR antes de comenzar, usando el Taskfile construido en local:
+
+```bash
+task --list
+task check
+task status
+```
+
+Conserva la evidencia de `task local:smoke` del tramo anterior. Si cambió el código o el dataset,
+repite el build/split que corresponda y `task local:smoke` antes de continuar.
+
+| Momento | Incorporación | Acción |
+|---|---|---|
+| Guía local #4.6.1 | Base, Docker, datos, entrenamiento y checks | Ya incorporados |
+| Guía local #4.6.2 | `tasks/local.yml` | Opcional; no depende de producción |
+| #4.1.3 y #4.1.6 | Infraestructura y lifecycle | CREAR módulos y AGREGAR includes |
+| #4.4 | Publicar imágenes ECR | CREAR módulo ECR y AGREGAR include |
+| #4.6 | Entrenar en Batch | CREAR módulo Batch y AGREGAR include |
+| #4.6.4 | Atajos y menú | AGREGAR después de completar Batch |
+
+`version`, `dotenv`, `vars`, `env`, `includes` y `tasks` aparecen una sola vez al nivel raíz.
+AGREGAR conserva las entradas previas; REEMPLAZAR afecta solo la tarea indicada.
+Guarda cada módulo antes de declarar su include. Comprueba `task --list` después de cada paso.
+`task local:smoke` permanece local aunque más adelante se incorpore el atajo AWS `smoke`.
+
+El verificador compartido `scripts/verify_training_run.py` también se crea en
+[local #4.6.3](01-local.md#463-helpers--crear-antes-de-task-setup-y-task-build), antes del build.
+No depende de recuperar código de los anexos históricos.
 
 ## Parte 1 — Overview del lifecycle y stand-up
 
 > **En esta Parte: LEER, ~10 min. No ejecutás ningún comando.**
 > **Salís con**: saber cuál de los 4 modos estás por hacer (spoiler: STAND-UP) y qué NO tocar.
 
-El sistema tiene 4 modos. Cada uno responde a una pregunta concreta:
+El recorrido tiene cuatro modos; el primero es el que ejecutarás al implementar la guía:
 
-| Modo | Pregunta que responde | Tiempo | Costo despues |
-|---|---|---|---|
-| **STAND-UP** | "Es la primera vez, parto de cero" | 2-3 horas | ~$27/mes (operando) |
-| **TEAR-DOWN** | "Termine el jueves / no uso la infra por unos dias" | 15-25 min | ~$1/mes (storage + backups; RDS y NAT liberados) |
-| **REBUILD** | "Volvi y quiero levantar otra vez sin perder modelos/data" | 25-40 min | ~$27/mes |
-| **DESTROY** | "Termine el proyecto / migro a otra cuenta, borra TODO" | 30-45 min | $0/mes |
+| Modo | Resultado | Continuación |
+|---|---|---|
+| STAND-UP | Infraestructura, identidades, release, smoke y candidato revisado | Partes 2–7 |
+| PAUSA CON BACKUP (`teardown`) | Admisión cerrada, snapshot y cómputo detenido; recursos retenidos | #8.5 |
+| VUELTA (`rebuild`) | Arranque verificado de los recursos conservados | #8.6 |
+| RETIRO DEFINITIVO | Inventario de retención y plan de destrucción revisados | #8.7 |
 
-TEAR-DOWN ↔ REBUILD es el par del **ciclo recurrente** (prender unos días,
-trabajar, apagar): el estado viaja solo vía backup del RDS + S3, sin pasos
-manuales. Ver #8.2.0 para el runbook y #8.5 para el mecanismo.
-
-Diagrama de transiciones:
-
-```
-                          stand-up
-            (vacio) ─────────────────► OPERATING (~$27/mes)
-                                          │  ▲
-                                          │  │
-                                  tear-down  rebuild
-                                          │  │
-                                          ▼  │
-                                       HIBERNATED (~$1/mes)
-                                          │
-                                       destroy
-                                          │
-                                          ▼
-                                       (vacio)
-```
+La pausa conserva red, almacenamiento, identidades y state; esos recursos siguen teniendo
+costo. No equivale a destruir toda la infraestructura. Los números históricos de #9 se
+recalculan para este perfil antes de comprometer presupuesto.
 
 > **Hacés STAND-UP (#1.1) y nada más.** Es el único modo que aplica sin nada construido.
 > Los otros 3 (TEAR-DOWN / REBUILD / DESTROY) son operaciones del runbook, viven en #8.5-#8.7 y
@@ -249,7 +277,7 @@ trainer ya probada en local (0.3.5).
 **Saltá esta sección en la primera pasada** — estos modos suponen el sistema ya construido. Volvé
 cuando estés operando. Están documentados en la Parte 8:
 
-- **#8.5 — TEAR-DOWN**: apagar todo preservando state + datos (~$1/mes
+- **#8.5 — TEAR-DOWN**: pausa con backup preservando state, datos y recursos retenidos (costo según #9
   hibernado — NAT liberado vía `enable_nat=false` —, reversible con rebuild).
   El RDS se **destruye** tomando un backup verificado antes; S3 (artifacts) intacto.
   Es el modo del ciclo recurrente de prender/apagar (#8.2.0).
@@ -268,6 +296,47 @@ esta en #9.3.
 
 ---
 
+### 1.3 Decidir el acceso antes de crear infraestructura
+
+**Entrada:** alcance del servicio y personas que accederán. **Salida:** perfil documentado y
+condición de apertura acordada. El camino HTTP histórico solo es un laboratorio restringido.
+Para producción, HTTPS y autenticación de UI, API, MLflow y artefactos son condiciones de entrada
+al primer acceso; no una mejora que se deja para después de publicar el ALB.
+
+Antes de #4.5.2 comprueba que los bloques del perfil elegido implementan esos controles. Si aún
+faltan los bloques TLS/auth o su prueba, ese paso está bloqueado para producción expuesta.
+La lista de controles de #10.2 no sustituye su implementación. Las discrepancias de esa
+implementación se conservan en el anexo de revisión y la matriz final.
+
+**Checkpoint:** cuenta, región, dominio/acceso, responsables y criterio de aceptación definidos.
+No avances con una apertura pública implícita. Las estimaciones históricas de costo se revisan
+contra el inventario real en #9, no se toman como presupuesto garantizado.
+
+### 1.4 Contrato de producto y datos antes de dimensionar AWS
+
+**Objetivo:** servir nowcasting de productividad por variedad, con variables disponibles en el
+instante de decisión. No se transforma en pronóstico ex-ante por desplegarlo en AWS.
+El responsable de negocio define momento de decisión, unidad, costo de error y población;
+Data Science verifica disponibilidad de cada variable y validez del protocolo temporal.
+
+| Campo del contrato | Cómo se fija antes de entrenar | Qué bloquea el avance |
+|---|---|---|
+| Target | `KG/JR_H` en el modelo; métricas de negocio `KG/JR` cuando el export aplica la conversión | Comparar números con distinta unidad o conversión |
+| Población | Variedad, fundos, formatos y temporadas incluidos | Extrapolar resultados POP a otra variedad |
+| Instante de decisión | Timestamp de predicción y timestamp de disponibilidad por feature | Usar producción final o variables corregidas después de ese instante |
+| Clave de observación | Clave de negocio documentada; fecha no se asume única | Duplicados cruzando train/test o etiquetas emparejadas por posición |
+| Etiqueta | Fuente, demora y política de correcciones de la productividad observada | Evaluar filas todavía sin etiqueta como error cero |
+| Features | Lista efectiva de `RAW_FEATURE_COLUMNS`, tipos, unidades, missing y categorías | Columnas nuevas implícitas, identificadores con información futura |
+| Exclusiones | `KG/JR`, `H-EF` y otras derivadas del target no entran al modelo | Fuga algebraica o temporal |
+| Entrada reproducible | Bucket, key, VersionId, SHA-256, tamaño, máximo timestamp | Sobrescribir una key y comparar corridas como si fuera el mismo dataset |
+| Uso permitido | Nowcasting, revisión humana y ámbito medido | Presentar incertidumbre como garantía o extrapolar a escenarios no evaluados |
+
+**Checkpoint:** el owner de datos y el responsable de producto aprueban este contrato antes de
+#4.6. Versiona la decisión junto al release; los datos y credenciales permanecen fuera de Git.
+Las identidades, alias y prefijos de métricas se derivan de `PROJECT`; no uses `ml-training`
+como constante cuando el proyecto tenga otro nombre.
+
+
 ## Parte 2 — Bootstrap irreversible
 
 > **En esta Parte: EJECUTAR, ~15 min. Una sola vez por cuenta + región.**
@@ -276,6 +345,63 @@ esta en #9.3.
 > **Antes de correr el primer comando**: `source scripts/prod.env` y leé el aviso de #2.3 — el
 > bucket del tfstate es la base de toda la infra y borrarlo a mano rompe Terraform entero.
 > **Si ya bootstrapeaste esta cuenta**: saltá a la Parte 3; solo verificá con #2.4.
+
+### 2.0 Crear el contexto antes del primer comando AWS
+
+**Entrada:** AWS CLI instalado, sesión del perfil disponible y cuenta/región elegidas.
+**Decisiones humanas:** reemplaza `CAMBIAR_CUENTA_12_DIGITOS`, `default`, `us-east-1` y
+`ml-training` por la cuenta, perfil, región y prefijo acordados. Usa el mismo prefijo/región
+en Terraform. El Account ID es identificación, no una credencial.
+
+📝 **CREAR/COPIAR `scripts/ensure-env.sh`:** deriva nombres; no lee secretos ni escribe `.env`.
+
+```bash
+#!/usr/bin/env bash
+: "${PROJECT:?Carga primero scripts/prod.env}"
+: "${ACCOUNT_SUFFIX:?Falta la identidad AWS validada}"
+export DATA_BUCKET="${PROJECT}-data-${ACCOUNT_SUFFIX}"
+export ARTIFACTS_BUCKET="${PROJECT}-artifacts-${ACCOUNT_SUFFIX}"
+```
+
+📝 **CREAR/COPIAR `scripts/prod.env`:** se carga con `source`; no contiene access keys.
+
+```bash
+export AWS_PROFILE="default"
+export AWS_DEFAULT_REGION="us-east-1"
+export AWS_REGION="$AWS_DEFAULT_REGION"
+export REGION="$AWS_DEFAULT_REGION"
+export PROJECT="ml-training"
+export EXPECTED_ACCOUNT_ID="CAMBIAR_CUENTA_12_DIGITOS"
+
+if [[ ! "$EXPECTED_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
+  echo "Configura EXPECTED_ACCOUNT_ID con la cuenta acordada antes de continuar" >&2
+  return 1
+fi
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text) || return 1
+if [[ "$ACCOUNT_ID" != "$EXPECTED_ACCOUNT_ID" ]]; then
+  unset ACCOUNT_ID ACCOUNT_SUFFIX DATA_BUCKET ARTIFACTS_BUCKET
+  echo "La sesión no pertenece a la cuenta acordada" >&2
+  return 1
+fi
+export ACCOUNT_ID
+export ACCOUNT_SUFFIX="${ACCOUNT_ID: -7}"
+source "$(dirname "${BASH_SOURCE[0]}")/ensure-env.sh" || return 1
+```
+
+▶️ **EJECUTAR y VALIDAR — terminal local:**
+
+```bash
+bash -n scripts/ensure-env.sh scripts/prod.env
+source scripts/prod.env
+aws sts get-caller-identity --query '{Account:Account,Arn:Arn}' --output json
+printf 'Proyecto=%s Región=%s Cuenta=%s\n' "$PROJECT" "$AWS_REGION" "$ACCOUNT_ID"
+```
+
+**Resultado:** cuenta y rol esperados, región/prefijo acordados y ningún error al cargar el
+contexto. Si falla el login o la cuenta, corrige el perfil y repite antes del bootstrap.
+En cada terminal nueva vuelve a cargar `source scripts/prod.env`. Los nombres derivados no
+prueban que los buckets existan: el backend se verifica en #2.4 y los recursos en #4.
+La `.env` de Docker local se prepara con `task setup`; estos helpers no la reemplazan.
 
 ### 2.1 Por que el bootstrap es a mano
 
@@ -608,6 +734,8 @@ Locks de versiones — toda la guia esta probada con estas versiones. Si
 las cambias, vas a tener que ajustar sintaxis (p.ej. `for_each` map en
 v5 vs v4 del provider AWS).
 
+📝 **CREAR/COPIAR `infra/envs/prod/versions.tf`**. Copia el bloque completo.
+
 ```hcl
 terraform {
   required_version = ">= 1.10.0, < 2.0.0" # ≥1.10 obligatorio: el backend usa use_lockfile=true (ignorado en silencio en 1.6–1.9)
@@ -643,6 +771,8 @@ provider "aws" {
 
 #### 3.2.2 `infra/envs/prod/backend.tf`
 
+📝 **CREAR/COPIAR `infra/envs/prod/backend.tf`**. Copia el bloque completo.
+
 ```hcl
 terraform {
   backend "s3" {
@@ -674,6 +804,8 @@ terraform init \
 
 #### 3.2.3 `infra/envs/prod/variables.tf`
 
+📝 **CREAR/COPIAR `infra/envs/prod/variables.tf`**. Copia el bloque completo.
+
 ```hcl
 variable "project" {
   description = "Slug del proyecto (prefijo de todos los recursos)."
@@ -696,6 +828,12 @@ variable "vpc_cidr" {
 variable "alert_email" {
   description = "Email que recibe notificaciones SNS (job FAILED, MAPE high)."
   type        = string
+}
+
+variable "enable_consumer_iam" {
+  description = "Habilitar únicamente con identidad OIDC y alcance del consumidor revisados."
+  type        = bool
+  default     = false
 }
 
 variable "enable_cicd" {
@@ -868,9 +1006,76 @@ variable "ui_memory" {
   type    = number
   default = 1024
 }
+variable "public_access" {
+  type    = bool
+  default = false
+}
+
+variable "operator_cidrs" {
+  type    = list(string)
+  default = []
+  validation {
+    condition     = alltrue([for cidr in var.operator_cidrs : can(cidrnetmask(cidr)) && cidr != "0.0.0.0/0"])
+    error_message = "Usar CIDR IPv4 de operadores, nunca 0.0.0.0/0."
+  }
+}
+
+variable "certificate_arn" {
+  type    = string
+  default = ""
+}
+
+variable "public_hostname" {
+  type    = string
+  default = ""
+}
+
+variable "cognito" {
+  type    = object({ user_pool_arn = string, user_pool_client_id = string, user_pool_domain = string })
+  default = null
+}
+
+
+variable "database_bootstrap_complete" {
+  type    = bool
+  default = false
+}
+
+variable "release_images" {
+  type    = map(string)
+  default = {}
+  validation {
+    condition     = alltrue([for image in values(var.release_images) : can(regex("@sha256:[0-9a-f]{64}$", image))])
+    error_message = "release_images debe contener URIs por digest."
+  }
+}
+
+variable "cicd_apply_policy_json" {
+  type        = string
+  default     = null
+  description = "Política aprobada específica de cuenta/ARN. No existe fallback administrador."
+}
+
+variable "cicd_plan_policy_json" {
+  type        = string
+  default     = null
+  description = "Lecturas de recursos/state y locks limitados; sin permisos apply."
+}
+variable "dns_zone_id" {
+  type        = string
+  default     = ""
+  description = "Zona pública Route 53 autorizada para public_hostname; requerida si se crea el certificado."
+}
+variable "work_schedule_enabled" {
+  type        = bool
+  default     = false
+  description = "Activar solo tras bootstrap DB, identidades y smoke verificados."
+}
 ```
 
 #### 3.2.4 `infra/envs/prod/terraform.tfvars` (NO COMMITEAR)
+
+📝 **CREAR/COPIAR `infra/envs/prod/terraform.tfvars`**. Copia el bloque completo.
 
 ```hcl
 alert_email = "abantodca@gmail.com"
@@ -880,11 +1085,12 @@ github_repo = "ml_training"
 consumer_org  = "abantodca"  # <- tu org GH
 consumer_repo = "ml_serving" # <- nombre del repo consumer
 
-# Tag de la imagen del trainer. Declararlo aca (aunque coincida con el default de
-# #3.2.3) NO es opcional: `task ecr:build-all` lo lee de este archivo con sed
-# (#4.1.4) y, si no lo encuentra, cae en silencio a "latest". Bumpear a mano al
-# publicar una version nueva del trainer (p.ej. tras el patch de la Parte 5).
-trainer_image_tag = "v0.2.0"
+# Antes de activar servicios completa estos datos propios del entorno:
+# public_hostname = "mlflow.tu-dominio.example"
+# dns_zone_id = "Z..."
+# operator_cidrs = ["IP_PUBLICA_OPERADOR/32"]
+# public_access = true  # false requiere acceso privado a la VPC
+database_bootstrap_complete = false
 ```
 
 Agregar a `.gitignore`:
@@ -894,7 +1100,6 @@ cat >> .gitignore <<'EOF'
 
 **/terraform.tfvars
 **/.terraform/
-**/.terraform.lock.hcl
 *.tfstate
 *.tfstate.*
 .terraformrc
@@ -902,6 +1107,10 @@ terraform.rc
 
 infra/modules/lambdas/*.zip
 infra/modules/scheduler/*.zip
+release/
+*.tfplan
+*.target
+**/release.auto.tfvars.json
 EOF
 ```
 
@@ -931,9 +1140,11 @@ EOF
 
 Pegá **solo** este contenido inicial:
 
+📝 **CREAR/COPIAR `infra/envs/prod/main.tf`**. Copia el bloque completo.
+
 ```hcl
 data "aws_iam_openid_connect_provider" "github" {
-  count = var.enable_cicd ? 1 : 0
+  count = (var.enable_cicd || var.enable_consumer_iam) ? 1 : 0
   url   = "https://token.actions.githubusercontent.com"
 }
 ```
@@ -963,6 +1174,8 @@ data "aws_iam_openid_connect_provider" "github" {
 > branch protection — friccion innecesaria).
 
 #### 3.2.6 `infra/envs/prod/outputs.tf`
+
+📝 **CREAR/COPIAR `infra/envs/prod/outputs.tf`**. Copia el bloque completo.
 
 ```hcl
 output "alb_dns" {
@@ -997,12 +1210,12 @@ output "ecr_ui_url" {
 
 output "ui_url" {
   description = "URL publica de la UI (React) detras del ALB."
-  value       = "http://${module.mlflow.alb_dns}${module.ui.app_path}"
+  value       = "${module.mlflow.tracking_uri}${module.ui.app_path}"
 }
 
 output "api_docs_url" {
   description = "URL publica del Swagger de la API."
-  value       = "http://${module.mlflow.alb_dns}/docs"
+  value       = "${module.mlflow.tracking_uri}/docs"
 }
 
 output "data_bucket" {
@@ -1045,11 +1258,28 @@ output "gha_train_role_arn" {
 
 output "consumer_role_arn" {
   description = "Role que asume el repo consumer (ml_serving) via OIDC para descargar artifacts."
-  value       = module.consumer_iam.consumer_role_arn
+  value       = var.enable_consumer_iam ? module.consumer_iam[0].consumer_role_arn : null
 }
+output "admission_table_name" { value = module.storage.admission_table_name }
+output "promotion_lock_table" { value = module.storage.promotion_lock_table }
+output "job_definition_arn" { value = module.batch.job_definition_arn }
+output "ecs_cluster_name" { value = module.mlflow.cluster_name }
+output "varieties_allowed" { value = var.varieties_allowed }
+output "model_registry_prefix" { value = var.model_registry_prefix }
 ```
 
 > **Gotcha #3.2**: `terraform.tfvars` debe existir con valores reales y NO commitearse (`.gitignore` debe contener `**/terraform.tfvars`). Sin el archivo `validate` aún pasa, pero `plan` falla con "No value for required variable".
+
+
+✅ **Checkpoint documental de #3.2: composición y variables del entorno.**
+
+```bash
+terraform fmt -check -recursive infra/envs/prod
+```
+
+Resultado: archivos guardados y HCL con formato válido; si falla, corrige el archivo indicado
+antes de seguir. Aquí no se aplica infraestructura. La resolución conjunta de providers,
+variables y módulos se comprueba en #4.2, cuando el grafo está completo.
 
 ### 3.3 `modules/network/` — VPC + subnets + NAT + SGs
 
@@ -1066,6 +1296,8 @@ Single-AZ a proposito (Sec 0.2 lockeada). El SG matrix es:
 
 #### 3.3.1 `modules/network/variables.tf`
 
+📝 **CREAR/COPIAR `infra/modules/network/variables.tf`**. Copia el bloque completo.
+
 ```hcl
 variable "project" { type = string }
 variable "vpc_cidr" { type = string }
@@ -1074,6 +1306,10 @@ variable "enable_nat" {
   description = "Gate del NAT gateway + EIP + ruta privada default. false LIBERA el NAT (~$33/mes idle) preservando VPC/subnets/SGs. Lo pone en false `task teardown` (#8.5)."
   type        = bool
   default     = true
+}
+variable "operator_cidrs" {
+  type    = list(string)
+  default = []
 }
 ```
 
@@ -1119,6 +1355,8 @@ La VPC propia evita choques con default-VPC.
 
 </details>
 
+📝 **CREAR/COPIAR `infra/modules/network/main.tf`**. Copia el bloque completo.
+
 ```hcl
 data "aws_availability_zones" "available" { state = "available" }
 
@@ -1154,6 +1392,8 @@ debugging cuando ves una IP en CloudTrail.
 - **Por qué 2 AZs**: el ALB exige 2 subnets en AZs distintas; el resto es single-AZ a propósito (NAT, RDS).
 
 </details>
+
+📝 **AGREGAR al final de `infra/modules/network/main.tf`**. Conserva los bloques previos de este archivo.
 
 ```hcl
 resource "aws_subnet" "public" {
@@ -1197,6 +1437,8 @@ es el item caro** (~$32/mes); HA exigiria 2 NATs = $64/mes.
 >
 > **Toggle `enable_nat`** (default `true`): el NAT gateway + EIP + la ruta privada default van gateados por `var.enable_nat`. `task teardown` corre `terraform apply -target=module.network -var enable_nat=false` tras destruir los volátiles → **libera el NAT (~$33/mes idle)** preservando VPC/subnets/SGs. `task rebuild`/`deploy` lo recrean (default `true`).
 
+📝 **AGREGAR al final de `infra/modules/network/main.tf`**. Conserva los bloques previos de este archivo.
+
 ```hcl
 resource "aws_internet_gateway" "igw" {
   vpc_id = aws_vpc.main.id
@@ -1235,6 +1477,8 @@ asociacion x2 vincula las subnets a su RT correspondiente.
 **Conceptualmente**: las route tables son el "GPS" de la VPC. Toda subnet tiene una RT (si no, hereda la main RT). Una subnet es "public" PORQUE su RT apunta `0.0.0.0/0 → IGW`, no por nada en la subnet misma.
 
 </details>
+
+📝 **AGREGAR al final de `infra/modules/network/main.tf`**. Conserva los bloques previos de este archivo.
 
 ```hcl
 resource "aws_route_table" "public" {
@@ -1313,17 +1557,25 @@ defense-in-depth):
 
 </details>
 
+📝 **CREAR/COPIAR `infra/modules/network/security_groups.tf`**. Copia el bloque completo.
+
 ```hcl
 resource "aws_security_group" "alb" {
   name        = "${var.project}-sg-alb"
-  description = "ALB: 80/HTTP desde Internet (TLS futuro en Parte 10.1)"
+  description = "ALB: acceso restringido por CIDR de operador"
   vpc_id      = aws_vpc.main.id
 
   ingress {
     from_port   = 80
     to_port     = 80
     protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
+    cidr_blocks = var.operator_cidrs
+  }
+  ingress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = concat(var.operator_cidrs, [aws_vpc.main.cidr_block], [for ip in aws_eip.nat : "${ip.public_ip}/32"])
   }
   egress {
     from_port   = 0
@@ -1344,20 +1596,8 @@ resource "aws_security_group" "mlflow" {
     protocol        = "tcp"
     security_groups = [aws_security_group.alb.id]
   }
-  ingress {
-    description     = "MLflow desde la API (service discovery interno)"
-    from_port       = 5000
-    to_port         = 5000
-    protocol        = "tcp"
-    security_groups = [aws_security_group.api.id]
-  }
-  ingress {
-    description     = "MLflow desde AWS Batch (service discovery interno)"
-    from_port       = 5000
-    to_port         = 5000
-    protocol        = "tcp"
-    security_groups = [aws_security_group.batch.id]
-  }
+
+
   egress {
     from_port   = 0
     to_port     = 0
@@ -1455,6 +1695,8 @@ resource "aws_security_group" "ui" {
 
 #### 3.3.3 `modules/network/outputs.tf`
 
+📝 **CREAR/COPIAR `infra/modules/network/outputs.tf`**. Copia el bloque completo.
+
 ```hcl
 output "vpc_id" { value = aws_vpc.main.id }
 output "public_subnet_ids" { value = aws_subnet.public[*].id }
@@ -1490,12 +1732,15 @@ outputs (#3.3.3), lo **cableamos desde el env `prod`**. Pegar AL
 FINAL de `infra/envs/prod/main.tf` (a continuacion del bloque
 `data` de #3.2.5):
 
+📝 **AGREGAR al final de `infra/envs/prod/main.tf`**. Conserva los bloques previos de este archivo.
+
 ```hcl
 module "network" {
-  source     = "../../modules/network"
-  project    = var.project
-  vpc_cidr   = var.vpc_cidr
-  enable_nat = var.enable_nat
+  source         = "../../modules/network"
+  project        = var.project
+  vpc_cidr       = var.vpc_cidr
+  enable_nat     = var.enable_nat
+  operator_cidrs = var.operator_cidrs
 }
 ```
 
@@ -1507,9 +1752,22 @@ module "network" {
 
 ---
 
+
+✅ **Checkpoint documental de #3.3: red y security groups.**
+
+```bash
+terraform fmt -check -recursive infra/modules/network
+```
+
+Resultado: archivos guardados y HCL con formato válido; si falla, corrige el archivo indicado
+antes de seguir. Aquí no se aplica infraestructura. La resolución conjunta de providers,
+variables y módulos se comprueba en #4.2, cuando el grafo está completo.
+
 ### 3.4 `modules/storage/` — S3 buckets + ECR repos
 
 #### 3.4.1 `modules/storage/variables.tf`
+
+📝 **CREAR/COPIAR `infra/modules/storage/variables.tf`**. Copia el bloque completo.
 
 ```hcl
 variable "project" { type = string }
@@ -1545,6 +1803,8 @@ era el bucket de este proyecto".
 
 </details>
 
+📝 **CREAR/COPIAR `infra/modules/storage/main.tf`**. Copia el bloque completo.
+
 ```hcl
 data "aws_caller_identity" "current" {}
 
@@ -1573,6 +1833,8 @@ defaults seguros + auditoria.
 **Conceptualmente — por qué 4 recursos Terraform para "un bucket"**: la API REST de S3 expone cada faceta como un sub-endpoint (`PUT /?versioning`, `/?encryption`, `/?publicAccessBlock`) y Terraform la refleja 1-a-1. **Versioning** = rollback si suben un Excel roto; **AES-256** = cumple compliance sin costo; **public access block** = la red #1 contra el bucket público por error.
 
 </details>
+
+📝 **AGREGAR al final de `infra/modules/storage/main.tf`**. Conserva los bloques previos de este archivo.
 
 ```hcl
 resource "aws_s3_bucket" "data" {
@@ -1643,6 +1905,8 @@ indefinidamente.
 > **Por qué 90 días y no 30 ni 365**: tres meses cubren un ciclo de A/B testing entre modelos. Más corto pierde auditoría de incidentes; más largo infla el bill sin valor. Nota: la lifecycle solo borra **noncurrent versions** — la versión actual del modelo nunca se borra automáticamente.
 >
 > **Por qué `abort_incomplete_multipart_upload`**: si la subida de un archivo grande se corta a la mitad, S3 cobra storage por los chunks parciales invisibles. La regla los limpia a los 7 días — seguro barato contra "fantasmas" en el bill.
+
+📝 **AGREGAR al final de `infra/modules/storage/main.tf`**. Conserva los bloques previos de este archivo.
 
 ```hcl
 resource "aws_s3_bucket" "artifacts" {
@@ -1724,10 +1988,12 @@ ECR acumule decenas de GB de imagenes viejas.
 >
 > **Sobre `scan_on_push`**: ECR escanea CVEs de la imagen subida (`ECR > [repo] > Images > Vulnerabilities`), pero **no bloquea el push** — es informativo. Bloquear requiere un step extra en CI (`aws ecr describe-image-scan-findings`).
 
+📝 **AGREGAR al final de `infra/modules/storage/main.tf`**. Conserva los bloques previos de este archivo.
+
 ```hcl
 resource "aws_ecr_repository" "trainer" {
   name                 = var.project
-  image_tag_mutability = "MUTABLE" # CI/CD reusa tag "latest" + sha
+  image_tag_mutability = "IMMUTABLE"
   force_delete         = true
   image_scanning_configuration { scan_on_push = true }
   encryption_configuration { encryption_type = "AES256" }
@@ -1783,6 +2049,8 @@ last 10 tags + expira untagged). Los repos `api`/`ui` son parte del App stack
 
 > **Por qué MLflow va IMMUTABLE**: es un release oficial verificado. Si alguien sobrescribiera la tag `v3.12.0`, el ALB serviría una versión no auditada. **IMMUTABLE** = AWS rechaza cualquier push que reuse una tag existente, a nivel API — ni un admin puede sobrescribir.
 
+📝 **AGREGAR al final de `infra/modules/storage/main.tf`**. Conserva los bloques previos de este archivo.
+
 ```hcl
 resource "aws_ecr_repository" "mlflow" {
   name                 = "${var.project}-mlflow"
@@ -1794,7 +2062,7 @@ resource "aws_ecr_repository" "mlflow" {
 
 resource "aws_ecr_repository" "api" {
   name                 = "${var.project}-api"
-  image_tag_mutability = "MUTABLE" # CI/CD reusa "latest" + sha por commit
+  image_tag_mutability = "IMMUTABLE"
   force_delete         = true
   image_scanning_configuration { scan_on_push = true }
   encryption_configuration { encryption_type = "AES256" }
@@ -1822,7 +2090,7 @@ resource "aws_ecr_lifecycle_policy" "api" {
 
 resource "aws_ecr_repository" "ui" {
   name                 = "${var.project}-ui"
-  image_tag_mutability = "MUTABLE"
+  image_tag_mutability = "IMMUTABLE"
   force_delete         = true
   image_scanning_configuration { scan_on_push = true }
   encryption_configuration { encryption_type = "AES256" }
@@ -1847,6 +2115,31 @@ resource "aws_ecr_lifecycle_policy" "ui" {
     ]
   })
 }
+resource "aws_dynamodb_table" "admission" {
+  name         = "${var.project}-admission"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "request_key"
+  attribute {
+    name = "request_key"
+    type = "S"
+  }
+  point_in_time_recovery { enabled = true }
+  server_side_encryption { enabled = true }
+  lifecycle { prevent_destroy = true }
+}
+
+resource "aws_dynamodb_table" "promotion" {
+  name         = "${var.project}-promotion-locks"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "lock_key"
+  attribute {
+    name = "lock_key"
+    type = "S"
+  }
+  point_in_time_recovery { enabled = true }
+  server_side_encryption { enabled = true }
+  lifecycle { prevent_destroy = true }
+}
 ```
 
 > **Checkpoint despues de pegar los bloques**: ejecuta
@@ -1856,6 +2149,8 @@ resource "aws_ecr_lifecycle_policy" "ui" {
 > separador.
 
 #### 3.4.3 `modules/storage/outputs.tf`
+
+📝 **CREAR/COPIAR `infra/modules/storage/outputs.tf`**. Copia el bloque completo.
 
 ```hcl
 output "data_bucket" { value = aws_s3_bucket.data.bucket }
@@ -1867,6 +2162,10 @@ output "ecr_trainer_url" { value = aws_ecr_repository.trainer.repository_url }
 output "ecr_mlflow_url" { value = aws_ecr_repository.mlflow.repository_url }
 output "ecr_api_url" { value = aws_ecr_repository.api.repository_url }
 output "ecr_ui_url" { value = aws_ecr_repository.ui.repository_url }
+output "admission_table_name" { value = aws_dynamodb_table.admission.name }
+output "admission_table_arn" { value = aws_dynamodb_table.admission.arn }
+output "promotion_lock_table" { value = aws_dynamodb_table.promotion.name }
+output "promotion_lock_table_arn" { value = aws_dynamodb_table.promotion.arn }
 ```
 
 > **En consola AWS veras**:
@@ -1887,6 +2186,8 @@ output "ecr_ui_url" { value = aws_ecr_repository.ui.repository_url }
 Mismo patron: pegar AL FINAL de `infra/envs/prod/main.tf`
 (despues del bloque `module "network"` de #3.3.4):
 
+📝 **AGREGAR al final de `infra/envs/prod/main.tf`**. Conserva los bloques previos de este archivo.
+
 ```hcl
 module "storage" {
   source  = "../../modules/storage"
@@ -1903,6 +2204,17 @@ module "storage" {
 > **Gotcha #3.4**: nombres de buckets S3 con uppercase o underscores rompen `validate` con `BucketName ... is not valid`. Mantener `lowercase` + guión.
 
 ---
+
+
+✅ **Checkpoint documental de #3.4: buckets y repositorios ECR.**
+
+```bash
+terraform fmt -check -recursive infra/modules/storage
+```
+
+Resultado: archivos guardados y HCL con formato válido; si falla, corrige el archivo indicado
+antes de seguir. Aquí no se aplica infraestructura. La resolución conjunta de providers,
+variables y módulos se comprueba en #4.2, cuando el grafo está completo.
 
 ### 3.4.5 `modules/_shared/` — Trust policies compartidos
 
@@ -1955,6 +2267,8 @@ en vez de inlinearlo en el modulo.
 
 `modules/_shared/assume-ecs-tasks.json`:
 
+📝 **CREAR/COPIAR `infra/modules/_shared/assume-ecs-tasks.json`**. Copia el bloque completo.
+
 ```json
 {
   "Version": "2012-10-17",
@@ -1971,6 +2285,8 @@ en vez de inlinearlo en el modulo.
 ```
 
 `modules/_shared/assume-lambda.json`:
+
+📝 **CREAR/COPIAR `infra/modules/_shared/assume-lambda.json`**. Copia el bloque completo.
 
 ```json
 {
@@ -1989,6 +2305,8 @@ en vez de inlinearlo en el modulo.
 
 `modules/_shared/assume-ec2.json`:
 
+📝 **CREAR/COPIAR `infra/modules/_shared/assume-ec2.json`**. Copia el bloque completo.
+
 ```json
 {
   "Version": "2012-10-17",
@@ -2005,6 +2323,8 @@ en vez de inlinearlo en el modulo.
 ```
 
 `modules/_shared/assume-batch-service.json`:
+
+📝 **CREAR/COPIAR `infra/modules/_shared/assume-batch-service.json`**. Copia el bloque completo.
 
 ```json
 {
@@ -2023,6 +2343,8 @@ en vez de inlinearlo en el modulo.
 
 `modules/_shared/assume-github-oidc.json.tftpl` (template — `${provider_arn}`,
 `${org}` y `${repo}` se interpolan via `templatefile()`):
+
+📝 **CREAR/COPIAR `infra/modules/_shared/assume-github-oidc.json.tftpl`**. Copia el bloque completo.
 
 ```json
 {
@@ -2116,6 +2438,8 @@ una operacion de 30 min (hardening, futuro). La promesa de
 
 #### 3.5.1 `modules/mlflow/variables.tf`
 
+📝 **CREAR/COPIAR `infra/modules/mlflow/variables.tf`**. Copia el bloque completo.
+
 ```hcl
 variable "project" { type = string }
 variable "vpc_id" { type = string }
@@ -2173,6 +2497,52 @@ variable "rds_final_snapshot_identifier" {
   type        = string
   default     = ""
 }
+variable "public_access" {
+  type    = bool
+  default = false
+}
+
+variable "operator_cidrs" {
+  type    = list(string)
+  default = []
+  validation {
+    condition     = alltrue([for cidr in var.operator_cidrs : can(cidrnetmask(cidr)) && cidr != "0.0.0.0/0"])
+    error_message = "Usar CIDR IPv4 de operadores, nunca 0.0.0.0/0."
+  }
+}
+
+variable "certificate_arn" {
+  type    = string
+  default = ""
+}
+
+variable "public_hostname" {
+  type    = string
+  default = ""
+}
+
+variable "cognito" {
+  type    = object({ user_pool_arn = string, user_pool_client_id = string, user_pool_domain = string })
+  default = null
+}
+
+
+variable "mlflow_app_secret_arn" {
+  type = string
+}
+
+variable "database_bootstrap_complete" {
+  type    = bool
+  default = false
+}
+variable "mlflow_admin_secret_arn" { type = string }
+variable "mlflow_session_secret_arn" { type = string }
+variable "db_admin_security_group_id" { type = string }
+variable "enable_https" {
+  type        = bool
+  default     = false
+  description = "Decisión de configuración conocida al planificar, independiente del ARN ACM calculado."
+}
 ```
 
 > **Las seis `rds_*` no son opcionales.** `rds.tf` (#3.5.2.a) usa cinco de ellas y
@@ -2205,6 +2575,8 @@ borrar los otros — Terraform los procesa igual.
 > ⚠️ **La credencial master NO va en este modulo.** Antes de pegar `rds.tf`,
 > crear `infra/envs/prod/rds_secret.tf` (raiz, fuera de `modules/`):
 >
+> 📝 **CREAR/COPIAR `infra/envs/prod/rds_secret.tf`**. Copia el bloque completo.
+>
 > ```hcl
 > # infra/envs/prod/rds_secret.tf
 > # Vive en la RAIZ para SOBREVIVIR a `task ops:teardown`, que destruye
@@ -2223,6 +2595,36 @@ borrar los otros — Terraform los procesa igual.
 > resource "aws_secretsmanager_secret_version" "rds" {
 >   secret_id     = aws_secretsmanager_secret.rds.id
 >   secret_string = random_password.rds.result
+> }
+>
+> resource "random_password" "app" {
+>   for_each = toset(["mlflow", "forecast"])
+>   length   = 32
+>   special  = false
+> }
+> resource "aws_secretsmanager_secret" "app" {
+>   for_each = toset(["mlflow", "forecast"])
+>   name     = "${var.project}-${each.key}-app-password"
+> }
+> resource "aws_secretsmanager_secret_version" "app" {
+>   for_each      = toset(["mlflow", "forecast"])
+>   secret_id     = aws_secretsmanager_secret.app[each.key].id
+>   secret_string = random_password.app[each.key].result
+> }
+> resource "random_password" "mlflow_auth" {
+>   for_each = toset(["admin", "trainer", "reader", "promoter", "session"])
+>   length   = 48
+>   special  = false
+> }
+> resource "aws_secretsmanager_secret" "mlflow_auth" {
+>   for_each                = random_password.mlflow_auth
+>   name                    = "${var.project}-mlflow-${each.key}-auth"
+>   recovery_window_in_days = 30
+> }
+> resource "aws_secretsmanager_secret_version" "mlflow_auth" {
+>   for_each      = random_password.mlflow_auth
+>   secret_id     = aws_secretsmanager_secret.mlflow_auth[each.key].id
+>   secret_string = each.value.result
 > }
 > ```
 >
@@ -2287,6 +2689,8 @@ antes** de empezar a destruir (#8.5).
 
 </details>
 
+📝 **CREAR/COPIAR `infra/modules/mlflow/rds.tf`**. Copia el bloque completo.
+
 ```hcl
 data "aws_region" "current" {}
 
@@ -2307,7 +2711,7 @@ resource "aws_db_instance" "mlflow" {
   username               = "mlflow"
   password               = var.rds_password
   db_subnet_group_name   = aws_db_subnet_group.mlflow.name
-  vpc_security_group_ids = [var.sg_rds_id]
+  vpc_security_group_ids = [var.sg_rds_id, var.db_admin_security_group_id]
   publicly_accessible    = false
   apply_immediately      = true
 
@@ -2354,14 +2758,32 @@ suficiente para ML training UI; subir si subis dashboards pesados.
 
 </details>
 
+📝 **CREAR/COPIAR `infra/modules/mlflow/alb.tf`**. Copia el bloque completo.
+
 ```hcl
 resource "aws_lb" "main" {
   name               = "${var.project}-alb"
-  internal           = false
+  internal           = !var.public_access
   load_balancer_type = "application"
   security_groups    = [var.sg_alb_id]
-  subnets            = var.public_subnet_ids
+  subnets            = var.public_access ? var.public_subnet_ids : var.private_subnet_ids
   idle_timeout       = 60
+  access_logs {
+    bucket  = aws_s3_bucket.access_logs.id
+    prefix  = "alb"
+    enabled = true
+  }
+  depends_on = [aws_s3_bucket_policy.access_logs]
+  lifecycle {
+    precondition {
+      condition     = !var.public_access || (var.certificate_arn != "" && var.cognito != null && var.public_hostname != "")
+      error_message = "Exposición pública requiere certificado ACM, hostname y Cognito."
+    }
+    precondition {
+      condition     = var.cognito == null || var.certificate_arn != ""
+      error_message = "Cognito requiere listener HTTPS."
+    }
+  }
 }
 
 resource "aws_lb_target_group" "mlflow" {
@@ -2381,7 +2803,6 @@ resource "aws_lb_target_group" "mlflow" {
     healthy_threshold   = 2
     unhealthy_threshold = 5
   }
-
   deregistration_delay = 30
 }
 
@@ -2391,7 +2812,37 @@ resource "aws_lb_listener" "http" {
   protocol          = "HTTP"
 
   default_action {
+    type = var.enable_https ? "redirect" : "fixed-response"
+    dynamic "redirect" {
+      for_each = var.enable_https ? [1] : []
+      content {
+        port        = "443"
+        protocol    = "HTTPS"
+        status_code = "HTTP_301"
+      }
+    }
+    dynamic "fixed_response" {
+      for_each = !var.enable_https ? [1] : []
+      content {
+        content_type = "text/plain"
+        status_code  = "403"
+        message_body = "Configure HTTPS and authentication before access"
+      }
+    }
+  }
+}
+
+resource "aws_lb_listener" "https" {
+  count             = var.enable_https ? 1 : 0
+  load_balancer_arn = aws_lb.main.arn
+  port              = 443
+  protocol          = "HTTPS"
+  certificate_arn   = var.certificate_arn
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+
+  default_action {
     type             = "forward"
+    order            = 2
     target_group_arn = aws_lb_target_group.mlflow.arn
   }
 }
@@ -2425,6 +2876,8 @@ no tenga que conocer el ALB DNS.
 - **Por qué no el ALB DNS directo**: clientes EXTERNOS (browser, GHA) → ALB; clientes INTERNOS (trainer en Batch) → Cloud Map, conexión task-to-task más barata y rápida (sin roundtrip por el ALB).
 
 </details>
+
+📝 **CREAR/COPIAR `infra/modules/mlflow/ecs.tf`**. Copia el bloque completo.
 
 ```hcl
 resource "aws_ecs_cluster" "main" {
@@ -2482,6 +2935,8 @@ ECS Fargate distingue dos roles:
 
 </details>
 
+📝 **CREAR/COPIAR `infra/modules/mlflow/iam.tf`**. Copia el bloque completo.
+
 ```hcl
 resource "aws_iam_role" "mlflow_exec" {
   name               = "${var.project}-mlflow-exec"
@@ -2500,7 +2955,7 @@ resource "aws_iam_role_policy" "mlflow_exec_secret" {
     Statement = [{
       Effect   = "Allow"
       Action   = ["secretsmanager:GetSecretValue"]
-      Resource = var.rds_password_secret_arn
+      Resource = [var.mlflow_app_secret_arn, var.mlflow_admin_secret_arn, var.mlflow_session_secret_arn]
     }]
   })
 }
@@ -2563,8 +3018,11 @@ healthcheck, secrets). El service mantiene N replicas corriendo
 
 </details>
 
+📝 **AGREGAR al final de `infra/modules/mlflow/ecs.tf`**. Conserva los bloques previos de este archivo.
+
 ```hcl
 resource "aws_cloudwatch_log_group" "mlflow" {
+  skip_destroy      = true
   name              = "/ecs/${var.project}/mlflow"
   retention_in_days = var.log_retention_days
 }
@@ -2584,25 +3042,18 @@ resource "aws_ecs_task_definition" "mlflow" {
       image        = var.mlflow_image
       essential    = true
       portMappings = [{ containerPort = 5000, protocol = "tcp" }]
-      command = [
-        "sh", "-c",
-        join(" ", [
-          "mlflow server",
-          "--host 0.0.0.0 --port 5000",
-          # localhost = healthcheck del container; 10.* = healthcheck del ALB (Host = IP de la task).
-          "--allowed-hosts ${aws_lb.main.dns_name},${aws_lb.main.dns_name}:*,mlflow.${var.project}.local,mlflow.${var.project}.local:*,localhost,localhost:*,127.0.0.1,127.0.0.1:*,10.*",
-          "--cors-allowed-origins http://${aws_lb.main.dns_name}",
-          "--backend-store-uri postgresql://mlflow:$RDS_PASSWORD@${aws_db_instance.mlflow.address}:5432/mlflow",
-          "--artifacts-destination s3://${var.artifacts_bucket}/artifacts",
-          "--serve-artifacts"
-        ])
-      ]
-      secrets = [{
-        name      = "RDS_PASSWORD"
-        valueFrom = var.rds_password_secret_arn
+      command      = ["python", "/opt/mlflow/start_server.py"]
+      secrets = [{ name = "MLFLOW_ADMIN_PASSWORD", valueFrom = var.mlflow_admin_secret_arn },
+        { name      = "MLFLOW_FLASK_SERVER_SECRET_KEY", valueFrom = var.mlflow_session_secret_arn }, {
+          name      = "RDS_PASSWORD"
+          valueFrom = var.mlflow_app_secret_arn
       }]
       environment = [
-        { name = "AWS_DEFAULT_REGION", value = data.aws_region.current.region }
+        { name = "RDS_HOST", value = aws_db_instance.mlflow.address },
+        { name = "ARTIFACTS_DESTINATION", value = "s3://${var.artifacts_bucket}/artifacts" },
+        { name = "TRACKING_ALLOWED_HOSTS", value = "${var.public_hostname},${aws_lb.main.dns_name},localhost,localhost:*,127.0.0.1,127.0.0.1:*,10.*" },
+        { name = "AWS_DEFAULT_REGION", value = data.aws_region.current.region
+        }
       ]
       logConfiguration = {
         logDriver = "awslogs"
@@ -2627,7 +3078,7 @@ resource "aws_ecs_service" "mlflow" {
   name            = "mlflow"
   cluster         = aws_ecs_cluster.main.id
   task_definition = aws_ecs_task_definition.mlflow.arn
-  desired_count   = 1
+  desired_count   = var.database_bootstrap_complete ? 1 : 0
   launch_type     = "FARGATE"
   propagate_tags  = "SERVICE"
 
@@ -2639,22 +3090,21 @@ resource "aws_ecs_service" "mlflow" {
     security_groups  = [var.sg_mlflow_id]
     assign_public_ip = false
   }
-
-  load_balancer {
-    target_group_arn = aws_lb_target_group.mlflow.arn
-    container_name   = "mlflow"
-    container_port   = 5000
+  dynamic "load_balancer" {
+    for_each = var.certificate_arn != "" ? [1] : []
+    content {
+      target_group_arn = aws_lb_target_group.mlflow.arn
+      container_name   = "mlflow"
+      container_port   = 5000
+    }
   }
-
   service_registries {
     registry_arn = aws_service_discovery_service.mlflow.arn
   }
-
   lifecycle {
     ignore_changes = [desired_count]
   }
-
-  depends_on = [aws_lb_listener.http]
+  depends_on = [aws_lb_listener.http, aws_lb_listener.https]
 }
 ```
 
@@ -2668,12 +3118,14 @@ resource "aws_ecs_service" "mlflow" {
 
 #### 3.5.3 `modules/mlflow/outputs.tf`
 
+📝 **CREAR/COPIAR `infra/modules/mlflow/outputs.tf`**. Copia el bloque completo.
+
 ```hcl
-output "tracking_uri" { value = "http://${aws_lb.main.dns_name}" }
+output "tracking_uri" { value = var.public_hostname != "" ? "https://${var.public_hostname}" : "http://${aws_lb.main.dns_name}" }
 output "internal_tracking_uri" { value = "http://mlflow.${var.project}.local:5000" }
 output "alb_dns" { value = aws_lb.main.dns_name }
 output "alb_arn_suffix" { value = aws_lb.main.arn_suffix } # para CloudWatch dimensions
-output "alb_listener_arn" { value = aws_lb_listener.http.arn }
+output "alb_listener_arn" { value = var.enable_https ? aws_lb_listener.https[0].arn : aws_lb_listener.http.arn }
 output "cluster_id" { value = aws_ecs_cluster.main.id }
 output "cluster_name" { value = aws_ecs_cluster.main.name }
 output "service_name" { value = aws_ecs_service.mlflow.name }
@@ -2687,6 +3139,7 @@ output "rds_address" {
   description = "Host del RDS (la API monta su DATABASE_URL hacia la base forecasts)."
   value       = aws_db_instance.mlflow.address
 }
+output "alb_zone_id" { value = aws_lb.main.zone_id }
 ```
 
 > **En consola AWS veras**:
@@ -2713,9 +3166,22 @@ output "rds_address" {
 Pegar AL FINAL de `infra/envs/prod/main.tf` (despues de
 `module "storage"` de #3.4.4):
 
+📝 **AGREGAR al final de `infra/envs/prod/main.tf`**. Conserva los bloques previos de este archivo.
+
 ```hcl
 module "mlflow" {
-  source = "../../modules/mlflow"
+  enable_https                = var.public_hostname != ""
+  db_admin_security_group_id  = aws_security_group.db_admin_target.id
+  mlflow_admin_secret_arn     = aws_secretsmanager_secret.mlflow_auth["admin"].arn
+  mlflow_session_secret_arn   = aws_secretsmanager_secret.mlflow_auth["session"].arn
+  public_access               = var.public_access
+  operator_cidrs              = var.operator_cidrs
+  certificate_arn             = local.tracking_certificate
+  public_hostname             = var.public_hostname
+  cognito                     = local.tracking_cognito
+  database_bootstrap_complete = var.database_bootstrap_complete
+  mlflow_app_secret_arn       = aws_secretsmanager_secret.app["mlflow"].arn
+  source                      = "../../modules/mlflow"
 
   project              = var.project
   vpc_id               = module.network.vpc_id
@@ -2725,7 +3191,7 @@ module "mlflow" {
   sg_mlflow_id         = module.network.sg_mlflow_id
   sg_rds_id            = module.network.sg_rds_id
   rds_instance_class   = var.rds_instance_class
-  mlflow_image         = "${module.storage.ecr_mlflow_url}:${var.mlflow_image_tag}"
+  mlflow_image         = lookup(var.release_images, "mlflow", "${module.storage.ecr_mlflow_url}:${var.mlflow_image_tag}")
   artifacts_bucket     = module.storage.artifacts_bucket
   artifacts_bucket_arn = module.storage.artifacts_bucket_arn
   log_retention_days   = var.log_retention_days
@@ -2760,6 +3226,412 @@ module "mlflow" {
 
 ---
 
+
+✅ **Checkpoint documental de #3.5: RDS, ALB y servicio MLflow.**
+
+```bash
+terraform fmt -check -recursive infra/modules/mlflow
+```
+
+Resultado: archivos guardados y HCL con formato válido; si falla, corrige el archivo indicado
+antes de seguir. Aquí no se aplica infraestructura. La resolución conjunta de providers,
+variables y módulos se comprueba en #4.2, cuando el grafo está completo.
+
+#### 3.5.90 `modules/mlflow/access_logs.tf` — accesos auditables
+
+📝 **CREAR/COPIAR `infra/modules/mlflow/access_logs.tf`** antes de validar el módulo.
+
+```hcl
+data "aws_caller_identity" "logging" {}
+resource "aws_s3_bucket" "access_logs" {
+  bucket = "${var.project}-alb-logs-${data.aws_caller_identity.logging.account_id}"
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+resource "aws_s3_bucket_public_access_block" "access_logs" {
+  bucket                  = aws_s3_bucket.access_logs.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+resource "aws_s3_bucket_server_side_encryption_configuration" "access_logs" {
+  bucket = aws_s3_bucket.access_logs.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+resource "aws_s3_bucket_policy" "access_logs" {
+  bucket = aws_s3_bucket.access_logs.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "logdelivery.elasticloadbalancing.amazonaws.com" }
+      Action    = "s3:PutObject"
+      Resource  = "${aws_s3_bucket.access_logs.arn}/alb/AWSLogs/${data.aws_caller_identity.logging.account_id}/*"
+      }, {
+      Effect    = "Deny"
+      Principal = "*"
+      Action    = "s3:*"
+      Resource  = [aws_s3_bucket.access_logs.arn, "${aws_s3_bucket.access_logs.arn}/*"]
+      Condition = { Bool = { "aws:SecureTransport" = "false" } }
+    }]
+  })
+}
+```
+
+#### 3.5.91 Inicio autenticado de MLflow
+
+Solo MLflow recibe el usuario administrador y la clave de sesión. Trainer y API reciben identidades distintas; nunca la contraseña de RDS ni la de admin de MLflow.
+
+📝 **CREAR/COPIAR `docker/mlflow/start_server.py`:**
+
+```python
+from __future__ import annotations
+
+import configparser
+import os
+from pathlib import Path
+from urllib.parse import quote
+
+password = quote(os.environ.pop("RDS_PASSWORD"), safe="")
+host = os.environ["RDS_HOST"]
+base = f"postgresql://mlflow_app:{password}@{host}:5432"
+os.environ["PGSSLMODE"] = "verify-full"
+os.environ["PGSSLROOTCERT"] = "/etc/ssl/certs/rds-global-bundle.pem"
+os.environ["MLFLOW_BACKEND_STORE_URI"] = base + "/mlflow"
+conf = configparser.ConfigParser(interpolation=None)
+conf["mlflow"] = {
+    "default_permission": "NO_PERMISSIONS",
+    "database_uri": base + "/mlflow_auth",
+    "admin_username": "admin",
+    "admin_password": os.environ.pop("MLFLOW_ADMIN_PASSWORD"),
+    "authorization_function": "mlflow.server.auth:authenticate_request_basic_auth",
+}
+path = Path("/tmp/mlflow-auth.ini")
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as handle:
+    conf.write(handle)
+os.environ["MLFLOW_AUTH_CONFIG_PATH"] = str(path)
+os.execvp(
+    "mlflow",
+    [
+        "mlflow",
+        "server",
+        "--app-name",
+        "basic-auth",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "5000",
+        "--serve-artifacts",
+        "--artifacts-destination",
+        os.environ["ARTIFACTS_DESTINATION"],
+        "--allowed-hosts",
+        os.environ["TRACKING_ALLOWED_HOSTS"],
+    ],
+)
+```
+
+#### 3.5.92 Bootstrap de las bases y permisos
+
+En una instalación nueva crea las bases y sus roles; no migra automáticamente tablas históricas de un administrador. En un restore se conservan roles y se ejecutan las pruebas antes de reabrir.
+
+📝 **CREAR/COPIAR `scripts/bootstrap_database_roles.py`:**
+
+```python
+from __future__ import annotations
+
+import os
+
+import boto3
+import psycopg2
+from psycopg2 import sql
+
+
+def connect(database, user, password):
+    return psycopg2.connect(
+        host=os.environ["PGHOST"],
+        dbname=database,
+        user=user,
+        password=password,
+        sslmode="verify-full",
+        sslrootcert="/etc/ssl/certs/rds-global-bundle.pem",
+        connect_timeout=10,
+    )
+
+
+def main():
+    sm = boto3.client("secretsmanager")
+    values = {
+        k: sm.get_secret_value(SecretId=os.environ[k])["SecretString"]
+        for k in ("ADMIN_SECRET", "MLFLOW_APP_SECRET", "FORECAST_APP_SECRET")
+    }
+    admin = connect("postgres", "mlflow", values["ADMIN_SECRET"])
+    admin.autocommit = True
+    assignments = [
+        ("mlflow", "mlflow_app", "MLFLOW_APP_SECRET"),
+        ("mlflow_auth", "mlflow_app", "MLFLOW_APP_SECRET"),
+        ("forecasts", "forecast_app", "FORECAST_APP_SECRET"),
+    ]
+    with admin.cursor() as cur:
+        for database, role, key in assignments:
+            cur.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", (role,))
+            if cur.fetchone() is None:
+                cur.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(role)))
+            cur.execute(
+                sql.SQL("ALTER ROLE {} PASSWORD %s NOSUPERUSER NOCREATEDB NOCREATEROLE").format(
+                    sql.Identifier(role)
+                ),
+                (values[key],),
+            )
+            cur.execute("SELECT 1 FROM pg_database WHERE datname=%s", (database,))
+            if cur.fetchone() is None:
+                cur.execute(
+                    sql.SQL("CREATE DATABASE {} OWNER {}").format(
+                        sql.Identifier(database), sql.Identifier(role)
+                    )
+                )
+            cur.execute(
+                sql.SQL("ALTER DATABASE {} OWNER {}").format(
+                    sql.Identifier(database), sql.Identifier(role)
+                )
+            )
+            cur.execute(
+                sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC").format(sql.Identifier(database))
+            )
+            cur.execute(
+                sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                    sql.Identifier(database), sql.Identifier(role)
+                )
+            )
+    admin.close()
+    for database, role, key in assignments:
+        conn = connect(database, role, values[key])
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname=current_user"
+            )
+            if any(cur.fetchone()):
+                raise RuntimeError("Rol de aplicación con privilegios administrativos")
+            cur.execute("CREATE TEMP TABLE bootstrap_probe (n integer)")
+            cur.execute("INSERT INTO bootstrap_probe VALUES (1)")
+        conn.rollback()
+        conn.close()
+    for database, role, key in [
+        ("forecasts", "mlflow_app", "MLFLOW_APP_SECRET"),
+        ("mlflow", "forecast_app", "FORECAST_APP_SECRET"),
+    ]:
+        try:
+            conn = connect(database, role, values[key])
+        except psycopg2.Error as exc:
+            if exc.pgcode != "42501":
+                raise RuntimeError(
+                    "La prueba negativa no devolvió insufficient_privilege"
+                ) from None
+        else:
+            conn.close()
+            raise RuntimeError("Un rol de aplicación accedió a la base ajena")
+    print("Bootstrap DB: permisos positivos y negativos comprobados")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        raise SystemExit(
+            "Bootstrap DB falló; revisar estado y permisos, sin imprimir credenciales"
+        ) from None
+```
+
+#### 3.5.93 `envs/prod/database_bootstrap.tf`
+
+Esta identidad solo se usa durante bootstrap/recuperación. Los roles runtime de MLflow y API no reciben sus permisos. No usa una máquina con permisos implícitos dentro de la VPC.
+
+📝 **CREAR/COPIAR `infra/envs/prod/database_bootstrap.tf`:**
+
+```hcl
+resource "aws_security_group" "db_bootstrap" {
+  name   = "${var.project}-db-bootstrap"
+  vpc_id = module.network.vpc_id
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+resource "aws_security_group_rule" "db_bootstrap" {
+  type                     = "ingress"
+  from_port                = 5432
+  to_port                  = 5432
+  protocol                 = "tcp"
+  security_group_id        = aws_security_group.db_admin_target.id
+  source_security_group_id = aws_security_group.db_bootstrap.id
+}
+resource "aws_iam_role" "db_bootstrap" {
+  name               = "${var.project}-db-bootstrap"
+  assume_role_policy = file("${path.module}/../../modules/_shared/assume-ecs-tasks.json")
+}
+resource "aws_iam_role_policy_attachment" "db_bootstrap" {
+  role       = aws_iam_role.db_bootstrap.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+resource "aws_iam_role_policy" "db_bootstrap" {
+  role = aws_iam_role.db_bootstrap.id
+  policy = jsonencode({ Version = "2012-10-17", Statement = [{
+    Effect   = "Allow", Action = ["secretsmanager:GetSecretValue"],
+    Resource = [aws_secretsmanager_secret.rds.arn, aws_secretsmanager_secret.app["mlflow"].arn, aws_secretsmanager_secret.app["forecast"].arn]
+  }] })
+}
+resource "aws_cloudwatch_log_group" "db_bootstrap" {
+  name              = "/ecs/${var.project}/db-bootstrap"
+  retention_in_days = 30
+  skip_destroy      = true
+}
+resource "aws_ecs_task_definition" "db_bootstrap" {
+  family                   = "${var.project}-db-bootstrap"
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = "256"
+  memory                   = "512"
+  execution_role_arn       = aws_iam_role.db_bootstrap.arn
+  task_role_arn            = aws_iam_role.db_bootstrap.arn
+  container_definitions = jsonencode([{
+    name       = "bootstrap"
+    image      = lookup(var.release_images, "api", "${module.storage.ecr_api_url}:${var.api_image_tag}")
+    essential  = true
+    entryPoint = ["python", "-c"]
+    command    = [file("${path.module}/../../../scripts/bootstrap_database_roles.py")]
+    environment = [
+      { name = "PGHOST", value = module.mlflow.rds_address },
+      { name = "ADMIN_SECRET", value = aws_secretsmanager_secret.rds.arn },
+      { name = "MLFLOW_APP_SECRET", value = aws_secretsmanager_secret.app["mlflow"].arn },
+      { name = "FORECAST_APP_SECRET", value = aws_secretsmanager_secret.app["forecast"].arn }
+    ]
+    logConfiguration = { logDriver = "awslogs", options = {
+      awslogs-group         = aws_cloudwatch_log_group.db_bootstrap.name
+      awslogs-region        = var.region
+      awslogs-stream-prefix = "bootstrap"
+    } }
+  }])
+}
+output "database_bootstrap_task" { value = aws_ecs_task_definition.db_bootstrap.arn }
+output "database_bootstrap_network" {
+  value = { awsvpcConfiguration = {
+    subnets        = module.network.private_subnet_ids
+    securityGroups = [aws_security_group.db_bootstrap.id]
+    assignPublicIp = "DISABLED"
+  } }
+}
+resource "aws_security_group" "db_admin_target" {
+  name   = "${var.project}-db-admin-target"
+  vpc_id = module.network.vpc_id
+}
+```
+
+El listener se habilita con `enable_https` derivado del hostname configurado. Su `count`
+no depende del ARN de ACM, que todavía es desconocido durante el primer plan. Conserva esta
+separación para que el bootstrap no requiera crear el certificado manualmente por fuera de Terraform.
+
+#### 3.5.94 `envs/prod/authentication.tf`
+
+La zona Route 53 es un dato de la cuenta: define `dns_zone_id` y un subdominio que controles,
+por ejemplo `mlops.ejemplo.com`. Si el DNS es externo, entrega certificado y configuración
+Cognito mediante las variables existentes y crea el alias DNS equivalente antes de activar.
+Para ALB privado necesitas conectividad del operador a la VPC; para público, fija los CIDR
+permitidos. No uses `0.0.0.0/0`. La ruta privada del ALB sale por NAT hacia el IdP.
+
+📝 **CREAR/COPIAR `infra/envs/prod/authentication.tf`:**
+
+```hcl
+data "aws_caller_identity" "auth" {}
+locals {
+  create_certificate   = var.public_hostname != "" && var.certificate_arn == ""
+  tracking_certificate = var.certificate_arn != "" ? var.certificate_arn : try(aws_acm_certificate_validation.tracking[0].certificate_arn, "")
+  tracking_cognito = var.cognito != null ? var.cognito : try({
+    user_pool_arn       = aws_cognito_user_pool.operator[0].arn
+    user_pool_client_id = aws_cognito_user_pool_client.operator[0].id
+    user_pool_domain    = aws_cognito_user_pool_domain.operator[0].domain
+  }, null)
+}
+resource "aws_acm_certificate" "tracking" {
+  count             = local.create_certificate ? 1 : 0
+  domain_name       = var.public_hostname
+  validation_method = "DNS"
+  lifecycle {
+    create_before_destroy = true
+    precondition {
+      condition     = var.dns_zone_id != ""
+      error_message = "Configura dns_zone_id antes de crear el certificado."
+    }
+  }
+}
+resource "aws_route53_record" "validation" {
+  count   = local.create_certificate ? 1 : 0
+  zone_id = var.dns_zone_id
+  name    = one(aws_acm_certificate.tracking[0].domain_validation_options).resource_record_name
+  type    = one(aws_acm_certificate.tracking[0].domain_validation_options).resource_record_type
+  records = [one(aws_acm_certificate.tracking[0].domain_validation_options).resource_record_value]
+  ttl     = 60
+}
+resource "aws_acm_certificate_validation" "tracking" {
+  count                   = local.create_certificate ? 1 : 0
+  certificate_arn         = aws_acm_certificate.tracking[0].arn
+  validation_record_fqdns = [for record in aws_route53_record.validation : record.fqdn]
+}
+resource "aws_cognito_user_pool" "operator" {
+  count = var.public_hostname != "" && var.cognito == null ? 1 : 0
+  name  = "${var.project}-operators"
+  admin_create_user_config { allow_admin_create_user_only = true }
+  mfa_configuration = "ON"
+  software_token_mfa_configuration { enabled = true }
+  password_policy {
+    minimum_length    = 14
+    require_lowercase = true
+    require_uppercase = true
+    require_numbers   = true
+    require_symbols   = true
+  }
+}
+resource "aws_cognito_user_pool_domain" "operator" {
+  count        = length(aws_cognito_user_pool.operator)
+  domain       = "${var.project}-${data.aws_caller_identity.auth.account_id}"
+  user_pool_id = aws_cognito_user_pool.operator[0].id
+}
+resource "aws_cognito_user_pool_client" "operator" {
+  count                                = length(aws_cognito_user_pool.operator)
+  name                                 = "${var.project}-alb"
+  user_pool_id                         = aws_cognito_user_pool.operator[0].id
+  generate_secret                      = true
+  allowed_oauth_flows_user_pool_client = true
+  allowed_oauth_flows                  = ["code"]
+  allowed_oauth_scopes                 = ["openid", "email", "profile"]
+  supported_identity_providers         = ["COGNITO"]
+  callback_urls                        = ["https://${var.public_hostname}/oauth2/idpresponse"]
+  logout_urls                          = ["https://${var.public_hostname}/app/"]
+}
+resource "aws_route53_record" "tracking" {
+  count   = var.public_hostname != "" && var.dns_zone_id != "" ? 1 : 0
+  zone_id = var.dns_zone_id
+  name    = var.public_hostname
+  type    = "A"
+  alias {
+    name                   = module.mlflow.alb_dns
+    zone_id                = module.mlflow.alb_zone_id
+    evaluate_target_health = true
+  }
+}
+output "operator_user_pool_id" { value = try(aws_cognito_user_pool.operator[0].id, "externo") }
+output "mlflow_auth_secret_arns" {
+  value = { for name, secret in aws_secretsmanager_secret.mlflow_auth : name => secret.arn }
+}
+```
+
 ### 3.6 — RETIRADO (`modules/reports/`)
 
 El módulo `reports` (Fargate nginx + sidecar `aws s3 sync` que servía
@@ -2793,6 +3665,8 @@ recibe via CMD `--varieties X --tuning Y` (matchea
 
 #### 3.7.1 `modules/batch/variables.tf`
 
+📝 **CREAR/COPIAR `infra/modules/batch/variables.tf`**. Copia el bloque completo.
+
 ```hcl
 variable "project" { type = string }
 variable "private_subnet_ids" { type = list(string) }
@@ -2819,6 +3693,11 @@ variable "job_attempt_seconds" {
 }
 
 variable "log_retention_days" { type = number }
+variable "trainer_image" {
+  type    = string
+  default = ""
+}
+variable "mlflow_trainer_secret_arn" { type = string }
 ```
 
 #### 3.7.2 `modules/batch/iam.tf`
@@ -2845,6 +3724,8 @@ variable "log_retention_days" { type = number }
 - **Por qué tanta separación**: **least privilege**. Comprometer el trainer (job role) no da destruir EC2s (batch_service), modificar el cluster (instance) ni leer secrets.
 
 </details>
+
+📝 **CREAR/COPIAR `infra/modules/batch/iam.tf`**. Copia el bloque completo.
 
 ```hcl
 resource "aws_iam_role" "batch_instance" {
@@ -2874,16 +3755,10 @@ resource "aws_iam_role_policy" "job_s3" {
     Statement = [
       {
         Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:ListBucket"]
+        Action   = ["s3:GetObject", "s3:GetObjectVersion", "s3:ListBucket"]
         Resource = [var.data_bucket_arn, "${var.data_bucket_arn}/*"]
       },
-      {
-        Effect = "Allow"
-        Action = [
-          "s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"
-        ]
-        Resource = [var.artifacts_bucket_arn, "${var.artifacts_bucket_arn}/*"]
-      }
+
     ]
   })
 }
@@ -2919,6 +3794,12 @@ resource "aws_iam_role_policy_attachment" "batch_service" {
   role       = aws_iam_role.batch_service.name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSBatchServiceRole"
 }
+resource "aws_iam_role_policy" "tracking_credentials" {
+  role = aws_iam_role.exec.id
+  policy = jsonencode({ Version = "2012-10-17", Statement = [{
+    Effect = "Allow", Action = ["secretsmanager:GetSecretValue"], Resource = var.mlflow_trainer_secret_arn
+  }] })
+}
 ```
 
 #### 3.7.3 `modules/batch/main.tf`
@@ -2931,6 +3812,8 @@ resource "aws_iam_role_policy_attachment" "batch_service" {
 
 Logs de TODOS los Batch jobs en un solo group. Retencion configurable
 desde `envs/prod/terraform.tfvars` (default 14 dias).
+
+📝 **CREAR/COPIAR `infra/modules/batch/main.tf`**. Copia el bloque completo.
 
 ```hcl
 data "aws_region" "current" {}
@@ -2964,6 +3847,8 @@ drift cuando Batch scaling lo cambia entre apply y apply.
 - **`ignore_changes = desired_vcpus`**: Batch lo ajusta según carga; Terraform no debe "arreglarlo" en cada apply.
 
 </details>
+
+📝 **AGREGAR al final de `infra/modules/batch/main.tf`**. Conserva los bloques previos de este archivo.
 
 ```hcl
 resource "aws_batch_compute_environment" "spot" {
@@ -3042,6 +3927,8 @@ Una queue por CE. El Lambda dispatcher (#3.9.5) elige queue por
 
 </details>
 
+📝 **AGREGAR al final de `infra/modules/batch/main.tf`**. Conserva los bloques previos de este archivo.
+
 ```hcl
 resource "aws_batch_job_queue" "spot" {
   name     = "${var.project}-job-queue-spot"
@@ -3078,7 +3965,7 @@ solo reintenta cuando AWS Spot mata el host (no en error del trainer).
 
 | Recurso Terraform | Servicio | Que harias click-a-click |
 |---|---|---|
-| `aws_batch_job_definition.trainer` | **AWS Batch** | `Batch > Job definitions > Create`. **Type**: Single-node. **Platform type**: EC2 (no Fargate — necesitamos c6i.2xlarge). **Name**: `ml-training-trainer`. **Container properties**: **Image**: `<ecr-url>/ml-training:v0.1.0`, **vCPUs**: 8, **Memory**: 14000 MiB, **Command**: `["--varieties","POP","--tuning","smoke"]` (default; el dispatcher lo sobreescribe). **Job role**: `ml-training-job-role`. **Execution role**: `ml-training-job-exec`. **Network**: sin `networkConfiguration` (assignPublicIp es solo Fargate; en EC2 la IP publica la define la subnet/compute environment). **Environment variables**: `MLFLOW_TRACKING_URI`, `S3_ARTIFACTS_BUCKET`, etc. **Log configuration**: awslogs, group `/aws/batch/ml-training`. **Timeout**: 28800 sec (8h). **Retry strategy**: attempts=2 con `evaluate_on_exit` para reintentar solo en interrupciones Spot. |
+| `aws_batch_job_definition.trainer` | **AWS Batch** | `Batch > Job definitions > Create`. **Type**: Single-node. **Platform type**: EC2 (no Fargate — necesitamos c6i.2xlarge). **Name**: `ml-training-trainer`. **Container properties**: **Image**: `<ecr-url>/ml-training:v0.1.0`, **vCPUs**: 8, **Memory**: 14000 MiB, **Command**: `["--varieties","POP","--tuning","smoke"]` (default; el dispatcher lo sobreescribe). **Job role**: `ml-training-job-role`. **Execution role**: `ml-training-job-exec`. **Network**: sin `networkConfiguration` (assignPublicIp es solo Fargate; en EC2 la IP publica la define la subnet/compute environment). **Environment variables**: `MLFLOW_TRACKING_URI`, `S3_ARTIFACTS_BUCKET`, etc. **Log configuration**: awslogs, group `/aws/batch/ml-training`. **Timeout**: 28800 sec (8h). **Retry strategy**: attempts=1; un reentrenamiento requiere nueva identidad explícita después de verificar el fallo. |
 
 **Conceptualmente — Job Definition = "receta inmutable de cómo correr el trainer"**:
 - Plantilla: al submitear, Batch lanza un container basado en ella; podés sobreescribir campos por submit (el dispatcher cambia `command` para variar `--varieties`).
@@ -3088,17 +3975,15 @@ solo reintenta cuando AWS Spot mata el host (no en error del trainer).
 
 </details>
 
+📝 **AGREGAR al final de `infra/modules/batch/main.tf`**. Conserva los bloques previos de este archivo.
+
 ```hcl
 resource "aws_batch_job_definition" "trainer" {
   name = "${var.project}-trainer"
   type = "container"
 
   retry_strategy {
-    attempts = 2
-    evaluate_on_exit {
-      action           = "RETRY"
-      on_status_reason = "Host EC2*"
-    }
+    attempts = 1
     evaluate_on_exit {
       action    = "EXIT"
       on_reason = "*"
@@ -3110,13 +3995,17 @@ resource "aws_batch_job_definition" "trainer" {
   }
 
   container_properties = jsonencode({
-    image            = "${var.ecr_trainer_url}:${var.trainer_image_tag}"
+    image            = var.trainer_image != "" ? var.trainer_image : "${var.ecr_trainer_url}:${var.trainer_image_tag}"
     vcpus            = 8
     memory           = 14000
     jobRoleArn       = aws_iam_role.job.arn
     executionRoleArn = aws_iam_role.exec.arn
     command          = ["--varieties", "POP", "--tuning", "smoke"]
+    secrets          = [{ name = "MLFLOW_TRACKING_PASSWORD", valueFrom = var.mlflow_trainer_secret_arn }]
     environment = [
+      { name = "REGISTER_ENABLED", value = "0" },
+      { name = "MLFLOW_TRACKING_USERNAME", value = "trainer" },
+      { name = "PROJECT", value = var.project },
       { name = "MLFLOW_TRACKING_URI", value = var.tracking_uri },
       { name = "S3_ARTIFACTS_BUCKET", value = var.artifacts_bucket },
       { name = "AWS_DEFAULT_REGION", value = data.aws_region.current.region },
@@ -3145,6 +4034,8 @@ resource "aws_batch_job_definition" "trainer" {
 
 #### 3.7.4 `modules/batch/outputs.tf`
 
+📝 **CREAR/COPIAR `infra/modules/batch/outputs.tf`**. Copia el bloque completo.
+
 ```hcl
 output "job_queue_spot" { value = aws_batch_job_queue.spot.name }
 output "job_queue_spot_arn" { value = aws_batch_job_queue.spot.arn }
@@ -3152,6 +4043,7 @@ output "job_queue_ondemand" { value = aws_batch_job_queue.ondemand.name }
 output "job_queue_ondemand_arn" { value = aws_batch_job_queue.ondemand.arn }
 output "job_definition_name" { value = aws_batch_job_definition.trainer.name }
 output "log_group_name" { value = aws_cloudwatch_log_group.batch.name }
+output "job_definition_arn" { value = aws_batch_job_definition.trainer.arn }
 ```
 
 > **En consola AWS veras**:
@@ -3177,19 +4069,23 @@ output "log_group_name" { value = aws_cloudwatch_log_group.batch.name }
 Pegar AL FINAL de `infra/envs/prod/main.tf` (despues de
 `module "mlflow"` de #3.5.4):
 
+📝 **AGREGAR al final de `infra/envs/prod/main.tf`**. Conserva los bloques previos de este archivo.
+
 ```hcl
 module "batch" {
-  source = "../../modules/batch"
+  mlflow_trainer_secret_arn = aws_secretsmanager_secret.mlflow_auth["trainer"].arn
+  source                    = "../../modules/batch"
 
   project              = var.project
   private_subnet_ids   = module.network.private_subnet_ids
   sg_batch_id          = module.network.sg_batch_id
   ecr_trainer_url      = module.storage.ecr_trainer_url
   trainer_image_tag    = var.trainer_image_tag
+  trainer_image        = lookup(var.release_images, "trainer", "${module.storage.ecr_trainer_url}:${var.trainer_image_tag}")
   spot_max_vcpus       = var.spot_max_vcpus
   ondemand_max_vcpus   = var.ondemand_max_vcpus
   instance_type        = var.batch_instance_type
-  tracking_uri         = module.mlflow.internal_tracking_uri
+  tracking_uri         = module.mlflow.tracking_uri
   artifacts_bucket     = module.storage.artifacts_bucket
   artifacts_bucket_arn = module.storage.artifacts_bucket_arn
   data_bucket_arn      = module.storage.data_bucket_arn
@@ -3214,12 +4110,25 @@ module "batch" {
 
 ---
 
+
+✅ **Checkpoint documental de #3.7: colas, compute environments y job definition.**
+
+```bash
+terraform fmt -check -recursive infra/modules/batch
+```
+
+Resultado: archivos guardados y HCL con formato válido; si falla, corrige el archivo indicado
+antes de seguir. Aquí no se aplica infraestructura. La resolución conjunta de providers,
+variables y módulos se comprueba en #4.2, cuando el grafo está completo.
+
 ### 3.8 `modules/monitoring/` — SNS + alarmas
 
 Genera **una alarma MAPE por variedad** (no hardcoded a POP como en V1).
 La alarma escucha la custom metric que el trainer va a emitir en Parte 5.
 
 #### 3.8.1 `modules/monitoring/variables.tf`
+
+📝 **CREAR/COPIAR `infra/modules/monitoring/variables.tf`**. Copia el bloque completo.
 
 ```hcl
 variable "project" { type = string }
@@ -3258,6 +4167,8 @@ variable "mape_alarm_threshold" { type = number }
 - **`evaluation_periods = 2` en ALB 5xx**: exige 2 periodos consecutivos para no disparar por un spike transient. MAPE usa 1 (el trainer publica 1 valor por run).
 
 </details>
+
+📝 **CREAR/COPIAR `infra/modules/monitoring/main.tf`**. Copia el bloque completo.
 
 ```hcl
 resource "aws_sns_topic" "alerts" {
@@ -3329,6 +4240,8 @@ resource "aws_cloudwatch_metric_alarm" "alb_5xx" {
 
 #### 3.8.3 `modules/monitoring/outputs.tf`
 
+📝 **CREAR/COPIAR `infra/modules/monitoring/outputs.tf`**. Copia el bloque completo.
+
 ```hcl
 output "sns_topic_arn" { value = aws_sns_topic.alerts.arn }
 ```
@@ -3355,6 +4268,8 @@ output "sns_topic_arn" { value = aws_sns_topic.alerts.arn }
 Pegar AL FINAL de `infra/envs/prod/main.tf` (despues de
 `module "batch"` de #3.7.5):
 
+📝 **AGREGAR al final de `infra/envs/prod/main.tf`**. Conserva los bloques previos de este archivo.
+
 ```hcl
 module "monitoring" {
   source = "../../modules/monitoring"
@@ -3376,6 +4291,17 @@ module "monitoring" {
 > **Gotcha #3.8**: si `varieties` está vacío en tfvars, el `for_each` de alarmas MAPE no crea ninguna alarma (silencioso).
 
 ---
+
+
+✅ **Checkpoint documental de #3.8: topic y alarmas.**
+
+```bash
+terraform fmt -check -recursive infra/modules/monitoring
+```
+
+Resultado: archivos guardados y HCL con formato válido; si falla, corrige el archivo indicado
+antes de seguir. Aquí no se aplica infraestructura. La resolución conjunta de providers,
+variables y módulos se comprueba en #4.2, cuando el grafo está completo.
 
 ### 3.9 `modules/lambdas/` — dispatcher + notifier
 
@@ -3404,6 +4330,8 @@ Dos Lambdas:
 
 #### 3.9.1 `modules/lambdas/variables.tf`
 
+📝 **CREAR/COPIAR `infra/modules/lambdas/variables.tf`**. Copia el bloque completo.
+
 ```hcl
 variable "project" { type = string }
 variable "job_queue_spot_arn" { type = string }
@@ -3417,6 +4345,9 @@ variable "sns_topic_arn" { type = string }
 variable "batch_log_group_name" { type = string }
 variable "log_retention_days" { type = number }
 variable "lambdas_src_dir" { type = string }
+variable "admission_table_name" { type = string }
+variable "admission_table_arn" { type = string }
+variable "job_definition_arn" { type = string }
 ```
 
 #### 3.9.2 `modules/lambdas/dispatcher.tf`
@@ -3446,13 +4377,22 @@ variable "lambdas_src_dir" { type = string }
 
 </details>
 
+📝 **CREAR/COPIAR `infra/modules/lambdas/dispatcher.tf`**. Copia el bloque completo.
+
 ```hcl
 data "aws_caller_identity" "current" {}
 data "aws_region" "current" {}
 
 data "archive_file" "dispatcher" {
-  type        = "zip"
-  source_file = "${var.lambdas_src_dir}/dispatcher.py"
+  type = "zip"
+  source {
+    content  = file("${var.lambdas_src_dir}/dispatcher.py")
+    filename = "dispatcher.py"
+  }
+  source {
+    content  = file("${var.lambdas_src_dir}/admission.py")
+    filename = "admission.py"
+  }
   output_path = "${path.module}/dispatcher.zip"
 }
 
@@ -3466,6 +4406,9 @@ resource "aws_iam_role_policy" "dispatcher" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
+      { Effect = "Allow", Action = ["s3:GetObject", "s3:GetObjectVersion"], Resource = "arn:aws:s3:::${var.data_bucket}/*" },
+      { Effect = "Allow", Action = ["batch:DescribeJobDefinitions"], Resource = "*" },
+      { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:Scan"], Resource = var.admission_table_arn },
       {
         # Sin DescribeJobs: el dispatcher solo encola; el polling lo hace quien invoca.
         Effect = "Allow"
@@ -3503,10 +4446,11 @@ resource "aws_lambda_function" "dispatcher" {
 
   environment {
     variables = {
+      ADMISSION_TABLE    = var.admission_table_name
       PROJECT            = var.project
       JOB_QUEUE_SPOT     = var.job_queue_spot_name
       JOB_QUEUE_ONDEMAND = var.job_queue_ondemand_name
-      JOB_DEFINITION     = var.job_definition_name
+      JOB_DEFINITION     = var.job_definition_arn
       DATA_BUCKET        = var.data_bucket
       VARIETIES_ALLOWED  = join(",", var.varieties_allowed)
     }
@@ -3541,6 +4485,8 @@ resource "aws_lambda_function" "dispatcher" {
 - **`aws_lambda_permission`**: Lambda no acepta invocaciones por default; cada source (EventBridge, S3, API GW) necesita una resource policy explícita. En Console es automático; en Terraform, recurso aparte.
 
 </details>
+
+📝 **CREAR/COPIAR `infra/modules/lambdas/notifier.tf`**. Copia el bloque completo.
 
 ```hcl
 data "archive_file" "notifier" {
@@ -3627,128 +4573,244 @@ resource "aws_lambda_permission" "notifier_eventbridge" {
 
 #### 3.9.4 `modules/lambdas/outputs.tf`
 
+📝 **CREAR/COPIAR `infra/modules/lambdas/outputs.tf`**. Copia el bloque completo.
+
 ```hcl
 output "dispatcher_function_name" { value = aws_lambda_function.dispatcher.function_name }
+```
+
+#### 3.9.4.1 `infra/lambdas/admission.py` — exclusión y estado compartidos
+
+📝 **CREAR/COPIAR `infra/lambdas/admission.py`** antes de guardar los handlers. Ambos ZIP
+incluyen este helper. Los locks no expiran por TTL: una recuperación verifica primero que
+la invocación propietaria haya terminado; el borrado es condicional al owner observado.
+
+```python
+"""Shared admission lock for dispatcher and scheduler; no unsafe lease expiry."""
+
+import os
+import time
+import uuid
+from contextlib import contextmanager
+
+import boto3
+from botocore.config import Config
+
+
+def table():
+    return boto3.resource(
+        "dynamodb",
+        config=Config(connect_timeout=3, read_timeout=5, retries={"total_max_attempts": 2}),
+    ).Table(os.environ["ADMISSION_TABLE"])
+
+
+@contextmanager
+def locked(context=None):
+    db = table()
+    owner = uuid.uuid4().hex
+    db.put_item(
+        Item={
+            "request_key": "__lock",
+            "owner": owner,
+            "created_at": int(time.time()),
+            "invocation": getattr(context, "aws_request_id", "operator"),
+            "log_stream": os.environ.get("AWS_LAMBDA_LOG_STREAM_NAME", ""),
+        },
+        ConditionExpression="attribute_not_exists(request_key)",
+    )
+    try:
+        yield db
+    finally:
+        db.delete_item(
+            Key={"request_key": "__lock"},
+            ConditionExpression="#o = :o",
+            ExpressionAttributeNames={"#o": "owner"},
+            ExpressionAttributeValues={":o": owner},
+        )
+
+
+def unresolved(db):
+    args = {"ConsistentRead": True}
+    while True:
+        page = db.scan(**args)
+        if any(item.get("state") == "SUBMITTING" for item in page.get("Items", [])):
+            return True
+        if not page.get("LastEvaluatedKey"):
+            return False
+        args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 ```
 
 #### 3.9.5 `infra/lambdas/dispatcher.py`
 
 ```python
-"""Lambda dispatcher: submit jobs a AWS Batch.
-
-Payload aceptado:
-{
-  "varieties": "POP,JUPITER",      # CSV o "all"
-  "tuning":    "prod",             # smoke|dev|prod|prod_xl
-  "s3_data_key": "BD_HISTORICO_ACUMULADO.xlsx"   # opcional, default = ese mismo
-}
-
-Contrato del trainer (main.py):
-- CMD ["--varieties","POP,JUPITER","--tuning","prod"]
-- ENV S3_DATA_BUCKET, S3_DATA_KEY (para _hydrate_data_from_s3)
-- ENV MLFLOW_TRACKING_URI, S3_ARTIFACTS_BUCKET, ... (ya en job-def)
-"""
+"""Validated, version-pinned, idempotent Batch admission."""
 
 from __future__ import annotations
 
+import hashlib
 import json
-import logging
 import os
 import re
+import time
 
 import boto3
+from admission import locked
+from botocore.config import Config
 
-log = logging.getLogger()
-log.setLevel(logging.INFO)
 
-batch = boto3.client("batch")
-
-PROJECT            = os.environ["PROJECT"]
-JOB_QUEUE_SPOT     = os.environ["JOB_QUEUE_SPOT"]
-JOB_QUEUE_ONDEMAND = os.environ["JOB_QUEUE_ONDEMAND"]
-JOB_DEFINITION     = os.environ["JOB_DEFINITION"]
-DATA_BUCKET        = os.environ["DATA_BUCKET"]
-VARIETIES_ALLOWED  = set(os.environ["VARIETIES_ALLOWED"].split(","))
-
-TUNINGS = {"smoke", "dev", "prod", "prod_xl"}
-
-def _normalize_varieties(raw: str) -> list[str]:
-    if not raw:
-        raise ValueError("varieties vacio")
-    raw = raw.strip()
-    if raw.lower() == "all":
-        return sorted(VARIETIES_ALLOWED)
-    items = [v.strip().upper() for v in raw.split(",") if v.strip()]
-    bad = [v for v in items if v not in VARIETIES_ALLOWED]
-    if bad:
-        raise ValueError(f"variedades no permitidas: {bad}. Validas: {sorted(VARIETIES_ALLOWED)}")
-    return items
-
-def _validate_tuning(tuning: str) -> str:
-    if tuning not in TUNINGS:
-        raise ValueError(f"tuning invalido: {tuning}. Validos: {sorted(TUNINGS)}")
-    return tuning
-
-def _validate_key(key: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9._/\-]+\.xlsx", key):
-        raise ValueError(f"s3_data_key invalido: {key}")
-    return key
-
-def _validate_mode(mode: str) -> str:
-    if mode not in ("train", "eda"):
-        raise ValueError(f"mode invalido: {mode}. Validos: eda, train")
-    return mode
-
-def handler(event, _context):
-    log.info("event: %s", json.dumps(event)[:1000])
-
-    payload = event.get("detail", event) or {}
-
-    try:
-        varieties = _normalize_varieties(payload.get("varieties", ""))
-        tuning    = _validate_tuning(payload.get("tuning", "prod"))
-        s3_key    = _validate_key(payload.get("s3_data_key", "BD_HISTORICO_ACUMULADO.xlsx"))
-        mode      = _validate_mode(payload.get("mode", "train"))
-    except ValueError as exc:
-        log.error("validacion fallo: %s", exc)
-        return {"statusCode": 400, "body": str(exc)}
-
-    queue = JOB_QUEUE_ONDEMAND if tuning == "prod_xl" else JOB_QUEUE_SPOT
-    job_name = f"{PROJECT}-{'eda' if mode == 'eda' else tuning}-{'-'.join(varieties)[:50]}"
-    job_name = re.sub(r"[^a-zA-Z0-9_-]", "-", job_name)[:128]
-
-    if mode == "eda":
-        command = ["--eda", "--varieties", ",".join(varieties)]
-    else:
-        command = ["--varieties", ",".join(varieties), "--tuning", tuning]
-
-    response = batch.submit_job(
-        jobName=job_name,
-        jobQueue=queue,
-        jobDefinition=JOB_DEFINITION,
-        containerOverrides={
-            "command": command,
-            "environment": [
-                {"name": "S3_DATA_BUCKET", "value": DATA_BUCKET},
-                {"name": "S3_DATA_KEY",    "value": s3_key},
-            ],
-        },
-        tags={"variety": ",".join(varieties), "tuning": tuning, "mode": mode},
+def normalize_payload(event, allowed):
+    if not isinstance(event, dict):
+        raise ValueError("event debe ser un objeto")
+    payload = event.get("detail", event)
+    if not isinstance(payload, dict):
+        raise ValueError("detail debe ser un objeto")
+    if len(json.dumps(payload).encode()) > 8192:
+        raise ValueError("payload demasiado grande")
+    raw = payload.get("varieties")
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("varieties debe ser texto no vacío")
+    varieties = sorted(
+        allowed
+        if raw.strip().lower() == "all"
+        else {v.strip().upper() for v in raw.split(",") if v.strip()}
+    )
+    if not varieties or not set(varieties) <= allowed:
+        raise ValueError("varieties vacío o fuera de allowlist")
+    tuning = payload.get("tuning", "prod")
+    mode = payload.get("mode", "train")
+    if not isinstance(tuning, str) or tuning not in {"smoke", "dev", "prod", "prod_xl"}:
+        raise ValueError("tuning inválido")
+    if not isinstance(mode, str) or mode not in {"train", "eda"}:
+        raise ValueError("mode inválido")
+    key = payload.get("s3_data_key", "BD_HISTORICO_ACUMULADO.xlsx")
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._/\-]{1,1000}\.xlsx", key):
+        raise ValueError("s3_data_key inválido")
+    parallel = payload.get("parallel", 1)
+    if type(parallel) is not int or not 1 <= parallel <= 32:
+        raise ValueError("parallel debe ser entero entre 1 y 32")
+    token = payload.get("retrain_token", "")
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{0,64}", token):
+        raise ValueError("retrain_token inválido")
+    return dict(
+        varieties=varieties,
+        tuning=tuning,
+        mode=mode,
+        key=key,
+        parallel=parallel,
+        retrain_token=token,
     )
 
-    log.info("submit OK: jobId=%s queue=%s mode=%s", response["jobId"], queue, mode)
-    return {
-        "statusCode": 200,
-        "body": {
-            "jobId":    response["jobId"],
-            "jobName":  response["jobName"],
-            "queue":    queue,
-            "varieties": varieties,
-            "tuning":   tuning,
-            "mode":     mode,
-        },
-    }
+
+def handler(event, _context):
+    try:
+        payload = normalize_payload(event, set(os.environ["VARIETIES_ALLOWED"].split(",")))
+    except ValueError as exc:
+        return {"statusCode": 400, "body": str(exc)}
+    s3 = boto3.client(
+        "s3", config=Config(connect_timeout=3, read_timeout=5, retries={"total_max_attempts": 2})
+    )
+    batch = boto3.client(
+        "batch",
+        config=Config(connect_timeout=3, read_timeout=10, retries={"total_max_attempts": 1}),
+    )
+    bucket = os.environ["DATA_BUCKET"]
+    version = s3.head_object(Bucket=bucket, Key=payload["key"]).get("VersionId")
+    if not version or version == "null":
+        raise RuntimeError("Dataset debe estar versionado antes de submit")
+    definition_arn = os.environ["JOB_DEFINITION"]
+    if not re.fullmatch(
+        r"arn:[^:]+:batch:[^:]+:[0-9]{12}:job-definition/[^:]+:[0-9]+", definition_arn
+    ):
+        raise RuntimeError("JOB_DEFINITION debe fijar ARN y revisión aprobados")
+    definitions = batch.describe_job_definitions(jobDefinitions=[definition_arn])["jobDefinitions"]
+    if len(definitions) != 1 or definitions[0].get("status") != "ACTIVE":
+        raise RuntimeError("Definición aprobada ausente o inactiva")
+    definition = definitions[0]
+    image = definition["containerProperties"]["image"]
+    if not re.search(r"@sha256:[0-9a-f]{64}$", image):
+        raise RuntimeError("La job definition requiere imagen por digest")
+    request_key = hashlib.sha256(
+        json.dumps(
+            {
+                **payload,
+                "bucket": bucket,
+                "version": version,
+                "definition": definition["jobDefinitionArn"],
+            },
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    with locked(_context) as db:
+        control = db.get_item(Key={"request_key": "__control"}, ConsistentRead=True).get("Item", {})
+        if not control.get("enabled", False):
+            return {"statusCode": 409, "body": "Admisión cerrada; ejecutar start verificado"}
+        existing = db.get_item(Key={"request_key": request_key}, ConsistentRead=True).get("Item")
+        if existing:
+            if existing.get("jobId"):
+                return {
+                    "statusCode": 200,
+                    "body": {
+                        "jobId": existing["jobId"],
+                        "request_key": request_key,
+                        "deduplicated": True,
+                    },
+                }
+            return {"statusCode": 409, "body": "Submit incierto; reconciliar antes de reintentar"}
+        db.put_item(
+            Item={
+                "request_key": request_key,
+                "state": "SUBMITTING",
+                "created_at": int(time.time()),
+                "invocation": getattr(_context, "aws_request_id", "unknown"),
+                "definition": definition_arn,
+                "version_id": version,
+            },
+            ConditionExpression="attribute_not_exists(request_key)",
+        )
+        command = ["--varieties", ",".join(payload["varieties"])]
+        command += (
+            ["--eda"]
+            if payload["mode"] == "eda"
+            else ["--tuning", payload["tuning"], "--parallel-varieties", str(payload["parallel"])]
+        )
+        result = batch.submit_job(
+            jobName=f"{os.environ['PROJECT']}-{request_key[:32]}",
+            jobQueue=os.environ[
+                "JOB_QUEUE_ONDEMAND" if payload["tuning"] == "prod_xl" else "JOB_QUEUE_SPOT"
+            ],
+            jobDefinition=definition["jobDefinitionArn"],
+            containerOverrides={
+                "command": command,
+                "environment": [
+                    {"name": "S3_DATA_BUCKET", "value": bucket},
+                    {"name": "S3_DATA_KEY", "value": payload["key"]},
+                    {"name": "S3_DATA_VERSION_ID", "value": version},
+                    {"name": "PROJECT", "value": os.environ["PROJECT"]},
+                    {"name": "IMAGE_DIGEST", "value": image.split("@", 1)[1]},
+                    {"name": "TRAINING_INVOCATION_ID", "value": request_key},
+                ],
+            },
+            tags={"request_key": request_key},
+        )
+        db.put_item(
+            Item={"request_key": request_key, "state": "SUBMITTED", "jobId": result["jobId"]}
+        )
+        return {"statusCode": 200, "body": {"jobId": result["jobId"], "request_key": request_key}}
 ```
+
+**Contrato de admisión:** la revisión de Batch y la imagen son las aprobadas por el release;
+la versión S3 y el payload forman la identidad de la solicitud. `SubmitJob` tiene un solo
+intento de transporte: una respuesta perdida deja `SUBMITTING`, no autoriza reenviar.
+Conserva `request_key` y jobId. El cliente debe leer tanto FunctionError como statusCode del
+handler. No hay garantía de exactly-once ante pérdida de respuesta de la API de Batch.
+
+✅ **Pruebas obligatorias antes del smoke:** payload inválido → 400; admisión cerrada → 409;
+misma solicitud → mismo jobId; dataset o revisión distinta → nueva identidad; timeout de submit
+→ SUBMITTING sin segundo envío. Simula dos invocaciones concurrentes y un lock huérfano.
+La repetición deliberada usa un nuevo `retrain_token`; nunca lo uses para saltar una incertidumbre.
+
+Fuentes: [SubmitJob](https://docs.aws.amazon.com/batch/latest/APIReference/API_SubmitJob.html) y
+[reintentos del SDK](https://docs.aws.amazon.com/boto3/latest/guide/retries.html).
 
 #### 3.9.6 `infra/lambdas/notifier.py`
 
@@ -3772,12 +4834,14 @@ SNS_TOPIC_ARN = os.environ["SNS_TOPIC_ARN"]
 AWS_REGION = os.environ["AWS_REGION"]
 BATCH_LOG_GROUP = os.environ["BATCH_LOG_GROUP"]
 
+
 def _cw_url_encode(s: str) -> str:
     """CloudWatch UI hace doble URL-decode del log group/stream name.
 
     "/" se vuelve "$252F" (% URL-encoded a %25, luego %25 + 2F = $252F).
     """
     return s.replace("/", "$252F")
+
 
 def handler(event, _context):
     log.info("event: %s", json.dumps(event)[:1500])
@@ -3787,11 +4851,11 @@ def handler(event, _context):
     if not job_id:
         return {"statusCode": 400, "body": "no jobId in event"}
 
-    job_name   = detail.get("jobName", "?")
-    queue_arn  = detail.get("jobQueue", "?")
-    reason     = detail.get("statusReason", "?")
-    container  = detail.get("container", {})
-    exit_code  = container.get("exitCode", "?")
+    job_name = detail.get("jobName", "?")
+    queue_arn = detail.get("jobQueue", "?")
+    reason = detail.get("statusReason", "?")
+    container = detail.get("container", {})
+    exit_code = container.get("exitCode", "?")
     log_stream = container.get("logStreamName")
 
     log_url = "(no log stream)"
@@ -3804,14 +4868,16 @@ def handler(event, _context):
         )
 
     subject = f"[ml-training] Job FAILED: {job_name}"
-    body = "\n".join([
-        f"Job ID:    {job_id}",
-        f"Job name:  {job_name}",
-        f"Queue:     {queue_arn.rsplit('/', 1)[-1]}",
-        f"Exit code: {exit_code}",
-        f"Reason:    {reason}",
-        f"Logs:      {log_url}",
-    ])
+    body = "\n".join(
+        [
+            f"Job ID:    {job_id}",
+            f"Job name:  {job_name}",
+            f"Queue:     {queue_arn.rsplit('/', 1)[-1]}",
+            f"Exit code: {exit_code}",
+            f"Reason:    {reason}",
+            f"Logs:      {log_url}",
+        ]
+    )
 
     sns.publish(TopicArn=SNS_TOPIC_ARN, Subject=subject[:100], Message=body)
     log.info("notified jobId=%s", job_id)
@@ -3823,9 +4889,14 @@ def handler(event, _context):
 Pegar AL FINAL de `infra/envs/prod/main.tf` (despues de
 `module "monitoring"` de #3.8.4):
 
+📝 **AGREGAR al final de `infra/envs/prod/main.tf`**. Conserva los bloques previos de este archivo.
+
 ```hcl
 module "lambdas" {
-  source = "../../modules/lambdas"
+  admission_table_name = module.storage.admission_table_name
+  admission_table_arn  = module.storage.admission_table_arn
+  job_definition_arn   = module.batch.job_definition_arn
+  source               = "../../modules/lambdas"
 
   project                 = var.project
   job_queue_spot_arn      = module.batch.job_queue_spot_arn
@@ -3851,6 +4922,17 @@ module "lambdas" {
 
 ---
 
+
+✅ **Checkpoint documental de #3.9: dispatcher y notifier.**
+
+```bash
+terraform fmt -check -recursive infra/modules/lambdas
+```
+
+Resultado: archivos guardados y HCL con formato válido; si falla, corrige el archivo indicado
+antes de seguir. Aquí no se aplica infraestructura. La resolución conjunta de providers,
+variables y módulos se comprueba en #4.2, cuando el grafo está completo.
+
 ### 3.10 `modules/scheduler/` — auto on/off RDS + Fargate
 
 Una Lambda + 2 crons EventBridge. La Lambda hace `start`/`stop` segun
@@ -3864,6 +4946,8 @@ el payload. Antes de stop, chequea Batch jobs RUNNING — si hay, posterga
 > el primer apply en Parte 4 no truena por archivo inexistente.
 
 #### 3.10.1 `modules/scheduler/variables.tf`
+
+📝 **CREAR/COPIAR `infra/modules/scheduler/variables.tf`**. Copia el bloque completo.
 
 ```hcl
 variable "project" { type = string }
@@ -3886,6 +4970,16 @@ variable "workdays_cron" {
 }
 variable "log_retention_days" { type = number }
 variable "lambdas_src_dir" { type = string }
+variable "admission_table_name" { type = string }
+variable "admission_table_arn" { type = string }
+variable "database_bootstrap_complete" {
+  type    = bool
+  default = false
+}
+variable "work_schedule_enabled" {
+  type    = bool
+  default = false
+}
 ```
 
 #### 3.10.2 `modules/scheduler/main.tf`
@@ -3916,6 +5010,8 @@ en hardening (futuro).
 
 </details>
 
+📝 **CREAR/COPIAR `infra/modules/scheduler/main.tf`**. Copia el bloque completo.
+
 ```hcl
 locals {
   start_hour_utc = (var.work_start_hour_local - var.tz_offset_hours + 24) % 24
@@ -3933,8 +5029,15 @@ locals {
 }
 
 data "archive_file" "scheduler" {
-  type        = "zip"
-  source_file = "${var.lambdas_src_dir}/scheduler.py"
+  type = "zip"
+  source {
+    content  = file("${var.lambdas_src_dir}/scheduler.py")
+    filename = "scheduler.py"
+  }
+  source {
+    content  = file("${var.lambdas_src_dir}/admission.py")
+    filename = "admission.py"
+  }
   output_path = "${path.module}/scheduler.zip"
 }
 
@@ -3948,6 +5051,7 @@ resource "aws_iam_role_policy" "scheduler" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
+      { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:Scan"], Resource = var.admission_table_arn },
       {
         Effect   = "Allow"
         Action   = ["ecs:UpdateService", "ecs:DescribeServices"]
@@ -3991,18 +5095,20 @@ resource "aws_lambda_function" "scheduler" {
 
   environment {
     variables = {
-      PROJECT            = var.project
-      ECS_CLUSTER        = var.ecs_cluster_name
-      ECS_SVC_MLFLOW     = var.ecs_service_name_mlflow
-      ECS_SVC_API        = var.ecs_service_name_api
-      ECS_SVC_UI         = var.ecs_service_name_ui
-      RDS_INSTANCE       = var.rds_instance_id
-      JOB_QUEUE_SPOT     = var.job_queue_spot_name
-      JOB_QUEUE_ONDEMAND = var.job_queue_ondemand_name
-      WORKDAYS_CRON      = var.workdays_cron
-      WORK_START_LOCAL   = tostring(var.work_start_hour_local)
-      WORK_END_LOCAL     = tostring(var.work_end_hour_local)
-      TZ_OFFSET_HOURS    = tostring(var.tz_offset_hours)
+      DATABASE_BOOTSTRAP_COMPLETE = tostring(var.database_bootstrap_complete)
+      ADMISSION_TABLE             = var.admission_table_name
+      PROJECT                     = var.project
+      ECS_CLUSTER                 = var.ecs_cluster_name
+      ECS_SVC_MLFLOW              = var.ecs_service_name_mlflow
+      ECS_SVC_API                 = var.ecs_service_name_api
+      ECS_SVC_UI                  = var.ecs_service_name_ui
+      RDS_INSTANCE                = var.rds_instance_id
+      JOB_QUEUE_SPOT              = var.job_queue_spot_name
+      JOB_QUEUE_ONDEMAND          = var.job_queue_ondemand_name
+      WORKDAYS_CRON               = var.workdays_cron
+      WORK_START_LOCAL            = tostring(var.work_start_hour_local)
+      WORK_END_LOCAL              = tostring(var.work_end_hour_local)
+      TZ_OFFSET_HOURS             = tostring(var.tz_offset_hours)
     }
   }
 
@@ -4036,8 +5142,11 @@ a las 20:00 PET la hora UTC cae al dia siguiente — ver el `locals` de #3.10.2.
 
 </details>
 
+📝 **AGREGAR al final de `infra/modules/scheduler/main.tf`**. Conserva los bloques previos de este archivo.
+
 ```hcl
 resource "aws_cloudwatch_event_rule" "start" {
+  state               = var.work_schedule_enabled ? "ENABLED" : "DISABLED"
   name                = "${var.project}-start"
   description         = "${var.workdays_cron} ${var.work_start_hour_local}:00 PET start RDS+Fargate"
   schedule_expression = "cron(0 ${local.start_hour_utc} ? * ${var.workdays_cron} *)"
@@ -4051,6 +5160,7 @@ resource "aws_cloudwatch_event_target" "start" {
 }
 
 resource "aws_cloudwatch_event_rule" "stop" {
+  state               = var.work_schedule_enabled ? "ENABLED" : "DISABLED"
   name                = "${var.project}-stop"
   description         = "${var.workdays_cron} ${var.work_end_hour_local}:00 PET stop RDS+Fargate"
   schedule_expression = "cron(0 ${local.stop_hour_utc} ? * ${local.stop_days} *)"
@@ -4064,6 +5174,7 @@ resource "aws_cloudwatch_event_target" "stop" {
 }
 
 resource "aws_cloudwatch_event_rule" "rds_keepstop" {
+  state               = var.work_schedule_enabled ? "ENABLED" : "DISABLED"
   name                = "${var.project}-rds-keepstop"
   description         = "Cada 6h: re-stop RDS si quedo RUNNING fuera de ventana"
   schedule_expression = "rate(6 hours)"
@@ -4098,6 +5209,8 @@ Sin ella, Lambda rechaza aunque el caller tenga IAM. Mismo patrón que `aws_lamb
 
 </details>
 
+📝 **AGREGAR al final de `infra/modules/scheduler/main.tf`**. Conserva los bloques previos de este archivo.
+
 ```hcl
 resource "aws_lambda_permission" "start" {
   statement_id  = "AllowStart"
@@ -4128,6 +5241,8 @@ resource "aws_lambda_permission" "keepstop" {
 > infra/modules/scheduler/main.tf`.
 
 #### 3.10.3 `modules/scheduler/outputs.tf`
+
+📝 **CREAR/COPIAR `infra/modules/scheduler/outputs.tf`**. Copia el bloque completo.
 
 ```hcl
 ```
@@ -4164,23 +5279,27 @@ import os
 import time
 
 import boto3
+from admission import locked, unresolved
+from botocore.config import Config
 
 log = logging.getLogger()
 log.setLevel(logging.INFO)
 
-ecs   = boto3.client("ecs")
-rds   = boto3.client("rds")
-batch = boto3.client("batch")
+SDK = Config(connect_timeout=3, read_timeout=5, retries={"total_max_attempts": 2})
+ecs = boto3.client("ecs", config=SDK)
+rds = boto3.client("rds", config=SDK)
+batch = boto3.client("batch", config=SDK)
 
-ECS_CLUSTER        = os.environ["ECS_CLUSTER"]
-ECS_SVC_MLFLOW     = os.environ["ECS_SVC_MLFLOW"]
-ECS_SVC_API        = os.environ.get("ECS_SVC_API", "api")
-ECS_SVC_UI         = os.environ.get("ECS_SVC_UI", "ui")
-RDS_INSTANCE       = os.environ["RDS_INSTANCE"]
-JOB_QUEUE_SPOT     = os.environ["JOB_QUEUE_SPOT"]
+ECS_CLUSTER = os.environ["ECS_CLUSTER"]
+ECS_SVC_MLFLOW = os.environ["ECS_SVC_MLFLOW"]
+ECS_SVC_API = os.environ.get("ECS_SVC_API", "api")
+ECS_SVC_UI = os.environ.get("ECS_SVC_UI", "ui")
+RDS_INSTANCE = os.environ["RDS_INSTANCE"]
+JOB_QUEUE_SPOT = os.environ["JOB_QUEUE_SPOT"]
 JOB_QUEUE_ONDEMAND = os.environ["JOB_QUEUE_ONDEMAND"]
 
 _WEEKDAY_MAP = {"MON": 0, "TUE": 1, "WED": 2, "THU": 3, "FRI": 4, "SAT": 5, "SUN": 6}
+
 
 def _parse_workdays(cron_token: str) -> set[int]:
     """Parsea 'MON,WED,FRI' o 'MON-FRI' a un set de tm_wday (0=lunes)."""
@@ -4191,30 +5310,66 @@ def _parse_workdays(cron_token: str) -> set[int]:
         return set(range(ia, ib + 1))
     return {_WEEKDAY_MAP[tok.strip()] for tok in cron_token.split(",") if tok.strip()}
 
+
 def _running_jobs() -> list[str]:
-    """IDs de jobs en estado RUNNING o RUNNABLE en cualquiera de las queues."""
+    """Todos los jobs activos; un error de AWS impide continuar el apagado."""
     ids: list[str] = []
+    paginator = batch.get_paginator("list_jobs")
     for queue in (JOB_QUEUE_SPOT, JOB_QUEUE_ONDEMAND):
-        for status in ("RUNNING", "RUNNABLE", "STARTING"):
-            resp = batch.list_jobs(jobQueue=queue, jobStatus=status)
-            ids.extend(j["jobId"] for j in resp.get("jobSummaryList", []))
+        for status in ("SUBMITTED", "PENDING", "RUNNABLE", "STARTING", "RUNNING"):
+            for resp in paginator.paginate(jobQueue=queue, jobStatus=status):
+                ids.extend(j["jobId"] for j in resp.get("jobSummaryList", []))
     return ids
 
-def _set_desired(service: str, count: int) -> bool:
-    """update_service tolerante a service inexistente o INACTIVE.
 
-    `task sleep` (hibernacion) destruye el ALB y arrastra el service de MLflow
-    (depends_on del listener). Los triggers que siguen vivos mientras tanto
-    (batch_autostop, cron stop si esta habilitado) no deben romper por eso.
-    """
+def _set_desired(service: str, count: int) -> bool:
+    """Solicitar un cambio y reportar servicios ausentes explícitamente."""
     try:
         ecs.update_service(cluster=ECS_CLUSTER, service=service, desiredCount=count)
         log.info("ecs %s -> desiredCount=%d", service, count)
         return True
-    except (ecs.exceptions.ServiceNotFoundException,
-            ecs.exceptions.ServiceNotActiveException):
+    except (ecs.exceptions.ServiceNotFoundException, ecs.exceptions.ServiceNotActiveException):
         log.warning("ecs %s no existe o esta INACTIVE (stack hibernado?) -> skip", service)
-        return False
+        raise RuntimeError(f"Servicio {service} ausente o inactivo") from None
+
+
+_deadline = 0.0
+
+
+def _pause(seconds):
+    if time.monotonic() + seconds >= _deadline:
+        raise TimeoutError(
+            "Presupuesto de espera agotado; admisión sigue cerrada, repetir la misma acción"
+        )
+    time.sleep(seconds)
+
+
+def _wait_services(services, zero=False):
+    while True:
+        result = ecs.describe_services(cluster=ECS_CLUSTER, services=services)
+        rows = result.get("services", [])
+        if result.get("failures") or len(rows) != len(services):
+            raise RuntimeError("No se pudo observar todo el conjunto ECS")
+        if zero:
+            ready = all(
+                x.get("desiredCount") == 0
+                and x.get("runningCount") == 0
+                and x.get("pendingCount") == 0
+                for x in rows
+            )
+        else:
+            ready = all(
+                x.get("desiredCount") == 1
+                and x.get("runningCount") == 1
+                and x.get("pendingCount") == 0
+                and len(x.get("deployments", [])) == 1
+                and x["deployments"][0].get("rolloutState") == "COMPLETED"
+                for x in rows
+            )
+        if ready:
+            return
+        _pause(10)
+
 
 def _start():
     """Wake secuencial: RDS -> MLflow -> API/UI (Patch 13.3).
@@ -4240,7 +5395,7 @@ def _start():
         log.info("rds[%d]=%s", i, state)
         if state == "available":
             break
-        time.sleep(10)
+        _pause(10)
     else:
         raise RuntimeError(f"RDS no available tras 8 min (estado={state})")
 
@@ -4248,18 +5403,21 @@ def _start():
 
     if _set_desired(ECS_SVC_MLFLOW, 1):
         for i in range(30):
-            svc = ecs.describe_services(cluster=ECS_CLUSTER, services=[ECS_SVC_MLFLOW])["services"][0]
+            svc = ecs.describe_services(cluster=ECS_CLUSTER, services=[ECS_SVC_MLFLOW])["services"][
+                0
+            ]
             running = svc.get("runningCount", 0)
             log.info("mlflow[%d]: running=%d desired=%d", i, running, svc.get("desiredCount", 0))
             if running >= 1:
                 break
-            time.sleep(10)
+            _pause(10)
         else:
-            log.warning("MLflow no esta running tras 5 min, arrancamos api/ui igual")
+            raise RuntimeError("MLflow no está running tras 5 min")
 
     for svc in (ECS_SVC_API, ECS_SVC_UI):
         _set_desired(svc, 1)
     log.info("=== START OK ===")
+
 
 def _stop():
     log.info("=== STOP ===")
@@ -4267,69 +5425,80 @@ def _stop():
     if running:
         log.warning(
             "Batch jobs activos (%d): %s. Postponiendo stop hasta proximo cron.",
-            len(running), running[:5]
+            len(running),
+            running[:5],
         )
-        return
+        raise RuntimeError("Drain pendiente: hay jobs Batch activos")
 
-    for svc in (ECS_SVC_MLFLOW, ECS_SVC_API, ECS_SVC_UI):
+    services = [ECS_SVC_MLFLOW, ECS_SVC_API, ECS_SVC_UI]
+    for svc in services:
         _set_desired(svc, 0)
-
+    _wait_services(services, zero=True)
+    observed = ecs.describe_services(cluster=ECS_CLUSTER, services=services)
+    if observed.get("failures") or len(observed.get("services", [])) != len(services):
+        raise RuntimeError("No se pudo verificar el drain de ECS")
+    if any(
+        s.get("runningCount", 0) or s.get("pendingCount", 0) or s.get("desiredCount", 0)
+        for s in observed["services"]
+    ):
+        raise RuntimeError("ECS aún tiene tareas; no apagar RDS")
     db = rds.describe_db_instances(DBInstanceIdentifier=RDS_INSTANCE)["DBInstances"][0]
     state = db["DBInstanceStatus"]
     if state == "available":
         rds.stop_db_instance(DBInstanceIdentifier=RDS_INSTANCE)
-        log.info("rds stop_db_instance ack")
-    else:
-        log.info("rds en estado %s (skip stop)", state)
-
-def _keepstop():
-    """Defense: si RDS quedo RUNNING fuera de ventana, re-pararlo (Patch 13.1).
-
-    La ventana se evalua en hora LOCAL (PET), no UTC. Con el default (08-16 PET)
-    daria lo mismo, pero con un corte >= 19:00 PET el rango en UTC pasa a ser
-    13..01 — cruza medianoche y `start <= h < end` nunca se cumple, con lo que
-    TODO instante contaria como "fuera de ventana" y el keepstop pararia el RDS
-    a mitad de jornada. En local el rango no da la vuelta y el weekday tampoco
-    se corre de dia, asi la ventana se puede mover sin romper nada.
-    """
-    log.info("=== KEEPSTOP ===")
-    workdays = _parse_workdays(os.environ.get("WORKDAYS_CRON", "WED,THU"))
-    start_local = int(os.environ.get("WORK_START_LOCAL", "8"))
-    end_local = int(os.environ.get("WORK_END_LOCAL", "16"))
-    offset = int(os.environ.get("TZ_OFFSET_HOURS", "-5"))
-
-    now_local = time.gmtime(time.time() + offset * 3600)
-    hour = now_local.tm_hour
-    weekday = now_local.tm_wday
-    in_window = (weekday in workdays) and (start_local <= hour < end_local)
-    if in_window:
-        log.info("dentro de ventana (local=%02d:00, weekday=%d, workdays=%s), skip",
-                 hour, weekday, sorted(workdays))
-        return
-
-    db = rds.describe_db_instances(DBInstanceIdentifier=RDS_INSTANCE)["DBInstances"][0]
-    state = db["DBInstanceStatus"]
-    if state == "available":
-        running = _running_jobs()
-        if running:
-            log.warning("Batch jobs activos, skip keepstop")
+    elif state not in {"stopping", "stopped"}:
+        raise RuntimeError(f"RDS no puede apagarse desde {state}")
+    for _ in range(30):
+        current = rds.describe_db_instances(DBInstanceIdentifier=RDS_INSTANCE)["DBInstances"][0]
+        if current["DBInstanceStatus"] == "stopped":
             return
-        rds.stop_db_instance(DBInstanceIdentifier=RDS_INSTANCE)
-        log.info("rds re-stopped por keepstop")
-    else:
-        log.info("rds en estado %s (skip)", state)
+        _pause(15)
+    raise RuntimeError("Timeout esperando RDS stopped; admisión permanece cerrada")
 
-def handler(event, _context):
+
+def _handle(event, _context):
     action = (event or {}).get("action", "stop")
     if action == "start":
         _start()
     elif action == "stop":
         _stop()
-    elif action == "keepstop":
-        _keepstop()
     else:
         raise ValueError(f"action desconocida: {action}")
     return {"statusCode": 200, "body": action}
+
+
+def handler(event, context):
+    global _deadline
+    _deadline = time.monotonic() + min(
+        720, max(0, context.get_remaining_time_in_millis() / 1000 - 90)
+    )
+    action = (event or {}).get("action", "stop")
+    # keepstop delegates to the same drain protocol; no independent DB stop.
+    if action == "keepstop":
+        now = time.gmtime(time.time() + int(os.environ.get("TZ_OFFSET_HOURS", "-5")) * 3600)
+        if now.tm_wday in _parse_workdays(os.environ.get("WORKDAYS_CRON", "WED,THU")) and int(
+            os.environ.get("WORK_START_LOCAL", "8")
+        ) <= now.tm_hour < int(os.environ.get("WORK_END_LOCAL", "16")):
+            return {"statusCode": 200, "body": "in-window"}
+        action = "stop"
+    if action not in {"start", "stop"}:
+        raise ValueError("Acción inválida")
+    if action == "start" and os.environ.get("DATABASE_BOOTSTRAP_COMPLETE") != "true":
+        raise RuntimeError("Bootstrap DB y manifest deben verificarse antes de start")
+    with locked(context) as db:
+        control = db.get_item(Key={"request_key": "__control"}, ConsistentRead=True).get("Item", {})
+        if action == "start" and control.get("maintenance", False):
+            raise RuntimeError("Mantenimiento activo: no se abre admisión ni se arranca por cron")
+        control.update(request_key="__control", enabled=False)
+        db.put_item(Item=control)
+        if action == "stop" and unresolved(db):
+            raise RuntimeError("Submit incierto; no apagar hasta reconciliar")
+        result = _handle({"action": action}, context)
+        if action == "start":
+            _wait_services([ECS_SVC_MLFLOW, ECS_SVC_API, ECS_SVC_UI])
+            control.update(enabled=True)
+            db.put_item(Item=control)
+        return result
 ```
 
 #### 3.10.5 Apendear `module "scheduler"` en `infra/envs/prod/main.tf`
@@ -4337,9 +5506,15 @@ def handler(event, _context):
 Pegar AL FINAL de `infra/envs/prod/main.tf` (despues de
 `module "lambdas"` de #3.9.7):
 
+📝 **AGREGAR al final de `infra/envs/prod/main.tf`**. Conserva los bloques previos de este archivo.
+
 ```hcl
 module "scheduler" {
-  source = "../../modules/scheduler"
+  work_schedule_enabled       = var.work_schedule_enabled
+  database_bootstrap_complete = var.database_bootstrap_complete
+  admission_table_name        = module.storage.admission_table_name
+  admission_table_arn         = module.storage.admission_table_arn
+  source                      = "../../modules/scheduler"
 
   project                 = var.project
   ecs_cluster_name        = module.mlflow.cluster_name
@@ -4365,6 +5540,24 @@ module "scheduler" {
 > **Gotcha #3.10**: la guía muestra la versión **real de producción** de `scheduler.py` (paridad 1:1 con el repo): `WORKDAYS_CRON` + wake secuencial RDS→MLflow→API/UI. Validar tras pegar con `python3 -m py_compile infra/lambdas/scheduler.py`.
 
 ---
+
+
+✅ **Checkpoint documental de #3.10: lifecycle programado.**
+
+```bash
+terraform fmt -check -recursive infra/modules/scheduler
+```
+
+Resultado: archivos guardados y HCL con formato válido; si falla, corrige el archivo indicado
+antes de seguir. Aquí no se aplica infraestructura. La resolución conjunta de providers,
+variables y módulos se comprueba en #4.2, cuando el grafo está completo.
+
+**Checkpoint de lifecycle:** start abre admisión solo cuando ECS está estable; stop cierra
+admisión antes del drain y rechaza jobs activos o submits inciertos. Todos los waits comparten
+un presupuesto, reservando 90 segundos para cerrar la invocación y liberar su lock. Un timeout
+no acredita éxito: conserva admisión cerrada y repite la misma acción tras revisar estado.
+Si Lambda fue terminada a la fuerza, verifica request ID/log stream antes de recuperar el lock.
+No liberes por antigüedad ni restaures una tabla de locks como si sus propietarios siguieran vivos.
 
 ### 3.11 `modules/cicd/` — OIDC trust + GHA roles
 
@@ -4392,6 +5585,8 @@ obtener credenciales AWS.
 > hardcoded del trust no se ajusta solo.
 
 #### 3.11.1 `modules/cicd/variables.tf`
+
+📝 **CREAR/COPIAR `infra/modules/cicd/variables.tf`**. Copia el bloque completo.
 
 ```hcl
 variable "project" { type = string }
@@ -4423,6 +5618,8 @@ variable "oidc_provider_arn" { type = string }
 - **`gha-train` es MÍNIMO**: solo invoca el dispatcher; lo peor sería submitear un job (gasto acotado por `dispatcher.py`).
 
 </details>
+
+📝 **CREAR/COPIAR `infra/modules/cicd/main.tf`**. Copia el bloque completo.
 
 ```hcl
 data "aws_caller_identity" "current" {}
@@ -4479,6 +5676,7 @@ resource "aws_iam_role_policy" "deploy" {
           "ecs:*", "elasticloadbalancing:*", "servicediscovery:*",
           "batch:*", "lambda:*", "events:*", "sns:*",
           "cloudwatch:*", "secretsmanager:*", "kms:*",
+          "dynamodb:*", "acm:*", "route53:*", "cognito-idp:*",
           "s3:GetBucketLocation", "s3:ListAllMyBuckets",
           "s3:CreateBucket", "s3:DeleteBucket", "s3:PutBucket*", "s3:GetBucket*",
           "ecr:*"
@@ -4542,6 +5740,8 @@ resource "aws_iam_role_policy" "train" {
 
 #### 3.11.3 `modules/cicd/outputs.tf`
 
+📝 **CREAR/COPIAR `infra/modules/cicd/outputs.tf`**. Copia el bloque completo.
+
 ```hcl
 output "gha_deploy_role_arn" { value = aws_iam_role.deploy.arn }
 output "gha_train_role_arn" { value = aws_iam_role.train.arn }
@@ -4568,6 +5768,8 @@ output "gha_train_role_arn" { value = aws_iam_role.train.arn }
 
 Ultimo bloque. Pegar AL FINAL de `infra/envs/prod/main.tf` (despues
 de `module "scheduler"` de #3.10.5):
+
+📝 **AGREGAR al final de `infra/envs/prod/main.tf`**. Conserva los bloques previos de este archivo.
 
 ```hcl
 module "cicd" {
@@ -4599,6 +5801,17 @@ module "cicd" {
 
 ---
 
+
+✅ **Checkpoint documental de #3.11: roles y permisos CI.**
+
+```bash
+terraform fmt -check -recursive infra/modules/cicd
+```
+
+Resultado: archivos guardados y HCL con formato válido; si falla, corrige el archivo indicado
+antes de seguir. Aquí no se aplica infraestructura. La resolución conjunta de providers,
+variables y módulos se comprueba en #4.2, cuando el grafo está completo.
+
 ### 3.11.5 `modules/consumer-iam/` — Rol OIDC para repo consumer EXTERNO (Patch 13.5, OPCIONAL)
 
 > **OPCIONAL / LEGACY**: este modulo nacio cuando la API+UI vivian en un repo
@@ -4621,6 +5834,8 @@ asi que no hay que crear nada nuevo a nivel envs.
 
 #### 3.11.5.1 `modules/consumer-iam/variables.tf`
 
+📝 **CREAR/COPIAR `infra/modules/consumer-iam/variables.tf`**. Copia el bloque completo.
+
 ```hcl
 variable "project" { type = string }
 variable "artifacts_bucket_arn" { type = string }
@@ -4630,6 +5845,8 @@ variable "consumer_repo" { type = string }
 ```
 
 #### 3.11.5.2 `modules/consumer-iam/main.tf`
+
+📝 **CREAR/COPIAR `infra/modules/consumer-iam/main.tf`**. Copia el bloque completo.
 
 ```hcl
 resource "aws_iam_role" "consumer" {
@@ -4658,6 +5875,8 @@ resource "aws_iam_role_policy" "consumer" {
 
 #### 3.11.5.3 `modules/consumer-iam/outputs.tf`
 
+📝 **CREAR/COPIAR `infra/modules/consumer-iam/outputs.tf`**. Copia el bloque completo.
+
 ```hcl
 output "consumer_role_arn" { value = aws_iam_role.consumer.arn }
 ```
@@ -4667,8 +5886,11 @@ output "consumer_role_arn" { value = aws_iam_role.consumer.arn }
 Pegar AL FINAL de `infra/envs/prod/main.tf` (despues del `module "cicd"`
 de #3.11.4):
 
+📝 **AGREGAR al final de `infra/envs/prod/main.tf`**. Conserva los bloques previos de este archivo.
+
 ```hcl
 module "consumer_iam" {
+  count  = var.enable_consumer_iam ? 1 : 0
   source = "../../modules/consumer-iam"
 
   project              = var.project
@@ -4694,6 +5916,17 @@ module "consumer_iam" {
 > **Gotcha #3.11.5**: requiere `consumer_oidc_arn` válido — si el repo consumer aún no tiene OIDC trust setup, el `plan` falla con `InvalidIdentifier`. Bootstrapear el OIDC del consumer antes de aplicar este módulo.
 
 ---
+
+
+✅ **Checkpoint documental de #3.11.5: contrato opcional del consumidor.**
+
+```bash
+terraform fmt -check -recursive infra/modules/consumer-iam
+```
+
+Resultado: archivos guardados y HCL con formato válido; si falla, corrige el archivo indicado
+antes de seguir. Aquí no se aplica infraestructura. La resolución conjunta de providers,
+variables y módulos se comprueba en #4.2, cuando el grafo está completo.
 
 ### 3.12 App stack — `modules/api` (FastAPI) + `modules/ui` (React) — Capa 4.5
 
@@ -4725,6 +5958,8 @@ creás red ni balanceador nuevos.
 </details>
 
 #### 3.12.1 `modules/api/variables.tf`
+
+📝 **CREAR/COPIAR `infra/modules/api/variables.tf`**. Copia el bloque completo.
 
 ```hcl
 variable "project" { type = string }
@@ -4786,6 +6021,26 @@ variable "desired_count" {
 }
 
 variable "log_retention_days" { type = number }
+variable "certificate_arn" {
+  type    = string
+  default = ""
+}
+
+variable "cognito" {
+  type    = object({ user_pool_arn = string, user_pool_client_id = string, user_pool_domain = string })
+  default = null
+}
+
+variable "database_bootstrap_complete" {
+  type    = bool
+  default = false
+}
+variable "mlflow_reader_secret_arn" { type = string }
+variable "enable_https" {
+  type        = bool
+  default     = false
+  description = "Decisión de configuración conocida al planificar, independiente del ARN ACM calculado."
+}
 ```
 
 #### 3.12.2 `modules/api/main.tf`
@@ -4819,10 +6074,13 @@ password al componer `DATABASE_URL` en runtime, sin persistirlo en la imagen).
 > expande el shell con la env var que ECS inyecta desde Secrets Manager. Usar
 > `$$` rompe la auth (mismo gotcha que MLflow).
 
+📝 **CREAR/COPIAR `infra/modules/api/main.tf`**. Copia el bloque completo.
+
 ```hcl
 data "aws_region" "current" {}
 
 resource "aws_cloudwatch_log_group" "api" {
+  skip_destroy      = true
   name              = "/ecs/${var.project}/api"
   retention_in_days = var.log_retention_days
 }
@@ -4844,7 +6102,7 @@ resource "aws_iam_role_policy" "api_exec_secret" {
     Statement = [{
       Effect   = "Allow"
       Action   = ["secretsmanager:GetSecretValue"]
-      Resource = var.rds_password_secret_arn
+      Resource = [var.rds_password_secret_arn, var.mlflow_reader_secret_arn]
     }]
   })
 }
@@ -4852,18 +6110,6 @@ resource "aws_iam_role_policy" "api_exec_secret" {
 resource "aws_iam_role" "api_task" {
   name               = "${var.project}-api-task"
   assume_role_policy = file("${path.module}/../_shared/assume-ecs-tasks.json")
-}
-
-resource "aws_iam_role_policy" "api_task_s3" {
-  role = aws_iam_role.api_task.id
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect   = "Allow"
-      Action   = ["s3:GetObject", "s3:ListBucket"]
-      Resource = [var.artifacts_bucket_arn, "${var.artifacts_bucket_arn}/*"]
-    }]
-  })
 }
 
 resource "aws_service_discovery_service" "api" {
@@ -4900,9 +6146,30 @@ resource "aws_lb_listener_rule" "api_functional" {
   listener_arn = var.alb_listener_arn
   priority     = 88
 
+  dynamic "action" {
+    for_each = var.cognito == null ? [] : [var.cognito]
+    content {
+      type  = "authenticate-cognito"
+      order = 1
+      authenticate_cognito {
+        user_pool_arn              = action.value.user_pool_arn
+        user_pool_client_id        = action.value.user_pool_client_id
+        user_pool_domain           = action.value.user_pool_domain
+        on_unauthenticated_request = "authenticate"
+      }
+    }
+  }
   action {
-    type             = "forward"
-    target_group_arn = aws_lb_target_group.api.arn
+    order            = 2
+    type             = var.enable_https ? "forward" : "fixed-response"
+    target_group_arn = var.enable_https ? aws_lb_target_group.api.arn : null
+    dynamic "fixed_response" {
+      for_each = !var.enable_https ? [1] : []
+      content {
+        content_type = "text/plain"
+        status_code  = "403"
+      }
+    }
   }
   condition {
     path_pattern {
@@ -4915,12 +6182,35 @@ resource "aws_lb_listener_rule" "api_docs" {
   listener_arn = var.alb_listener_arn
   priority     = 89
 
+  dynamic "action" {
+    for_each = var.cognito == null ? [] : [var.cognito]
+    content {
+      type  = "authenticate-cognito"
+      order = 1
+      authenticate_cognito {
+        user_pool_arn              = action.value.user_pool_arn
+        user_pool_client_id        = action.value.user_pool_client_id
+        user_pool_domain           = action.value.user_pool_domain
+        on_unauthenticated_request = "authenticate"
+      }
+    }
+  }
   action {
-    type             = "forward"
-    target_group_arn = aws_lb_target_group.api.arn
+    order            = 2
+    type             = var.enable_https ? "forward" : "fixed-response"
+    target_group_arn = var.enable_https ? aws_lb_target_group.api.arn : null
+    dynamic "fixed_response" {
+      for_each = !var.enable_https ? [1] : []
+      content {
+        content_type = "text/plain"
+        status_code  = "403"
+      }
+    }
   }
   condition {
-    path_pattern { values = ["/docs", "/openapi.json", "/redoc"] }
+    path_pattern {
+      values = ["/docs", "/openapi.json", "/redoc"]
+    }
   }
 }
 
@@ -4941,18 +6231,22 @@ resource "aws_ecs_task_definition" "api" {
       portMappings = [{ containerPort = 8000, protocol = "tcp" }]
       command = [
         "sh", "-c",
-        "export DATABASE_URL=postgresql://mlflow:$RDS_PASSWORD@${var.rds_address}:5432/forecasts; exec uvicorn app.main:app --host 0.0.0.0 --port 8000"
+        "export DATABASE_URL=postgresql://forecast_app:$RDS_PASSWORD@${var.rds_address}:5432/forecasts; exec uvicorn app.main:app --host 0.0.0.0 --port 8000"
       ]
-      secrets = [{
+      secrets = [{ name = "MLFLOW_TRACKING_PASSWORD", valueFrom = var.mlflow_reader_secret_arn }, {
         name      = "RDS_PASSWORD"
         valueFrom = var.rds_password_secret_arn
       }]
       environment = [
+        { name = "PGSSLMODE", value = "verify-full" },
+        { name = "PGSSLROOTCERT", value = "/etc/ssl/certs/rds-global-bundle.pem" },
+        { name = "MLFLOW_TRACKING_USERNAME", value = "reader" },
         { name = "MLFLOW_TRACKING_URI", value = var.mlflow_tracking_uri },
         { name = "EXPERIMENT_PREFIX", value = var.model_registry_prefix },
         { name = "MLFLOW_PRELOAD_MODELS", value = tostring(var.mlflow_preload_models) },
         { name = "CORS_ORIGINS", value = var.cors_origins },
-        { name = "AWS_DEFAULT_REGION", value = data.aws_region.current.region }
+        { name = "AWS_DEFAULT_REGION", value = data.aws_region.current.region
+        }
       ]
       logConfiguration = {
         logDriver = "awslogs"
@@ -4974,10 +6268,11 @@ resource "aws_ecs_task_definition" "api" {
 }
 
 resource "aws_ecs_service" "api" {
+  depends_on      = [aws_lb_listener_rule.api_functional, aws_lb_listener_rule.api_docs]
   name            = "api"
   cluster         = var.ecs_cluster_id
   task_definition = aws_ecs_task_definition.api.arn
-  desired_count   = var.desired_count
+  desired_count   = var.database_bootstrap_complete ? var.desired_count : 0
   launch_type     = "FARGATE"
   propagate_tags  = "SERVICE"
 
@@ -4989,17 +6284,17 @@ resource "aws_ecs_service" "api" {
     security_groups  = [var.sg_api_id]
     assign_public_ip = false
   }
-
-  load_balancer {
-    target_group_arn = aws_lb_target_group.api.arn
-    container_name   = "api"
-    container_port   = 8000
+  dynamic "load_balancer" {
+    for_each = var.enable_https ? [1] : []
+    content {
+      target_group_arn = aws_lb_target_group.api.arn
+      container_name   = "api"
+      container_port   = 8000
+    }
   }
-
   service_registries {
     registry_arn = aws_service_discovery_service.api.arn
   }
-
   lifecycle {
     ignore_changes = [desired_count]
   }
@@ -5007,6 +6302,8 @@ resource "aws_ecs_service" "api" {
 ```
 
 #### 3.12.3 `modules/api/outputs.tf`
+
+📝 **CREAR/COPIAR `infra/modules/api/outputs.tf`**. Copia el bloque completo.
 
 ```hcl
 output "service_name" {
@@ -5089,6 +6386,8 @@ CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
 
 #### 3.12.5 `modules/ui/variables.tf`
 
+📝 **CREAR/COPIAR `infra/modules/ui/variables.tf`**. Copia el bloque completo.
+
 ```hcl
 variable "project" { type = string }
 variable "vpc_id" { type = string }
@@ -5132,6 +6431,25 @@ variable "desired_count" {
 }
 
 variable "log_retention_days" { type = number }
+variable "certificate_arn" {
+  type    = string
+  default = ""
+}
+
+variable "cognito" {
+  type    = object({ user_pool_arn = string, user_pool_client_id = string, user_pool_domain = string })
+  default = null
+}
+
+variable "database_bootstrap_complete" {
+  type    = bool
+  default = false
+}
+variable "enable_https" {
+  type        = bool
+  default     = false
+  description = "Decisión de configuración conocida al planificar, independiente del ARN ACM calculado."
+}
 ```
 
 #### 3.12.6 `modules/ui/main.tf`
@@ -5168,10 +6486,13 @@ la API por service discovery).
 > prefijo con el que se compilo el bundle. Streamlit obligaba a lo contrario
 > (`/app/_stcore/health`) porque exponia todo bajo el prefijo.
 
+📝 **CREAR/COPIAR `infra/modules/ui/main.tf`**. Copia el bloque completo.
+
 ```hcl
 data "aws_region" "current" {}
 
 resource "aws_cloudwatch_log_group" "ui" {
+  skip_destroy      = true
   name              = "/ecs/${var.project}/ui"
   retention_in_days = var.log_retention_days
 }
@@ -5209,12 +6530,35 @@ resource "aws_lb_listener_rule" "ui" {
   listener_arn = var.alb_listener_arn
   priority     = 70
 
+  dynamic "action" {
+    for_each = var.cognito == null ? [] : [var.cognito]
+    content {
+      type  = "authenticate-cognito"
+      order = 1
+      authenticate_cognito {
+        user_pool_arn              = action.value.user_pool_arn
+        user_pool_client_id        = action.value.user_pool_client_id
+        user_pool_domain           = action.value.user_pool_domain
+        on_unauthenticated_request = "authenticate"
+      }
+    }
+  }
   action {
-    type             = "forward"
-    target_group_arn = aws_lb_target_group.ui.arn
+    order            = 2
+    type             = var.enable_https ? "forward" : "fixed-response"
+    target_group_arn = var.enable_https ? aws_lb_target_group.ui.arn : null
+    dynamic "fixed_response" {
+      for_each = !var.enable_https ? [1] : []
+      content {
+        content_type = "text/plain"
+        status_code  = "403"
+      }
+    }
   }
   condition {
-    path_pattern { values = ["/${var.base_url_path}", "/${var.base_url_path}/*"] }
+    path_pattern {
+      values = ["/${var.base_url_path}", "/${var.base_url_path}/*"]
+    }
   }
 }
 
@@ -5236,7 +6580,8 @@ resource "aws_ecs_task_definition" "ui" {
         { name = "API_URL", value = var.api_internal_url },
         # Prefijo que sirve nginx. Debe coincidir con el UI_BASE_PATH del build.
         { name = "UI_BASE_PATH", value = "/${var.base_url_path}/" },
-        { name = "LOG_LEVEL", value = "info" }
+        { name = "LOG_LEVEL", value = "info"
+        }
       ]
       logConfiguration = {
         logDriver = "awslogs"
@@ -5258,10 +6603,11 @@ resource "aws_ecs_task_definition" "ui" {
 }
 
 resource "aws_ecs_service" "ui" {
+  depends_on      = [aws_lb_listener_rule.ui]
   name            = "ui"
   cluster         = var.ecs_cluster_id
   task_definition = aws_ecs_task_definition.ui.arn
-  desired_count   = var.desired_count
+  desired_count   = var.database_bootstrap_complete ? var.desired_count : 0
   launch_type     = "FARGATE"
   propagate_tags  = "SERVICE"
 
@@ -5270,13 +6616,14 @@ resource "aws_ecs_service" "ui" {
     security_groups  = [var.sg_ui_id]
     assign_public_ip = false
   }
-
-  load_balancer {
-    target_group_arn = aws_lb_target_group.ui.arn
-    container_name   = "ui"
-    container_port   = 80
+  dynamic "load_balancer" {
+    for_each = var.enable_https ? [1] : []
+    content {
+      target_group_arn = aws_lb_target_group.ui.arn
+      container_name   = "ui"
+      container_port   = 80
+    }
   }
-
   lifecycle {
     ignore_changes = [desired_count]
   }
@@ -5284,6 +6631,8 @@ resource "aws_ecs_service" "ui" {
 ```
 
 #### 3.12.7 `modules/ui/outputs.tf`
+
+📝 **CREAR/COPIAR `infra/modules/ui/outputs.tf`**. Copia el bloque completo.
 
 ```hcl
 output "service_name" {
@@ -5378,9 +6727,16 @@ Pegar AL FINAL de `infra/envs/prod/main.tf`. Logicamente es **Capa 4.5** (va
 antes de batch); como el orden textual no afecta a Terraform, podes
 pegarlo al final y queda igual de valido.
 
+📝 **AGREGAR al final de `infra/envs/prod/main.tf`**. Conserva los bloques previos de este archivo.
+
 ```hcl
 module "api" {
-  source = "../../modules/api"
+  enable_https                = var.public_hostname != ""
+  mlflow_reader_secret_arn    = aws_secretsmanager_secret.mlflow_auth["reader"].arn
+  certificate_arn             = local.tracking_certificate
+  cognito                     = local.tracking_cognito
+  database_bootstrap_complete = var.database_bootstrap_complete
+  source                      = "../../modules/api"
 
   project                        = var.project
   vpc_id                         = module.network.vpc_id
@@ -5389,24 +6745,28 @@ module "api" {
   ecs_cluster_id                 = module.mlflow.cluster_id
   alb_listener_arn               = module.mlflow.alb_listener_arn
   service_discovery_namespace_id = module.mlflow.service_discovery_namespace_id
-  api_image                      = "${module.storage.ecr_api_url}:${var.api_image_tag}"
-  mlflow_tracking_uri            = "http://mlflow.${var.project}.local:5000"
+  api_image                      = lookup(var.release_images, "api", "${module.storage.ecr_api_url}:${var.api_image_tag}")
+  mlflow_tracking_uri            = module.mlflow.tracking_uri
   model_registry_prefix          = var.model_registry_prefix
   mlflow_preload_models          = var.api_preload_models
   rds_address                    = module.mlflow.rds_address
   # Del recurso de la RAIZ, no de un output de module.mlflow: ese output se
   # removio cuando el secret se movio a rds_secret.tf (#3.5.2.a, ADR-009).
-  rds_password_secret_arn = aws_secretsmanager_secret.rds.arn
+  rds_password_secret_arn = aws_secretsmanager_secret.app["forecast"].arn
   artifacts_bucket        = module.storage.artifacts_bucket
   artifacts_bucket_arn    = module.storage.artifacts_bucket_arn
-  cors_origins            = "http://${module.mlflow.alb_dns}"
+  cors_origins            = module.mlflow.tracking_uri
   cpu                     = var.api_cpu
   memory                  = var.api_memory
   log_retention_days      = var.log_retention_days
 }
 
 module "ui" {
-  source = "../../modules/ui"
+  enable_https                = var.public_hostname != ""
+  certificate_arn             = local.tracking_certificate
+  cognito                     = local.tracking_cognito
+  database_bootstrap_complete = var.database_bootstrap_complete
+  source                      = "../../modules/ui"
 
   project            = var.project
   vpc_id             = module.network.vpc_id
@@ -5414,11 +6774,25 @@ module "ui" {
   sg_ui_id           = module.network.sg_ui_id
   ecs_cluster_id     = module.mlflow.cluster_id
   alb_listener_arn   = module.mlflow.alb_listener_arn
-  ui_image           = "${module.storage.ecr_ui_url}:${var.ui_image_tag}"
+  ui_image           = lookup(var.release_images, "ui", "${module.storage.ecr_ui_url}:${var.ui_image_tag}")
   api_internal_url   = module.api.internal_url
   cpu                = var.ui_cpu
   memory             = var.ui_memory
   log_retention_days = var.log_retention_days
+}
+resource "terraform_data" "release_contract" {
+  lifecycle {
+    precondition {
+      condition     = !var.database_bootstrap_complete || (local.tracking_certificate != "" && local.tracking_cognito != null && var.public_hostname != "")
+      error_message = "Activar servicios exige hostname, HTTPS y autenticación configurados."
+    }
+    precondition {
+      condition = !var.database_bootstrap_complete || alltrue([
+        for name in ["trainer", "mlflow", "api", "ui"] : can(regex("@sha256:[0-9a-f]{64}$", lookup(var.release_images, name, "")))
+      ])
+      error_message = "Activar servicios requiere cuatro imágenes por digest, también en perfil privado."
+    }
+  }
 }
 ```
 
@@ -5450,6 +6824,17 @@ module "ui" {
 
 ---
 
+✅ **Checkpoint de salida de la Parte 3 — grafo documental completo:**
+
+```bash
+terraform fmt -check -recursive infra
+```
+
+Resultado: composición, módulos y archivos de aplicación de esta Parte están guardados y
+el formato HCL pasa. Todavía no se han aplicado los recursos. Si falta un archivo, vuelve
+al bloque CREAR/COPIAR con esa ruta; no lo sustituyas por un archivo del anexo histórico.
+En #4.2 se inicializan los proveedores y se valida el contrato completo antes del plan.
+
 ## Parte 4 — Apply incremental + smoke test
 
 > **En esta Parte: EJECUTAR, 40-60 min. Acá se crea la infra y empezás a pagar.**
@@ -5467,8 +6852,7 @@ module "ui" {
 
 ### 4.1 Setup Task (orquestador local)
 
-**Qué hacés acá**: crear los 5 archivos `tasks/*.yml` + los helpers `lib/*.sh`. Es puro copy-paste;
-no toca AWS todavía. Sin esto, ningún comando `task` del resto de la guía existe.
+**Qué haces aquí**: incorporar infraestructura, lifecycle y sus helpers. ECR se agrega al publicar imágenes (#4.4) y Batch al preparar el smoke (#4.6). Cada paso indica qué crear y qué agregar; copiar estos bloques no ejecuta AWS.
 
 [Task](https://taskfile.dev) es un task runner single-binary (Go, ~10 MB) que orquesta Terraform +
 Docker + Lambda + Batch desde una lista descubrible (`task --list`). Las tasks son **idempotentes**:
@@ -5506,7 +6890,7 @@ tasks/
     ├── wake.sh                 # wake idempotente del cluster
     ├── mlflow_uri.sh           # resolver ALB DNS
     ├── nuke.sh                 # helpers para destroy/nuke
-    └── snapshot.sh             # backup/restore del RDS (codigo en #8.5.a)
+    └── snapshot.sh             # backup/restore del RDS (código en #4.1.7)
 ```
 
 **Por que 5 archivos `tasks/*.yml` (4 AWS + `local`) + helpers en `lib/`**:
@@ -5522,6 +6906,8 @@ tasks/
   declarativo; la logica imperativa, testeable con `bash -n`.
 
 #### 4.1.3 `tasks/infra.yml` — Terraform wrapper + bootstrap
+
+📝 **CREAR/COPIAR `tasks/infra.yml`**. Primero guarda el módulo; después agrega las entradas raíz indicadas al final de esta sección.
 
 ```yaml
 version: "3"
@@ -5555,16 +6941,26 @@ tasks:
           -reconfigure >&2
 
   plan:
-    desc: "terraform plan. Var opcional: TARGET=module.X"
+    desc: "Guardar plan revisable; TARGET opcional para bootstrap"
     deps: [_init]
     cmds:
-      - terraform -chdir={{.TF_DIR}} plan {{if .TARGET}}-target={{.TARGET}}{{end}}
+      - |
+        set -euo pipefail
+        umask 077
+        terraform -chdir={{.TF_DIR}} plan {{if .TARGET}}-target={{.TARGET}}{{end}} -out=reviewed.tfplan
+        printf '%s' '{{.TARGET}}' > {{.TF_DIR}}/reviewed.target
+        terraform -chdir={{.TF_DIR}} show -no-color reviewed.tfplan
 
   apply:
-    desc: "terraform apply -auto-approve. Var opcional: TARGET=module.X (apply parcial por oleadas)"
-    deps: [_init]
+    desc: "Aplicar exclusivamente el plan guardado por infra:plan"
+    preconditions:
+      - sh: test -f {{.TF_DIR}}/reviewed.tfplan
+        msg: "Primero ejecuta infra:plan y revisa su resultado"
+      - sh: test "$(cat {{.TF_DIR}}/reviewed.target)" = '{{.TARGET}}'
+        msg: "TARGET no coincide con el plan revisado"
     cmds:
-      - terraform -chdir={{.TF_DIR}} apply {{if .TARGET}}-target={{.TARGET}}{{end}} -auto-approve
+      - terraform -chdir={{.TF_DIR}} apply reviewed.tfplan
+      - rm -f {{.TF_DIR}}/reviewed.tfplan {{.TF_DIR}}/reviewed.target
 
   verify-clean:
     desc: "Auditar que NO quede nada del proyecto en AWS tras un destroy/nuke. Var: PURGE=true borra los residuos borrables"
@@ -5737,14 +7133,14 @@ tasks:
 
         ════════════════════════════════════════════════════════════════════
          Servicios PROD (ALB: $ALB)
-           UI (dashboard gerencial)   http://$ALB/app/
-           API (Swagger)              http://$ALB/docs
-           MLflow runs                http://$ALB/
-           MLflow Model Registry      http://$ALB/
+           UI (dashboard gerencial)   $ALB/app/
+           API (Swagger)              $ALB/docs
+           MLflow runs                $ALB/
+           MLflow Model Registry      $ALB/
         ────────────────────────────────────────────────────────────────────
          El reporte del campeon se ve en la UI (Reporte por variedad) o como
          artifact del run en MLflow: no hay ruta /reports/ (ADR-006).
-         Todo cuelga del :80 del ALB por paths (a diferencia de local, que usa
+         El acceso externo usa HTTPS :443 y autenticación (a diferencia de local, que usa
          un puerto por servicio). El DNS del ALB cambia si recreas el LB.
         ════════════════════════════════════════════════════════════════════
         EOF
@@ -5753,25 +7149,28 @@ tasks:
     desc: "terraform fmt -check + validate CONTRA el backend remoto (requiere credenciales AWS). Es la de #4.2, antes del primer apply"
     deps: [_init]
     cmds:
-      - terraform -chdir={{.TF_DIR}} fmt -check -recursive
+      - terraform fmt -check -recursive infra
       - terraform -chdir={{.TF_DIR}} validate
 
   validate-offline:
     desc: "fmt -check + validate SIN backend remoto ni credenciales AWS. Es la que corre CI (#6.3)"
     cmds:
-      - terraform -chdir={{.TF_DIR}} fmt -check -recursive
+      - terraform fmt -check -recursive infra
       - terraform -chdir={{.TF_DIR}} init -backend=false -input=false
       - terraform -chdir={{.TF_DIR}} validate
 
   validate-docs:
-    desc: "Valida el HCL PUBLICADO EN LA GUIA (docs/02-produccion-aws.md), no el de infra/. Sin credenciales AWS"
+    desc: "Validar HCL publicado con sus archivos de soporte, exclusivamente en /tmp"
     vars:
-      OUT: '{{.OUT | default "/tmp/infra-from-docs"}}'
+      OUT: '{{.OUT | default "/tmp/mlrf-doc-validation"}}'
     cmds:
-      - python3 scripts/extract_infra_from_docs.py --out {{.OUT}}
-      - terraform -chdir={{.OUT}} fmt -check -recursive
-      - terraform -chdir={{.OUT}}/envs/prod init -backend=false -input=false
-      - terraform -chdir={{.OUT}}/envs/prod validate
+      - python3 scripts/extract_infra_from_docs.py --out {{.OUT}}/infra
+      - mkdir -p {{.OUT}}/scripts
+      - cp scripts/bootstrap_database_roles.py {{.OUT}}/scripts/bootstrap_database_roles.py
+      - cp -R infra/lambdas {{.OUT}}/infra/
+      - terraform -chdir={{.OUT}}/infra fmt -recursive
+      - terraform -chdir={{.OUT}}/infra/envs/prod init -backend=false -input=false
+      - terraform -chdir={{.OUT}}/infra/envs/prod validate
 
   reset-state:
     desc: "ARRANCAR DE CERO: borra el tfstate remoto de envs/prod en S3 (todas las versiones + lock) y el .terraform local. El proximo init/plan/apply genera un state nuevo. NO toca recursos AWS ya creados (Terraform simplemente los 'olvida')."
@@ -5799,16 +7198,22 @@ tasks:
 **Enganchar en el `Taskfile.yml` raiz** — cada namespace que pegas agrega solo su `includes:`
 y las vars que consume. Nada se borra.
 
+➕ **AGREGAR dentro de `includes:` en `Taskfile.yml`**. Si es el primer include, escribe primero `includes:` al nivel raíz; conserva los anteriores.
+
 ```yaml
-includes:                 # bloque nuevo, entre `dotenv:` y `env:`
   infra:
     taskfile: ./tasks/infra.yml
     vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}', TF_DIR: '{{.TF_DIR}}', RDS_ID: '{{.RDS_ID}}' }
+```
 
-vars:                     # junto a las locales (VARIETIES, PROJECT, ...)
+➕ **AGREGAR dentro del `vars:` existente de `Taskfile.yml`**, sin repetir `vars:`:
+
+```yaml
   TF_DIR: '{{.TF_DIR | default "infra/envs/prod"}}'
   RDS_ID: '{{.RDS_ID | default (printf "%s-mlflow" (.PROJECT | default "ml-training"))}}'
 ```
+
+✅ **VALIDAR:** ejecuta `task --list`; debe aparecer el namespace recién agregado junto con los anteriores. Esto comprueba el catálogo, no ejecuta sus operaciones.
 
 `_init` es `internal: true` (no aparece en `task --list`) y se dispara via `deps:` cuando hace falta. `SUFFIX` se resuelve dinamicamente con `aws sts get-caller-identity` — si cambias de cuenta AWS, el backend bucket name cambia con vos.
 
@@ -5832,235 +7237,23 @@ vars:                     # junto a las locales (VARIETIES, PROJECT, ...)
 
 #### 4.1.4 `tasks/ecr.yml` — build + push 4 imagenes
 
-Cuatro imagenes: `trainer` + `mlflow` (training stack) + `api` + `ui`
-(App stack, Capa 4.5). El switch `IMG` resuelve nombre, Dockerfile, contexto y
-tag por imagen. **Ojo con el contexto de build**: `api` usa la **raiz** del repo
-(necesita `src/` para des-picklear modelos), `ui` usa la carpeta `ui-react/`; el
-resto usa la raiz.
-
-```yaml
-version: "3"
-
-vars:
-  TAG_TRAINER: '{{.TAG_TRAINER | default "latest"}}'
-  TAG_MLFLOW:  '{{.TAG_MLFLOW  | default "v3.12.0"}}'
-  TAG_API:     '{{.TAG_API     | default "latest"}}'
-  TAG_UI:      '{{.TAG_UI      | default "latest"}}'
-
-tasks:
-
-  login:
-    desc: "docker login a ECR. Idempotente, token valido 12h"
-    run: once
-    vars:
-      ACCOUNT:
-        sh: aws sts get-caller-identity --query Account --output text
-    cmds:
-      - aws ecr get-login-password --region {{.REGION}}
-        | docker login --username AWS --password-stdin {{.ACCOUNT}}.dkr.ecr.{{.REGION}}.amazonaws.com
-
-  build:
-    desc: "Build + push UNA imagen. Vars: IMG=trainer|mlflow|api|ui (REQ), TAG=<override>"
-    requires:
-      vars:
-        - name: IMG
-          enum: [trainer, mlflow, api, ui]
-    deps: [login]
-    vars:
-      ACCOUNT:
-        sh: aws sts get-caller-identity --query Account --output text
-      REGISTRY: '{{.ACCOUNT}}.dkr.ecr.{{.REGION}}.amazonaws.com'
-      GIT_SHA:
-        sh: git rev-parse --short=12 HEAD 2>/dev/null || echo unknown
-      BUILD_DATE:
-        sh: date -u +%Y-%m-%dT%H:%M:%SZ
-      IMAGE_NAME: '{{if eq .IMG "trainer"}}{{.PROJECT}}{{else}}{{.PROJECT}}-{{.IMG}}{{end}}'
-      DOCKERFILE: '{{if eq .IMG "trainer"}}Dockerfile{{else if eq .IMG "mlflow"}}docker/mlflow/Dockerfile{{else if eq .IMG "ui"}}ui-react/Dockerfile{{else}}{{.IMG}}/Dockerfile{{end}}'
-      CONTEXT: '{{if eq .IMG "ui"}}ui-react{{else}}.{{end}}'
-      # La UI React hornea el sub-path del ALB en el bundle (base de Vite):
-      # sin este build-arg los assets salen apuntando a la raiz y /app/ da 404.
-      EXTRA_BUILD_ARGS: '{{if eq .IMG "ui"}}--build-arg UI_BASE_PATH={{.UI_BASE_PATH | default "/app/"}}{{end}}'
-      RESOLVED_TAG: '{{if eq .IMG "trainer"}}{{.TAG | default .TAG_TRAINER}}{{else if eq .IMG "mlflow"}}{{.TAG | default .TAG_MLFLOW}}{{else if eq .IMG "api"}}{{.TAG | default .TAG_API}}{{else}}{{.TAG | default .TAG_UI}}{{end}}'
-    cmds:
-      - 'echo ">>> Build {{.IMAGE_NAME}}:{{.RESOLVED_TAG}}  (sha-{{.GIT_SHA}})"'
-      - docker build
-        --build-arg GIT_SHA={{.GIT_SHA}}
-        --build-arg VERSION={{.RESOLVED_TAG}}
-        {{.EXTRA_BUILD_ARGS}}
-        --label org.opencontainers.image.created={{.BUILD_DATE}}
-        -t {{.REGISTRY}}/{{.IMAGE_NAME}}:{{.RESOLVED_TAG}}
-        -t {{.REGISTRY}}/{{.IMAGE_NAME}}:sha-{{.GIT_SHA}}
-        -f {{.DOCKERFILE}} {{.CONTEXT}}
-      - |
-        MUT=$(aws ecr describe-repositories --repository-names {{.IMAGE_NAME}} \
-                --region {{.REGION}} --query 'repositories[0].imageTagMutability' --output text)
-        push_tag() {
-          tag="$1"
-          if [ "$MUT" = "IMMUTABLE" ] && \
-             aws ecr describe-images --repository-name {{.IMAGE_NAME}} \
-                 --image-ids imageTag="$tag" --region {{.REGION}} >/dev/null 2>&1; then
-            echo ">>> $tag ya existe en {{.IMAGE_NAME}} (IMMUTABLE) -- skip push"
-          else
-            docker push {{.REGISTRY}}/{{.IMAGE_NAME}}:"$tag"
-          fi
-        }
-        push_tag "{{.RESOLVED_TAG}}"
-        push_tag "sha-{{.GIT_SHA}}"
-
-  build-all:
-    desc: "Build + push de las 4 imagenes (trainer + mlflow + api + ui)"
-    deps: [login]
-    vars:
-      TRAINER_TFVARS_TAG:
-        sh: sed -nE 's/^[[:space:]]*trainer_image_tag[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' infra/envs/prod/terraform.tfvars 2>/dev/null | head -1
-    cmds:
-      - task: build
-        vars: { IMG: trainer, TAG: '{{.TRAINER_TFVARS_TAG}}' }
-      - task: build
-        vars: { IMG: mlflow }
-      - task: build
-        vars: { IMG: api }
-      - task: build
-        vars: { IMG: ui }
-
-  list:
-    desc: "Listar las 4 imagenes con tag default presente en cada repo ECR"
-    silent: true
-    cmds:
-      - |
-        for spec in "{{.PROJECT}}:{{.TAG_TRAINER}}" "{{.PROJECT}}-mlflow:{{.TAG_MLFLOW}}" "{{.PROJECT}}-api:{{.TAG_API}}" "{{.PROJECT}}-ui:{{.TAG_UI}}"; do
-          repo="${spec%:*}"; tag="${spec##*:}"
-          echo "=== $repo ($tag) ==="
-          aws ecr list-images --repository-name "$repo" \
-            --query "imageIds[?imageTag=='$tag']" --output table 2>/dev/null || true
-          echo ""
-        done
-```
-
-Cada imagen se pushea con **dos tags**: el movil (`latest`/`v3.12.0`/`stable`) que CI/CD persigue, y `sha-<git-sha>` que da rollback determinista (`task ecr:build IMG=trainer TAG=sha-<commit-anterior>`).
-
-**Enganchar en el raiz** — solo el include; los tags viven en `ecr.yml`:
-
-```yaml
-includes:
-  ecr:
-    taskfile: ./tasks/ecr.yml
-    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}' }
-```
+Este módulo se incorpora cuando se necesita, en [el paso de ecr](#tasks-ecr-incremental).
+No crees todavía `tasks/ecr.yml` ni agregues su include. Continúa con la preparación.
 
 #### 4.1.5 `tasks/batch.yml` — submit via Lambda dispatcher
 
-```yaml
-version: "3"
-
-vars:
-  DISPATCHER_FN: '{{.DISPATCHER_FN | default (printf "%s-dispatcher" .PROJECT)}}'
-  JOBDEF:        '{{.JOBDEF        | default (printf "%s-trainer" .PROJECT)}}'
-  WAIT:          '{{.WAIT          | default "false"}}'
-  LOG_GROUP:     '{{.LOG_GROUP     | default (printf "/aws/batch/%s" .PROJECT)}}'
-
-tasks:
-
-  train:
-    desc: "Entrena en Batch (background). Vars: VARIETIES=POP[,VENTURA|all] (REQ), TUNING, PARALLEL=N (variedades a la vez), WAIT=true para bloquear"
-    vars:
-      TUNING: '{{.TUNING | default "prod_xl"}}'
-    requires:
-      vars: [VARIETIES]
-    cmds:
-      - |
-        set -e
-        source tasks/lib/batch_wait.sh
-        PAYLOAD=$(build_train_payload "{{.VARIETIES}}" "{{.TUNING}}" "{{.PARALLEL | default 1}}")
-        dispatch_job "{{.JOBDEF}}" "{{.REGION}}" "{{.DISPATCHER_FN}}" "$PAYLOAD" \
-          "train {{.VARIETIES}} tuning={{.TUNING}} parallel={{.PARALLEL | default 1}}" "{{.WAIT}}"
-
-  eda:
-    desc: "EDA exploratorio en Batch (opcional, standalone, on-demand). Vars: VARIETIES=POP[,VENTURA] (REQ), WAIT"
-    requires:
-      vars: [VARIETIES]
-    cmds:
-      - |
-        set -e
-        source tasks/lib/batch_wait.sh
-        PAYLOAD=$(build_eda_payload "{{.VARIETIES}}")
-        dispatch_job "{{.JOBDEF}}" "{{.REGION}}" "{{.DISPATCHER_FN}}" "$PAYLOAD" \
-          "eda {{.VARIETIES}}" "{{.WAIT}}"
-
-  smoke:
-    desc: "Sanity check end-to-end (~1 min). Equivalente a train VARIETIES=POP TUNING=smoke"
-    cmds:
-      - task: train
-        vars: { VARIETIES: POP, TUNING: smoke, WAIT: "true" }
-
-  watch:
-    desc: "Seguir un job hasta SUCCEEDED/FAILED. Vars: JOB_ID (default: ultimo submiteado)"
-    silent: true
-    cmds:
-      - |
-        source tasks/lib/batch_wait.sh
-        JOB_ID=$(batch_need_job "{{.JOB_ID}}") || exit 0
-        follow_job "$JOB_ID" "watch"   # nunca rompe la terminal (exit 0 aun en FAILED)
-
-  logs:
-    desc: "Tail de logs (CloudWatch) de un job. Vars: JOB_ID (default: ultimo), FOLLOW=true para vivo"
-    silent: true
-    cmds:
-      - |
-        source tasks/lib/batch_wait.sh
-        JOB_ID=$(batch_need_job "{{.JOB_ID}}") || exit 0
-        tail_job_logs "$JOB_ID" "{{.LOG_GROUP}}" "{{.FOLLOW | default "false"}}"
-
-  status:
-    desc: "Jobs activos (SUBMITTED/PENDING/RUNNABLE/STARTING/RUNNING) en ambas queues"
-    silent: true
-    cmds:
-      - |
-        source tasks/lib/batch_wait.sh
-        for queue in "{{.QUEUE_SPOT}}" "{{.QUEUE_OD}}"; do
-          echo "=== $queue ==="
-          for s in $BATCH_ACTIVE_STATES; do
-            aws batch list-jobs --job-queue "$queue" --job-status $s \
-              --query 'jobSummaryList[].[jobId,jobName,status,createdAt]' --output table 2>/dev/null || true
-          done
-          echo ""
-        done
-
-  cancel:
-    desc: "Terminar un job. Vars: JOB_ID (default: ultimo submiteado), REASON=<texto>"
-    silent: true
-    cmds:
-      - |
-        source tasks/lib/batch_wait.sh
-        JOB_ID=$(batch_need_job "{{.JOB_ID}}") || exit 0
-        aws batch terminate-job --job-id "$JOB_ID" \
-          --reason "{{.REASON | default "cancelled via task"}}" \
-          && echo ">>> terminate enviado a job=$JOB_ID"
-```
-
-**Enganchar en el raiz** — los nombres de las dos queues los fija `module.batch` (#3.7.3):
-
-```yaml
-includes:
-  batch:
-    taskfile: ./tasks/batch.yml
-    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}', QUEUE_SPOT: '{{.QUEUE_SPOT}}', QUEUE_OD: '{{.QUEUE_OD}}' }
-
-vars:
-  QUEUE_SPOT: '{{.QUEUE_SPOT | default (printf "%s-job-queue-spot" (.PROJECT | default "ml-training"))}}'
-  QUEUE_OD:   '{{.QUEUE_OD   | default (printf "%s-job-queue-ondemand" (.PROJECT | default "ml-training"))}}'
-```
-
-Una sola via de submit (el Lambda dispatcher) — valida que la variety exista en `data/training/DB-HISTORICA.xlsx` antes de encolar y maneja hydrate desde S3. El path raw con `aws batch submit-job` queda disponible si alguna vez lo necesitas.
+Este módulo se incorpora cuando se necesita, en [el paso de batch](#tasks-batch-incremental).
+No crees todavía `tasks/batch.yml` ni agregues su include. Continúa con la preparación.
 
 #### 4.1.6 `tasks/ops.yml` — lifecycle cluster + MLflow registry (Dia 2)
+
+📝 **CREAR/COPIAR `tasks/ops.yml`**. Primero guarda el módulo; después agrega las entradas raíz indicadas al final de esta sección.
 
 ```yaml
 version: "3"
 
 vars:
   SCHEDULER_FN: '{{.SCHEDULER_FN | default (printf "%s-scheduler" .PROJECT)}}'
-  MAX_MAPE:     '{{.MAX_MAPE     | default "20"}}'
   SNAPSHOT_KEEP: '{{.SNAPSHOT_KEEP | default "6"}}'
   # Reusa un backup mas nuevo que N minutos en vez de tomar otro (#8.5).
   BACKUP_MAX_AGE_MIN: '{{.BACKUP_MAX_AGE_MIN | default "0"}}'
@@ -6177,126 +7370,54 @@ tasks:
         echo "OK secrets purgados; apply puede re-crearlos."
 
   up:
-    desc: "Encender stack (idempotente: recrea ALB+NAT si down los libero, invoca scheduler.start y espera RDS+ALB healthy)"
-    silent: true
+    desc: "Arrancar mediante scheduler; verificar resultado y admisión"
     cmds:
       - |
-        set -e
-        if ! aws elbv2 describe-load-balancers --names {{.PROJECT}}-alb >/dev/null 2>&1; then
-          echo ">>> ALB no existe (stack hibernado) -> terraform apply completo (~3-5 min)..."
-          terraform -chdir={{.TF_DIR}} apply -auto-approve
-          unset MLFLOW_ALB_DNS
-        fi
+        set -euo pipefail
         source tasks/lib/wake.sh
         PROJECT={{.PROJECT}} TF_DIR={{.TF_DIR}} SCHEDULER_FN={{.SCHEDULER_FN}} wake_cluster
-      # El ALB recreado tiene otro DNS: republicar la var que consume el CI.
-      - task: publish-alb-var
 
   down:
-    desc: "Apagar stack + liberar ALB y NAT (aborta si Batch RUNNING). Vars: COOLDOWN=N, RELEASE_NET=false (mantiene red, wake instantaneo)"
-    vars:
-      COOLDOWN:    '{{.COOLDOWN | default "0"}}'
-      RELEASE_NET: '{{.RELEASE_NET | default "true"}}'
+    desc: "Cerrar admisión, drenar Batch/ECS y detener RDS conservando la red"
     cmds:
-      - 'echo ">>> Pre-check Batch jobs activos"'
-      - task: _batch-jobs
-        vars: { ABORT_IF_RUNNING: "true" }
-      - |
-        if [ "{{.COOLDOWN}}" -gt 0 ]; then
-          echo ">>> Cool-down {{.COOLDOWN}}s antes de apagar..."
-          sleep {{.COOLDOWN}}
-        fi
-      - 'echo ">>> Invocando scheduler.stop..."'
-      - |
-        if aws lambda get-function --function-name {{.SCHEDULER_FN}} >/dev/null 2>&1; then
-          aws lambda invoke --function-name {{.SCHEDULER_FN}} \
-            --payload '{"action":"stop"}' \
-            --cli-binary-format raw-in-base64-out \
-            /tmp/scheduler-stop.json
-          cat /tmp/scheduler-stop.json && echo ""
-        else
-          echo "  Lambda {{.SCHEDULER_FN}} no existe -> skip (probablemente ya destruido)"
-        fi
-      - |
-        if [ "{{.RELEASE_NET}}" != "true" ]; then
-          echo ">>> RELEASE_NET=false -> ALB + NAT quedan encendidos (~\$1.8/dia idle)"
-          exit 0
-        fi
-        set -e
-        echo ">>> Liberando ALB + dependientes (el DNS cambiara al recrearlo)..."
-        terraform -chdir={{.TF_DIR}} destroy -target=module.mlflow.aws_lb.main -auto-approve
-        echo ">>> Liberando NAT gateway + EIP (enable_nat=false)..."
-        terraform -chdir={{.TF_DIR}} apply -target=module.network -var enable_nat=false -auto-approve
-        echo "OK stack hibernado (piso ~\$4/mes: S3 + ECR + snapshots). Volver: task wake"
-        echo "AVISO: hibernacion >7 dias -> RDS auto-arranca (keepstop hibernado); usar teardown para idle largo"
+      - PROJECT={{.PROJECT}} SCHEDULER_FN={{.SCHEDULER_FN}} python -m scripts.invoke_scheduler stop
 
   teardown:
-    desc: "Backup + destroy de modulos volatiles. Preserva storage + network"
-    prompt: "Se tomara un backup del RDS y se destruiran los modulos volatiles. Storage (S3+ECR) y network (VPC) quedan. Continuar?"
+    desc: "Pausa con backup: mantenimiento + drain + snapshot + RDS detenido; conserva recursos"
     cmds:
-      - task: down
-        vars: { RELEASE_NET: "false" }
-      - 'echo ">>> [1/4] Backup del RDS ANTES de destruir (obligatorio)..."'
       - |
         set -euo pipefail
+        export PROJECT={{.PROJECT}}
+        export ADMISSION_TABLE=$(terraform -chdir={{.TF_DIR}} output -raw admission_table_name)
+        python -m scripts.admission_admin maintenance-on
+        python -m scripts.invoke_scheduler stop
         source tasks/lib/snapshot.sh
-        if ensure_backup "{{.RDS_ID}}" "backup" "{{.BACKUP_MAX_AGE_MIN}}" >/dev/null; then
-          echo "OK backup verificado. El destroy ya no puede perder datos."
-        else
-          echo "AVISO el RDS no existe -> nada que respaldar; se sigue con el destroy."
-        fi
-      - 'echo ">>> [2/4] Destroy de modulos volatiles (orden reverso de apply)..."'
-      - |
-        set -euo pipefail
-        source tasks/lib/nuke.sh
-        lift_rds_protection "{{.RDS_ID}}"
-        for mod in {{.VOLATILE_MODULES}}; do
-          echo ">>> terraform destroy -target=$mod"
-          terraform -chdir={{.TF_DIR}} destroy -target=$mod -auto-approve \
-            -var "rds_skip_final_snapshot=true" || {
-            echo "FAIL destroy de $mod fallo. Revisar manualmente."
-            echo "     Tus datos ESTAN a salvo: el backup del paso 1 ya existe."
-            exit 1
-          }
-        done
-      - 'echo ">>> [3/4] Liberando NAT gateway (enable_nat=false)..."'
-      - terraform -chdir={{.TF_DIR}} apply -target=module.network -var enable_nat=false -auto-approve
-      - 'echo ">>> [4/4] Verificando el backup + poda (retencion {{.SNAPSHOT_KEEP}})..."'
-      - |
-        set -euo pipefail
-        source tasks/lib/snapshot.sh
-        assert_backup_exists "{{.RDS_ID}}"
-        prune_snapshots "{{.RDS_ID}}" "{{.SNAPSHOT_KEEP}}"
-      - 'echo "OK teardown completo (NAT liberado). Para volver: task rebuild"'
-      - 'echo "     MLflow registry + forecasts viven en el backup; rebuild los restaura."'
-      - 'echo "     Los artifacts (modelos, reports) siguen intactos en S3."'
+        backup_now "{{.RDS_ID}}" "pause"
+        python -m scripts.invoke_scheduler stop
 
   apply-restore:
-    desc: "terraform apply completo restaurando el RDS del ultimo backup si existe. Vars: SNAPSHOT=<id>|none"
-    vars:
-      SNAPSHOT: '{{.SNAPSHOT | default ""}}'
+    desc: "Preparar plan de recuperación de RDS ausente; requiere snapshot explícito"
+    requires:
+      vars: [SNAPSHOT]
     cmds:
       - |
         set -euo pipefail
         source tasks/lib/snapshot.sh
         SNAP=$(resolve_restore_snapshot "{{.RDS_ID}}" "{{.SNAPSHOT}}")
-        if [ -n "$SNAP" ]; then
-          echo ">>> Restaurando RDS desde $SNAP (~5-10 min extra)..."
-          terraform -chdir={{.TF_DIR}} apply -auto-approve \
-            -var "rds_snapshot_identifier=$SNAP"
-        else
-          terraform -chdir={{.TF_DIR}} apply -auto-approve
-        fi
+        test -n "$SNAP"
+        umask 077
+        jq -n --arg snapshot "$SNAP" '{rds_snapshot_identifier: $snapshot, database_bootstrap_complete: false}' > {{.TF_DIR}}/restore.auto.tfvars.json
+      - task: :infra:plan
 
   rebuild:
-    desc: "Re-apply de modulos volatiles + up. RESTAURA el RDS desde el ultimo backup (SNAPSHOT=<id> para fijar uno, SNAPSHOT=none para empezar vacio)"
-    vars:
-      SNAPSHOT: '{{.SNAPSHOT | default ""}}'
+    desc: "Volver de la pausa con backup: salir de mantenimiento y verificar arranque"
     cmds:
-      - 'echo ">>> Apply completo (modulos volatiles se re-crean, resto no-op)..."'
-      - task: apply-restore
-        vars: { SNAPSHOT: '{{.SNAPSHOT}}' }
-      - task: up
+      - |
+        set -euo pipefail
+        export PROJECT={{.PROJECT}}
+        export ADMISSION_TABLE=$(terraform -chdir={{.TF_DIR}} output -raw admission_table_name)
+        python -m scripts.admission_admin maintenance-off
+        python -m scripts.invoke_scheduler start
 
   publish-alb-var:
     desc: "Republica vars.MLFLOW_ALB_DNS con el ALB actual (el DNS cambia en cada rebuild)"
@@ -6345,49 +7466,57 @@ tasks:
         assert_backup_exists "{{.RDS_ID}}"
 
   registry-list:
-    desc: "Listar versiones de un modelo. Var: MODEL_NAME=rnd-forest-POP (REQ)"
+    desc: "Listar versiones con la identidad reader de #4.5.2.b"
     requires:
       vars: [MODEL_NAME]
     cmds:
       - |
-        set -e
-        source tasks/lib/mlflow_uri.sh
-        URI=$(mlflow_uri {{.TF_DIR}})
-        curl -s "$URI/api/2.0/mlflow/registered-models/get?name={{.MODEL_NAME}}" \
-          | jq '.registered_model.latest_versions[] | {version, current_stage, run_id, creation_timestamp}'
+        MODEL_NAME='{{.MODEL_NAME}}' python - <<'PY_REGISTRY'
+        import os, mlflow
+        for version in mlflow.MlflowClient().search_model_versions("name='"+os.environ['MODEL_NAME']+"'"):
+            print(version.version, version.run_id, version.status)
+        PY_REGISTRY
 
   promote:
-    desc: "Promover a Production con gate MAPE + A/B. Vars: MODEL_NAME (REQ), VERSION=N (REQ), MAX_MAPE=20"
+    desc: "Revalidar la versión protegida y mover @champion; requiere identidad promoter"
     requires:
       vars: [MODEL_NAME, VERSION]
     cmds:
-      - python scripts/promote_model.py {{.MODEL_NAME}} {{.VERSION}} --max-mape {{.MAX_MAPE}}
+      - python -m scripts.promote_model {{.MODEL_NAME}} {{.VERSION}}
 ```
 
-**Enganchar en el raiz** — reusa `TF_DIR`/`RDS_ID` (#4.1.3) y `QUEUE_*` (#4.1.5), y suma
+**Enganchar en el raíz** — reutiliza `TF_DIR`/`RDS_ID` (#4.1.3), define `QUEUE_*` para el drenaje y suma
 `BACKUP_MAX_AGE_MIN`. El include solo pasa las vars que lista, por eso el default se declara
 en los dos lados: si cambias uno, cambia el otro.
 
+➕ **AGREGAR dentro de `includes:` en `Taskfile.yml`**. Si es el primer include, escribe primero `includes:` al nivel raíz; conserva los anteriores.
+
 ```yaml
-includes:
   ops:
     taskfile: ./tasks/ops.yml
     vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}', QUEUE_SPOT: '{{.QUEUE_SPOT}}', QUEUE_OD: '{{.QUEUE_OD}}',
             TF_DIR: '{{.TF_DIR}}', RDS_ID: '{{.RDS_ID}}', BACKUP_MAX_AGE_MIN: '{{.BACKUP_MAX_AGE_MIN}}' }
+```
 
-vars:
+➕ **AGREGAR dentro del `vars:` existente de `Taskfile.yml`**, sin repetir `vars:`:
+
+```yaml
+  QUEUE_SPOT: '{{.QUEUE_SPOT | default (printf "%s-job-queue-spot" (.PROJECT | default "ml-training"))}}'
+  QUEUE_OD:   '{{.QUEUE_OD   | default (printf "%s-job-queue-ondemand" (.PROJECT | default "ml-training"))}}'
   BACKUP_MAX_AGE_MIN: '{{.BACKUP_MAX_AGE_MIN | default "0"}}'
 ```
 
+✅ **VALIDAR:** ejecuta `task --list`; debe aparecer el namespace recién agregado junto con los anteriores. Esto comprueba el catálogo, no ejecuta sus operaciones.
+
 **Decisiones clave** (resumidas — el codigo es la fuente):
 
-- `ops:up` es **idempotente**: pre-check `/health` y solo invoca `scheduler.start` si esta DOWN. Lo usan tanto el operador manual como el flujo CI auto-train (el `wake.sh` escribe el estado previo a `/tmp/wake-status` para que el workflow decida si tiene que apagar al final).
+- `ops:up` invoca el scheduler y verifica su respuesta; el scheduler espera estabilidad ECS antes de abrir admisión. CI no reclama la propiedad de servicios compartidos ni los apaga al terminar.
 - `ops:down` con `COOLDOWN=N` (default 0) cubre el "down ahora" manual y el "espera N seg y apaga" del CI post-train con una sola task.
-- `ops:teardown` preserva `module.network` (VPC/subnets/SGs) y `module.storage`, pero **libera el NAT** vía `terraform apply -target=module.network -var enable_nat=false` (el NAT cuesta ~$33/mes idle; el resto de network no cuesta encendido). `task rebuild`/`deploy` lo recrean (default `enable_nat=true`). Resultado: hibernado ~$1/mes (storage + backups del RDS), sin tener que destruir toda la red.
+- `ops:teardown` cierra admisión, drena trabajos, toma backup y detiene RDS. Conserva red, logs, secretos y tablas de coordinación; no libera NAT ni promete costo mínimo.
 - `ops:promote` delega en `scripts/promote_model.py` (Python con
   `MlflowClient`) — valida calidad absoluta y comparación contra
   `@champion`, luego usa `set_registered_model_alias`. En producción se invoca
-  desde el workflow protegido, no directamente desde una laptop.
+  desde la terminal autorizada con identidad promoter y evidencia de revisión (#7).
 
 #### 4.1.7 Helpers `tasks/lib/*.sh`
 
@@ -6424,36 +7553,13 @@ batch_need_job() {
 }
 
 assert_jobdef_image() {
-  local jobdef="$1" region="${2:-us-east-1}"
-  local image repo tag
-  image=$(aws batch describe-job-definitions --job-definition-name "$jobdef" \
-            --status ACTIVE --region "$region" \
-            --query 'reverse(sort_by(jobDefinitions,&revision))[0].containerProperties.image' \
-            --output text 2>/dev/null)
-  if [ -z "$image" ] || [ "$image" = "None" ]; then
-    echo "  preflight: job-def '$jobdef' sin imagen resoluble -- skip check" >&2
-    return 0
-  fi
-  repo="${image##*/}"; repo="${repo%%:*}"   # <registry>/<repo>:<tag> -> <repo>
-  tag="${image##*:}"
-  if aws ecr describe-images --repository-name "$repo" \
-       --image-ids imageTag="$tag" --region "$region" >/dev/null 2>&1; then
-    return 0
-  fi
-  cat >&2 <<EOF
-ERROR la job-def '$jobdef' apunta a una imagen que NO existe en ECR:
-        $image
-      Construi + pushea esa tag ANTES de submitear:
-        task ecr:build IMG=trainer TAG=$tag
-      (o ajusta trainer_image_tag en infra/envs/prod/terraform.tfvars
-       y corre  task infra:apply TARGET=module.batch)
-EOF
-  return 1
+  # La Lambda valida ARN exacto, estado ACTIVE y digest; no seleccionar latest aquí.
+  return 0
 }
 
 build_train_payload() {
-  jq -nc --arg v "$1" --arg t "$2" --argjson p "${3:-1}" \
-    '{varieties: $v, tuning: $t, parallel: $p}'
+  jq -nc --arg v "$1" --arg t "$2" --argjson p "${3:-1}" --arg token "${RETRAIN_TOKEN:-}" \
+    '{varieties: $v, tuning: $t, parallel: $p, retrain_token: $token}'
 }
 
 build_eda_payload() {
@@ -6463,16 +7569,24 @@ build_eda_payload() {
 dispatch_job() {
   local jobdef="$1" region="$2" fn="$3" payload="$4" label="$5" wait="${6:-true}"
   assert_jobdef_image "$jobdef" "$region"
-  aws lambda invoke \
-    --function-name "$fn" \
-    --cli-binary-format raw-in-base64-out \
-    --payload "$payload" \
-    /tmp/dispatcher-out.json \
-    --query 'StatusCode' --output text
-  cat /tmp/dispatcher-out.json
-  local job_id
-  job_id=$(jq -r '.body.jobId // (.body|fromjson|.jobId)' /tmp/dispatcher-out.json 2>/dev/null \
-           || jq -r '.jobId' /tmp/dispatcher-out.json)
+  local response metadata job_id
+  response=$(mktemp) || return 1
+  if ! metadata=$(AWS_MAX_ATTEMPTS=1 aws lambda invoke \
+      --function-name "$fn" --cli-binary-format raw-in-base64-out \
+      --payload "$payload" "$response"); then
+    rm -f "$response"
+    echo "ERROR: invocación incierta; reconciliar, no asumir éxito" >&2
+    return 1
+  fi
+  if ! jq -e '.StatusCode == 200 and (.FunctionError == null)' <<<"$metadata" >/dev/null \
+      || ! jq -e '.statusCode == 200 and (.body.jobId | type == "string" and length > 0)' "$response" >/dev/null; then
+    cat "$response" >&2
+    rm -f "$response"
+    return 1
+  fi
+  job_id=$(jq -r '.body.jobId' "$response")
+  cat "$response"
+  rm -f "$response"
   echo ">>> Submitted  $label  job=$job_id"
   batch_record_job "$job_id"
   if [ "$wait" != "true" ]; then
@@ -6493,9 +7607,10 @@ EOF
 
 wait_job() {
   local job_id="$1" label="$2"
-  while :; do
+  local deadline=$((SECONDS + ${BATCH_WAIT_TIMEOUT_SECONDS:-28800}))
+  while (( SECONDS < deadline )); do
     local status
-    status=$(aws batch describe-jobs --jobs "$job_id" --query 'jobs[0].status' --output text 2>/dev/null)
+    status=$(aws batch describe-jobs --jobs "$job_id" --query 'jobs[0].status' --output text) || return 1
     case "$status" in
       None|"")
         echo "  job '$job_id' no encontrado (id invalido o ya purgado por Batch)"
@@ -6514,11 +7629,12 @@ wait_job() {
       *) sleep 30 ;;
     esac
   done
+  echo "Timeout: el job sigue en AWS; consultar su estado, no reenviar" >&2
+  return 1
 }
 
 follow_job() {
-  wait_job "$1" "$2" || true
-  return 0
+  wait_job "$1" "$2"
 }
 
 tail_job_logs() {
@@ -6542,83 +7658,72 @@ tail_job_logs() {
 **`tasks/lib/mlflow_uri.sh`** — resolver el ALB:
 
 ```bash
+#!/usr/bin/env bash
 mlflow_uri() {
-  local tf_dir="${1:-infra/envs/prod}"
-  if [ -n "${MLFLOW_ALB_DNS:-}" ]; then
-    echo "http://$MLFLOW_ALB_DNS"
-    return 0
+  local uri="${MLFLOW_TRACKING_URI:-}"
+  if [ -z "$uri" ]; then
+    uri=$(terraform -chdir="${1:-infra/envs/prod}" output -raw tracking_uri) || return 1
   fi
-  local alb
-  alb=$(terraform -chdir="$tf_dir" output -raw alb_dns 2>/dev/null)
-  if [ -z "$alb" ]; then
-    echo "ERROR no se pudo leer alb_dns (ni env MLFLOW_ALB_DNS ni terraform output)" >&2
-    return 1
-  fi
-  echo "http://$alb"
+  case "$uri" in
+    https://*) printf '%s\n' "${uri%/}" ;;
+    *) echo "ERROR: falta tracking_uri HTTPS con certificado válido" >&2; return 1 ;;
+  esac
 }
 ```
 
-Prioridad `MLFLOW_ALB_DNS` antes de `terraform output`: GitHub Actions inyecta la var desde `vars.MLFLOW_ALB_DNS` sin necesidad de correr `terraform init` (ahorra ~30 s y un permiso IAM al state). En local, el fallback funciona sin tocar nada.
+`MLFLOW_TRACKING_URI` contiene la URL HTTPS del dominio validado. Si no está definida, se lee `tracking_uri` del state; un error detiene la tarea.
+
+📝 **CREAR/COPIAR `scripts/invoke_scheduler.py` antes del helper de arranque:**
+
+```python
+"""Invoke scheduler and verify both Lambda and application status."""
+
+import argparse
+import json
+import os
+
+import boto3
+from botocore.config import Config
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["start", "stop"])
+    args = parser.parse_args()
+    result = boto3.client(
+        "lambda",
+        config=Config(read_timeout=910, connect_timeout=10, retries={"total_max_attempts": 1}),
+    ).invoke(
+        FunctionName=os.environ.get("SCHEDULER_FN")
+        or f"{os.environ.get('PROJECT', 'ml-training')}-scheduler",
+        Payload=json.dumps({"action": args.action}).encode(),
+    )
+    payload = json.load(result["Payload"])
+    if (
+        result.get("FunctionError")
+        or result.get("StatusCode") != 200
+        or payload.get("statusCode") != 200
+    ):
+        raise RuntimeError(f"Scheduler no completó {args.action}")
+    print("OK", args.action)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+El resultado exitoso exige respuesta de Lambda y de la aplicación. Un timeout es un resultado
+incierto: consulta los logs y el control de admisión antes de repetir; no equivale a éxito.
 
 **`tasks/lib/wake.sh`** — wake idempotente del cluster (47 lineas; extraido entero del YAML viejo para que el `ops:up` quede declarativo):
 
 ```bash
-source tasks/lib/mlflow_uri.sh
-
+#!/usr/bin/env bash
 wake_cluster() {
-  local project="${PROJECT:?PROJECT requerido}"
-  local tf_dir="${TF_DIR:-infra/envs/prod}"
-  local scheduler_fn="${SCHEDULER_FN:-${project}-scheduler}"
   local status_file="${STATUS_FILE:-/tmp/wake-status}"
-
-  local uri
-  uri=$(mlflow_uri "$tf_dir") || return 1
-  local alb="${uri#http://}"
-
-  echo ">>> Pre-check MLflow en $uri/health"
-  if curl -fs -o /dev/null --max-time 5 "$uri/health"; then
-    echo "WAS_UP=true (skip wake)"
-    echo "true" > "$status_file"
-    return 0
-  fi
-  echo "WAS_UP=false. Invocando $scheduler_fn (action=start)..."
-  echo "false" > "$status_file"
-  aws lambda invoke \
-    --function-name "$scheduler_fn" \
-    --invocation-type Event \
-    --cli-binary-format raw-in-base64-out \
-    --payload '{"action":"start"}' \
-    /tmp/wake-start.out >/dev/null
-  echo "    scheduler.start invocado (async, 202). Esperando readiness..."
-
-  echo ">>> Esperando RDS available (24x30s = 12 min max)..."
-  local status=""
-  for _ in $(seq 1 24); do
-    status=$(aws rds describe-db-instances \
-               --db-instance-identifier "${project}-mlflow" \
-               --query 'DBInstances[0].DBInstanceStatus' --output text 2>/dev/null || echo "missing")
-    echo "  $(date +%H:%M:%S)  RDS=$status"
-    [ "$status" = "available" ] && break
-    sleep 30
-  done
-  if [ "$status" != "available" ]; then
-    echo "::error::RDS no available tras 12 min (estado=$status)"
-    return 1
-  fi
-
-  echo ">>> Esperando MLflow ALB 200 (30x10s = 5 min max)..."
-  local code="000"
-  for _ in $(seq 1 30); do
-    code=$(curl -fs -o /dev/null -w "%{http_code}" --max-time 5 "$uri/health" || echo "000")
-    echo "  $(date +%H:%M:%S)  GET /health -> $code"
-    [ "$code" = "200" ] && break
-    sleep 10
-  done
-  if [ "$code" != "200" ]; then
-    echo "::error::MLflow no respondio 200 tras 5 min (code=$code)"
-    return 1
-  fi
-  echo "OK wake completo. MLflow UP en $uri"
+  # No reclamar propiedad del ciclo de vida: CI no apagará servicios compartidos.
+  printf '%s\n' true > "$status_file"
+  python -m scripts.invoke_scheduler start || return 1
 }
 ```
 
@@ -6726,276 +7831,161 @@ delete_oidc() {
 }
 ```
 
-**`tasks/lib/snapshot.sh`** — backup/restore del RDS. Lo sourcean `ops:teardown`,
-`ops:apply-restore`, las tres tasks de backup y el `destroy` raiz: pegalo antes de correr
-cualquiera. Codigo en #8.5 (a).
+📝 **CREAR/COPIAR `scripts/rds_backup.py`:** solo `DBInstanceNotFound` significa
+base ausente. Permisos insuficientes, timeout y errores del SDK detienen la operación.
+
+```python
+"""RDS backup/restore resolution: AWS errors never mean an absent database."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import uuid
+from datetime import UTC, datetime
+
+from botocore.exceptions import ClientError
+
+
+def database(client, identifier):
+    try:
+        return client.describe_db_instances(DBInstanceIdentifier=identifier)["DBInstances"][0]
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "DBInstanceNotFound":
+            return None
+        raise
+
+
+def snapshots(client, identifier):
+    rows = []
+    for page in client.get_paginator("describe_db_snapshots").paginate(
+        DBInstanceIdentifier=identifier, SnapshotType="manual"
+    ):
+        rows.extend(s for s in page["DBSnapshots"] if s["Status"] == "available")
+    return sorted(rows, key=lambda row: row["SnapshotCreateTime"], reverse=True)
+
+
+def ensure_backup(client, identifier, label="backup", max_age=0):
+    db = database(client, identifier)
+    if db is None:
+        raise RuntimeError("La base no existe; no se puede crear un backup")
+    existing = snapshots(client, identifier)
+    if existing and max_age > 0:
+        age = (datetime.now(UTC) - existing[0]["SnapshotCreateTime"]).total_seconds() / 60
+        if 0 <= age <= max_age:
+            return existing[0]["DBSnapshotIdentifier"]
+    if db["DBInstanceStatus"] == "stopped":
+        client.start_db_instance(DBInstanceIdentifier=identifier)
+    client.get_waiter("db_instance_available").wait(DBInstanceIdentifier=identifier)
+    name = f"{identifier}-{label}-{datetime.now(UTC):%Y%m%d%H%M%S}-{uuid.uuid4().hex[:8]}"
+    client.create_db_snapshot(DBInstanceIdentifier=identifier, DBSnapshotIdentifier=name)
+    client.get_waiter("db_snapshot_available").wait(DBSnapshotIdentifier=name)
+    snapshot = client.describe_db_snapshots(DBSnapshotIdentifier=name)["DBSnapshots"][0]
+    if snapshot["Status"] != "available" or snapshot["DBInstanceIdentifier"] != identifier:
+        raise RuntimeError("Snapshot no disponible o de otra instancia")
+    return name
+
+
+def resolve_restore(client, identifier, preference=""):
+    if database(client, identifier) is not None:
+        return ""
+    if preference == "none":
+        return ""  # Explicit initial bootstrap; never inferred from an AWS failure.
+    if preference:
+        snapshot = client.describe_db_snapshots(DBSnapshotIdentifier=preference)["DBSnapshots"][0]
+        if snapshot["Status"] != "available" or snapshot["DBInstanceIdentifier"] != identifier:
+            raise ValueError("Snapshot no disponible o de otra instancia")
+        return preference
+    available = snapshots(client, identifier)
+    if not available:
+        raise RuntimeError(
+            "No hay backup recuperable; primer inicio requiere SNAPSHOT=none explícito"
+        )
+    return available[0]["DBSnapshotIdentifier"]
+
+
+def main():
+    import boto3
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "action", choices=["ensure", "resolve", "assert", "latest", "list", "prune"]
+    )
+    parser.add_argument("identifier")
+    parser.add_argument("--label", default="backup")
+    parser.add_argument("--max-age", type=int, default=0)
+    parser.add_argument("--snapshot", default="")
+    parser.add_argument("--keep", type=int, default=6)
+    args = parser.parse_args()
+    client = boto3.client("rds")
+    if args.action == "ensure":
+        print(ensure_backup(client, args.identifier, args.label, args.max_age))
+    elif args.action == "resolve":
+        print(resolve_restore(client, args.identifier, args.snapshot))
+    else:
+        available = snapshots(client, args.identifier)
+        if args.action in {"assert", "latest"}:
+            if not available:
+                raise RuntimeError("No hay snapshots disponibles")
+            print(available[0]["DBSnapshotIdentifier"])
+        elif args.action == "list":
+            for snapshot in available:
+                print(snapshot["DBSnapshotIdentifier"], snapshot["SnapshotCreateTime"].isoformat())
+        else:
+            if args.keep < 1:
+                raise ValueError("Retener al menos un snapshot")
+            for snapshot in available[args.keep :]:
+                client.delete_db_snapshot(DBSnapshotIdentifier=snapshot["DBSnapshotIdentifier"])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print(f"ERROR backup/restore: {type(exc).__name__}: {exc}", file=sys.stderr)
+        sys.exit(1)
+```
+
+📝 **CREAR/COPIAR `tasks/lib/snapshot.sh` — antes de usar las tareas de backup o restore:**
+
+```bash
+#!/usr/bin/env bash
+# Sourced from repository root. Propagate every unexpected SDK error.
+latest_snapshot() { python -m scripts.rds_backup latest "$1"; }
+list_snapshots() { python -m scripts.rds_backup list "$1"; }
+backup_now() { python -m scripts.rds_backup ensure "$1" --label "${2:-backup}"; }
+ensure_backup() { python -m scripts.rds_backup ensure "$1" --label "${2:-backup}" --max-age "${3:-0}"; }
+assert_backup_exists() { python -m scripts.rds_backup assert "$1"; }
+resolve_restore_snapshot() { python -m scripts.rds_backup resolve "$1" --snapshot "${2:-}"; }
+prune_snapshots() { python -m scripts.rds_backup prune "$1" --keep "${2:-6}"; }
+```
+
+✅ **VALIDAR — terminal local:**
+
+```bash
+bash -n tasks/lib/batch_wait.sh tasks/lib/wake.sh tasks/lib/mlflow_uri.sh tasks/lib/nuke.sh tasks/lib/snapshot.sh
+```
+
+Resultado: sin errores de sintaxis. Esto no crea backups ni acredita que un restore funcione;
+el ensayo con datos se realiza en la Parte 8.
 
 #### 4.1.8 Root `Taskfile.yml` — atajos high-level
 
-Los `includes:` y sus vars ya se agregaron en #4.1.3-#4.1.6 (y `local:` en
-[`01-local.md` #4.6.2](01-local.md)). Falta la ultima capa: los **atajos de runbook** que
-encadenan namespaces, `data:upload` (#4.1.8.2) y el menu `default` (#4.1.8.1).
-
-**Nada del Tramo I se borra.** Los dos atajos que chocarian con una clave local van
-namespaced (**`prod:status`**, **`prod:urls`**): el `status` de docker compose y el de
-Terraform son distintos y se usan el mismo dia. La unica clave que cambia es `default`.
-
-> **SUFFIX lazy** — Task evalua las vars `sh:` del `vars:` raiz en **cada** invocacion,
-> incluso `task --list`. Poner ahi el sufijo de Account ID exigiria credenciales AWS para
-> listar tasks, asi que se computa por-tarea, dentro de `destroy` y `nuke`.
-
-Vars que agrega esta capa — el inventario que vacia `destroy`, en un solo lugar:
-
-```yaml
-vars:
-  S3_BUCKETS: "data artifacts"
-  ECR_REPOS: '{{.PROJECT}} {{.PROJECT}}-mlflow {{.PROJECT}}-api {{.PROJECT}}-ui'
-```
-
-Y las tasks, al final del bloque `tasks:`:
-
-```yaml
-  # ── AWS · atajos high-level (encadenan infra:/ecr:/batch:/ops:) ───────────
-
-  deploy:
-    desc: "AWS: stand-up completo (storage -> 4 imagenes -> resto) + imprime URLs. Var: SNAPSHOT=<id>|none"
-    vars:
-      SNAPSHOT: '{{.SNAPSHOT | default ""}}'
-    cmds:
-      - task: ops:state-drift
-      - 'echo ">>> Oleada A: apply module.storage (S3 + ECR)..."'
-      - task: infra:apply
-        vars: { TARGET: module.storage }
-      - 'echo ">>> Oleada B: build + push 4 imagenes..."'
-      - task: ecr:build-all
-      - 'echo ">>> Oleada C: apply resto (network, mlflow, batch, ...)..."'
-      - task: ops:apply-restore
-        vars: { SNAPSHOT: '{{.SNAPSHOT}}' }
-      - task: ops:publish-alb-var
-      - 'echo ""'
-      - 'echo "Deploy completo. URLs publicas:"'
-      - task: infra:urls
-
-  smoke:
-    desc: "AWS: deploy + smoke test (POP, tuning=smoke, ~1 min)"
-    cmds:
-      - task: deploy
-      - task: batch:smoke
-
-  wake:
-    desc: "AWS: encender stack (idempotente)"
-    cmds:
-      - task: ops:up
-
-  sleep:
-    desc: "AWS: apagar stack (pausa corta 1-2 noches; para idle largo usar teardown)"
-    cmds:
-      - task: ops:down
-
-  prod:status:
-    desc: "AWS: outputs de Terraform + estado del cluster + URLs publicas"
-    cmds:
-      - 'echo "=== Terraform outputs ==="'
-      - task: infra:output
-      - 'echo ""'
-      - 'echo "=== Cluster ==="'
-      - task: ops:status
-      - task: infra:urls
-
-  prod:urls:
-    desc: "AWS: imprime las URLs publicas de produccion (derivadas del ALB)"
-    cmds:
-      - task: infra:urls
-
-  backups:
-    desc: "AWS: lista los backups del RDS que pueden consumir deploy/rebuild"
-    cmds:
-      - task: ops:backups
-
-  teardown:
-    desc: "AWS: backup + destroy volatiles (preserva storage + network). EL ciclo semanal"
-    cmds:
-      - task: ops:teardown
-
-  rebuild:
-    desc: "AWS: re-apply tras teardown + restaura el RDS del backup + up"
-    cmds:
-      - task: ops:rebuild
-
-  destroy:
-    desc: "AWS DESTRUCTIVO: backup del RDS, drena Batch, vacia S3/ECR, terraform destroy total"
-    prompt: "Destruira envs/prod (S3 + ECR + RDS + ...). Los artifacts de S3 NO se recuperan. Continuar?"
-    vars:
-      SUFFIX:
-        sh: bash scripts/aws-suffix.sh
-    cmds:
-      - task: ops:down
-      - 'echo ">>> Backup del RDS antes de destruir..."'
-      - |
-        set -euo pipefail
-        source tasks/lib/snapshot.sh
-        ensure_backup "{{.RDS_ID}}" "predestroy" "{{.BACKUP_MAX_AGE_MIN}}" >/dev/null \
-          || echo "AVISO el RDS no existe -> nada que respaldar."
-      - 'echo ">>> Vaciando buckets S3 versionados + purgando ECR..."'
-      - |
-        set -e
-        source tasks/lib/nuke.sh
-        for b in {{.S3_BUCKETS}}; do empty_bucket "{{.PROJECT}}-${b}-{{.SUFFIX}}"; done
-        for r in {{.ECR_REPOS}}; do purge_ecr "$r"; done
-      - 'echo ">>> terraform destroy total..."'
-      - task: infra:destroy
-
-  nuke:
-    desc: "AWS IRREVERSIBLE: destroy + tfstate bucket + OIDC provider"
-    prompt: "NUKE COMPLETO: borra state remoto + OIDC. Despues necesitas re-bootstrap. Continuar?"
-    vars:
-      SUFFIX:
-        sh: bash scripts/aws-suffix.sh
-    cmds:
-      - task: destroy
-      - 'echo ">>> Borrando bucket tfstate + OIDC..."'
-      - |
-        set -e
-        source tasks/lib/nuke.sh
-        empty_bucket "{{.PROJECT}}-tfstate-{{.SUFFIX}}" true
-        delete_oidc
-      - 'echo ""'
-      - 'echo "NUKE COMPLETO. Para volver: task infra:bootstrap + task infra:bootstrap-oidc + task deploy"'
-```
-
-##### 4.1.8.1 Expandir el `default` (menu unico local + AWS)
-
-El `default` de Tramo I ([`01-local.md` #4.6.1](01-local.md)) lista solo el pipeline local.
-Aca **se conservan sus secciones tal cual** y se le agregan las cuatro de AWS, ordenadas por
-ciclo de vida (bootstrap / primer stand-up / dia a dia / semanal-limpieza), para que `task`
-sin args siga siendo el unico comando que hay que recordar:
-
-```yaml
-  default:
-    desc: "Menu: quickstart local (4 comandos) + ciclo AWS. Catalogo completo: task --list"
-    silent: true
-    cmds:
-      # Menu curado para alguien que llega nuevo: primero la secuencia exacta que
-      # lleva de un clone a un modelo entrenado, despues la referencia. El
-      # catalogo completo y exacto vive en `task --list`.
-      - |
-        cat <<'EOF'
-
-          ml_training · pronostico de productividad de cosecha (KG/JR_H) por variedad
-          Entrena XGBoost + LightGBM por variedad y elige un campeon por variedad.
-
-          ── PRIMERA VEZ · corre estos 4 comandos EN ORDEN (~15 min) ───────────────
-            1  task setup                             .env + bucket S3 (una sola vez)
-            2  task build                             imagenes + stack arriba (~5 min)
-            3  task data:split                        genera el Excel de entrenamiento
-            4  task train VARIETIES=POP TUNING=smoke  entrenamiento de prueba (~1 min)
-            5  abri http://localhost:3000             la UI, ya con el resultado
-
-            Cada comando termina en OK o te dice exactamente que falta. Antes del
-            paso 1 necesitas: Docker corriendo, `aws configure` hecho y el archivo
-            data/BD_HISTORICO_ACUMULADO.xlsx (`task setup` verifica los tres).
-
-          ── DIA A DIA ────────────────────────────────────────────────────────────
-            task up                   levanta el stack (sin rebuild)
-            task down                 lo apaga (Postgres conserva sus datos)
-            task build                rebuild: solo si cambiaste codigo o Dockerfile
-            task eda VARIETIES=POP    opcional: calidad de datos, sin entrenar
-            task lint                 ruff sobre src/ main.py scripts/ api/
-
-          ── ENTRENAR · task train VARIETIES=<var> TUNING=<perfil> ────────────────
-            TUNING=smoke   ~1 min    prueba de humo; NO registra modelo
-            TUNING=dev     ~30 min   perfil de trabajo local · DEFAULT si omitis TUNING
-            smoke y dev son los dos perfiles que corren en una laptop.
-            VARIETIES=POP (default) | POP,VENTURA | all
-            PARALLEL=3   variedades en paralelo — nunca mas que tus vCPU
-            SEED=42      semilla de reproducibilidad
-
-          ── VER COMO VA ──────────────────────────────────────────────────────────
-            task status   que servicio corre + URLs + como leer los logs
-            task urls     solo las URLs (UI, API, MLflow)
-            task --list   catalogo completo de tareas
-
-          ══ AWS / PRODUCCION ═════════════════════════════════════════════════════
-            Requiere infra/ pegado desde docs/02-produccion-aws.md (Partes 2 y 3)
-            y `source scripts/prod.env` en cada terminal nueva.
-
-          ── BOOTSTRAP · una vez por cuenta+region ────────────────────────────────
-            task infra:bootstrap        backend tfstate en S3
-            task infra:bootstrap-oidc   rol IAM para GitHub Actions
-
-          ── PRIMER STAND-UP · en orden (~45 min) ─────────────────────────────────
-            1  task infra:validate                      fmt + validate HCL
-            2  task infra:apply TARGET=module.storage   Ola A: S3 + ECR
-            3  task infra:upload-raw                    sube el Excel al bucket data
-            4  task ecr:build-all                       Ola B: 4 imagenes (~12 min)
-            5  task infra:apply                         Ola C: red+RDS+ALB+Batch
-            6  task batch:smoke                         1 job POP smoke
-            atajos:  task deploy = 2+4+5   |   task smoke = deploy + 6
-
-          ── DIA A DIA EN AWS ─────────────────────────────────────────────────────
-            task prod:status        outputs terraform + cluster + URLs
-            task prod:urls          solo las URLs publicas del ALB
-            task wake / task sleep  encender / apagar (pausas de 1-2 noches)
-            task batch:train VARIETIES=POP    entrenar en Batch
-            task batch:watch / task batch:logs FOLLOW=true
-            task ops:promote MODEL_NAME=rnd-forest-POP VERSION=N
-
-          ── CICLO SEMANAL Y LIMPIEZA ─────────────────────────────────────────────
-            task teardown   miercoles/jueves: backup + destruye lo volatil
-            task rebuild    vuelve a levantar restaurando el backup
-            task backups    lista los backups del RDS
-            task destroy    DESTRUCTIVO: borra todo, incluido S3 (artifacts)
-            task nuke       DESTRUCTIVO + tfstate + OIDC (irreversible)
-
-        EOF
-```
-
-> **Por que ordenado por ciclo de vida** — "primer stand-up" repite la secuencia numerada de
-> #4.1.10, asi que `task` muestra que ejecutar y en que orden; los atajos van al pie como resumen.
-
-##### 4.1.8.2 `data:upload` — paridad del hydrate con Batch
-
-En AWS Batch el trainer no ve tu disco: `main.py::_hydrate_data_from_s3` baja el
-Excel acumulado desde `s3://$S3_DATA_BUCKET/$S3_DATA_KEY` al arrancar
-(contrato `s3_hydrate`, [`01-local.md` #4.13](01-local.md)). Esta task sube ese
-Excel para que el mismo camino funcione desde la laptop — útil para reproducir
-un fallo de Batch localmente antes de encolar un job.
-
-**Por qué no está en el Taskfile local**: en local `train` lee `./data` por
-bind-mount y el hydrate está apagado (sin `S3_DATA_BUCKET` en `.env`), así que
-la task no haría nada. Es código de paridad con producción, y por eso se pega
-acá. Va junto a `data:split`, para que `task --list` las muestre agrupadas.
-
-```yaml
-  data:upload:
-    desc: "Sube el Excel acumulado a s3://$S3_DATA_BUCKET/$S3_DATA_KEY. Habilita el hydrate S3 en local, igual que en Batch."
-    cmds:
-      # main.py::_hydrate_data_from_s3 baja este Excel al boot solo si
-      # S3_DATA_BUCKET+S3_DATA_KEY estan en .env; sin el objeto en S3 -> 404.
-      - |
-        : "${S3_DATA_BUCKET:?S3_DATA_BUCKET no esta en .env -> hydrate S3 desactivado; nada que subir (train leeria ./data)}"
-        KEY="${S3_DATA_KEY:-BD_HISTORICO_ACUMULADO.xlsx}"
-        if [ ! -f data/BD_HISTORICO_ACUMULADO.xlsx ]; then
-          echo "ERROR: data/BD_HISTORICO_ACUMULADO.xlsx no existe localmente."
-          exit 1
-        fi
-        aws s3 cp data/BD_HISTORICO_ACUMULADO.xlsx "s3://${S3_DATA_BUCKET}/${KEY}" --region "{{.REGION}}"
-```
-
-> El bucket `data` lo crea `task local:ensure-buckets` ([`01-local.md` #4.6.2](01-local.md))
-> en la cuenta sandbox, y el módulo `storage` de Terraform en la productiva.
-> `task setup` **no** lo crea: en local solo hace falta el de artifacts.
+Los atajos se incorporan en #4.6.4, después del smoke. En esta etapa continúa con #4.1.9:
+usa las tareas de cada namespace en las olas, sin anticipar un `deploy` completo.
 
 #### 4.1.9 Verificacion
 
-```bash
-task
+✅ **VALIDAR — terminal local:**
 
-task --dry deploy | head -5
-task --dry nuke   | head -10
+```bash
+task --list
 ```
 
-> **Gotcha #4.1.9**: si `task` falla con `open ./tasks/X.yml: no such file`, falta crear el archivo del `includes:` correspondiente — comentar el include hasta crear el yml. Commit: `feat(tasks): refactor AWS namespacing — 4 archivos + lib/`.
+En esta etapa deben aparecer las tareas locales, `infra:*` y `ops:*`. ECR se incorpora en
+#4.4 y Batch en #4.6: su ausencia aquí es esperada. Si Task informa que falta un archivo
+incluido, vuelve al paso que lo crea; no agregues includes de etapas que aún no completaste.
+No ejecutes ni simules `deploy` o `nuke` para validar el catálogo.
 
 #### 4.1.10 Mapa del camino: del plan al dashboard de POP visible
 
@@ -7018,7 +8008,7 @@ flowchart TD
     P4["4. task ecr:build-all<br/><i>Ola B: 4 imágenes pusheadas (~12 min)</i>"]
     P5["5. task infra:apply<br/><i>Ola C: red+RDS+ALB+Fargate+Batch+λ (~17 min)</i>"]
     P6["6. task batch:smoke<br/><i>1 job Batch POP smoke (~12 min)</i>"]
-    P7["7. open http://$ALB/app/ → Reporte por variedad<br/><b>✅ Gate Tramo II: dashboard visible</b>"]
+    P7["7. open $ALB/app/ → Reporte por variedad<br/><b>✅ Gate Tramo II: dashboard visible</b>"]
     P8["8. (opcional) terraform plan -destroy<br/><i>dry-run de la bajada, no destruye</i>"]
 
     P0 --> P1 --> P2 --> P3 --> P4 --> P5 --> P6 --> P7
@@ -7071,6 +8061,7 @@ task infra:validate
 Crea los 2 buckets S3 (con versioning + AES256 + public-access-block) + 4 repos ECR (trainer, mlflow, api, ui). Tiempo: ~1 min.
 
 ```bash
+task infra:plan TARGET=module.storage
 task infra:apply TARGET=module.storage
 ```
 
@@ -7112,36 +8103,214 @@ aws s3 ls "s3://${DATA_BUCKET}/" --human-readable
 > 1. **Drift de tfstate** (el más común): los buckets `*-data-*` / `*-artifacts-*` existen en AWS pero no en tfstate — pasa tras un `task nuke` parcial (los buckets con versiones sobreviven porque `force_destroy=false`), tras re-bootstrapear el backend, o tras borrar el state a mano. **Diagnóstico + fix**: `task ops:state-drift` lista qué buckets faltan e imprime el `terraform import` exacto. Después re-correr `task infra:apply TARGET=module.storage` (los `versioning/SSE/PAB/lifecycle` se crean encima sin tocar los objetos). `task deploy` ya corre este check como pre-step. Tiempo: ~30 s.
 > 2. **Colisión real de nombre**: el `ACCOUNT_SUFFIX` choca con otra cuenta o con un bucket recién borrado que aún retiene el nombre. Revisar #3.5 (cálculo del suffix) y re-correr `source scripts/prod.env`. Tiempo: ~2 min.
 
+#### 4.3.0 Habilitar autenticación persistente en la imagen MLflow
+
+➕ **AGREGAR a `docker/mlflow/Dockerfile`, después de instalar sus dependencias:**
+
+```dockerfile
+RUN pip install --no-cache-dir "mlflow[auth]==3.12.0"
+COPY docker/mlflow/start_server.py /opt/mlflow/start_server.py
+```
+
+El servidor se inicia con el script de #3.5.91 y su base `mlflow_auth`, no con SQLite efímero.
+La clave de sesión persiste en Secrets Manager. Al rotarla se invalidan sesiones; registra la
+rotación y prueba de nuevo clientes y UI. Las API de permisos se validan para la versión fijada.
+
+#### 4.3.1 Preparar la CA de RDS en las imágenes consumidoras
+
+➕ **AGREGAR a la etapa runtime de `api/Dockerfile` antes de `USER appuser`, y a
+`docker/mlflow/Dockerfile` después de `FROM`:** ambos runtimes tienen Python.
+
+```dockerfile
+RUN python -c "import urllib.request; urllib.request.urlretrieve('https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem', '/etc/ssl/certs/rds-global-bundle.pem')"
+```
+
+La imagen publicada fija los bytes de este bundle por digest. En el inventario registra su
+SHA-256 y planifica la renovación de CA antes de caducar. Las URI de aplicación usan
+`sslmode=verify-full` y este archivo; no desactives validación para resolver un fallo de conexión.
+
 ### 4.4 Ola B — build + push 4 imagenes a ECR
 
-Las 4 imagenes son:
+<a id="tasks-ecr-incremental"></a>
 
-| Imagen | Dockerfile | Contexto | Tag | Para que |
-|---|---|---|---|---|
-| `ml-training` | `./Dockerfile` (raiz, ya existe) | raiz | `latest` + `sha-<git-sha>` | Trainer en AWS Batch |
-| `ml-training-mlflow` | `./docker/mlflow/Dockerfile` (ya existe en local) | raiz | `v3.12.0` | MLflow server en Fargate |
-| `ml-training-api` | `./api/Dockerfile` (#3.12.4) | **raiz** (necesita `src/`) | `latest` + `sha-<git-sha>` | API FastAPI en Fargate |
-| `ml-training-ui` | `./ui-react/Dockerfile` (#3.12.8) | **`ui-react/`** | `latest` + `sha-<git-sha>` | UI React en Fargate (build-arg `UI_BASE_PATH=/app/`) |
+#### 4.4.0 Construir un release inmutable una sola vez
 
-#### 4.4.1 Como funciona
+Antes de construir el trainer, **AGREGAR en su `Dockerfile` existente**, inmediatamente
+después de `ARG GIT_SHA=unknown`, estas dos instrucciones. Este paso se ejecuta al materializar
+la guía; aquí solo se documenta. Sin ellas la etiqueta OCI no aporta lineage al proceso Python.
 
-La task `ecr:build-all` (definida en sección 4.1.4) encadena 4 invocaciones de
-`ecr:build` con `IMG=trainer/mlflow/api/ui`. Cada una hace
-`docker build` con build args (`GIT_SHA`, `BUILD_DATE`, `VERSION`) y
-pushea 2 tags: el solicitado (`latest`/`v3.12.0`/`stable`) y
-`sha-<git-sha-corto>` para rollback determinista. El **contexto** de build lo
-resuelve la task: `api` usa la raiz (para incluir `src/`), `ui` usa `ui-react/`.
-Solo la UI recibe un build-arg extra, `UI_BASE_PATH=/app/` (override con
-`task ecr:build IMG=ui UI_BASE_PATH=/`), porque el prefijo del ALB va horneado
-en el bundle — ver #3.12.6 y #3.12.8.
-
-#### 4.4.2 Overrides via variables CLI
-
-```bash
-task ecr:build IMG=mlflow TAG=v3.13.0
-
-task ecr:build IMG=trainer
+```dockerfile
+ENV GIT_SHA=${GIT_SHA}
+ENV GIT_DIRTY=false
 ```
+
+📝 **CREAR/COPIAR `scripts/build_release.py`:** genera el manifest de cuatro imágenes y sus
+SBOM. El checkout debe estar limpio y representar el commit revisado, incluidos los archivos
+materializados desde esta guía. Un reintento reutiliza la imagen publicada por ese commit.
+
+```python
+"""Build once, scan, publish, and record four immutable release image digests."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import subprocess
+from pathlib import Path
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, text=True, **kwargs)
+
+
+def main():
+    import boto3
+
+    project = os.environ["PROJECT"]
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    if subprocess.check_output(["git", "status", "--porcelain"], text=True).strip():
+        raise RuntimeError("Build de release requiere checkout limpio del commit aprobado")
+    ecr = boto3.client("ecr")
+    auth = ecr.get_authorization_token()["authorizationData"][0]
+    username, password = base64.b64decode(auth["authorizationToken"]).decode().split(":", 1)
+    registry = auth["proxyEndpoint"].removeprefix("https://")
+    run("docker", "login", "--username", username, "--password-stdin", registry, input=password)
+    out = Path("release")
+    out.mkdir(exist_ok=True)
+    images = {}
+    for name, dockerfile, context in [
+        ("trainer", "Dockerfile", "."),
+        ("mlflow", "docker/mlflow/Dockerfile", "."),
+        ("api", "api/Dockerfile", "."),
+        ("ui", "ui-react/Dockerfile", "ui-react"),
+    ]:
+        repository = project if name == "trainer" else f"{project}-{name}"
+        repo = ecr.describe_repositories(repositoryNames=[repository])["repositories"][0]
+        if repo["imageTagMutability"] != "IMMUTABLE":
+            raise RuntimeError(f"Repositorio {repository} debe ser IMMUTABLE")
+        tag = f"sha-{sha}"
+        image = f"{registry}/{repository}:{tag}"
+        # A retry reuses the published immutable image; it never rebuilds that tag.
+        try:
+            detail = ecr.describe_images(repositoryName=repository, imageIds=[{"imageTag": tag}])[
+                "imageDetails"
+            ][0]
+            image = f"{registry}/{repository}@{detail['imageDigest']}"
+            run("docker", "pull", image)
+        except ecr.exceptions.ImageNotFoundException:
+            args = [
+                "docker",
+                "build",
+                "--build-arg",
+                f"GIT_SHA={sha}",
+                "--build-arg",
+                f"VERSION={tag}",
+                "-t",
+                image,
+                "-f",
+                dockerfile,
+            ]
+            if name == "ui":
+                args += ["--build-arg", "UI_BASE_PATH=/app/"]
+            run(*args, context)
+            # Scan before publication; failures abort the whole release.
+            run("trivy", "image", "--exit-code", "1", "--severity", "HIGH,CRITICAL", image)
+            run("docker", "push", image)
+            detail = ecr.describe_images(repositoryName=repository, imageIds=[{"imageTag": tag}])[
+                "imageDetails"
+            ][0]
+            image = f"{registry}/{repository}@{detail['imageDigest']}"
+        run("trivy", "image", "--exit-code", "1", "--severity", "HIGH,CRITICAL", image)
+        run(
+            "trivy",
+            "image",
+            "--format",
+            "cyclonedx",
+            "--output",
+            str(out / f"{name}.sbom.json"),
+            image,
+        )
+        images[name] = image
+    (out / "manifest.json").write_text(
+        json.dumps({"commit": sha, "release_images": images}, indent=2) + "\n"
+    )
+    (out / "release.auto.tfvars.json").write_text(
+        json.dumps({"release_images": images}, indent=2) + "\n"
+    )
+
+
+if __name__ == "__main__":
+    main()
+```
+
+El escaneo es bloqueante antes de publicar. `release/` y los planes son artefactos privados;
+exclúyelos de Git y de los contextos Docker antes del primer build. Conserva el manifest para
+rollback: no reconstruyas una imagen histórica a partir de un tag móvil.
+
+#### Preparación incremental de ECR antes de publicar imágenes
+
+📝 **CREAR/COPIAR `tasks/ecr.yml`** con el bloque completo siguiente, antes de agregar su include.
+
+Cuatro imagenes: `trainer` + `mlflow` (training stack) + `api` + `ui`
+(App stack, Capa 4.5). Siempre se construye el release completo de un commit limpio. **Ojo con el contexto de build**: `api` usa la **raiz** del repo
+(necesita `src/` para des-picklear modelos), `ui` usa la carpeta `ui-react/`; el
+resto usa la raiz.
+
+```yaml
+version: "3"
+tasks:
+  build-all:
+    desc: "Construir, escanear y publicar las cuatro imágenes por commit"
+    cmds:
+      - python -m scripts.build_release
+      - cp release/release.auto.tfvars.json {{.TF_DIR}}/release.auto.tfvars.json
+  build:
+    desc: "Compatibilidad: prepara siempre el release completo"
+    cmds:
+      - task: build-all
+  login:
+    desc: "El constructor obtiene credenciales temporales de ECR mediante stdin"
+    cmds:
+      - aws sts get-caller-identity --query Account --output text
+  list:
+    desc: "Consultar el manifest local generado"
+    cmds:
+      - python -m json.tool release/manifest.json
+
+```
+
+Cada imagen se publica con un único tag inmutable `sha-<commit completo>`. Terraform consume el digest del manifest. `IMG` y `TAG` no seleccionan releases; usa `ecr:build-all`.
+
+**Enganchar en el raiz** — solo el include; los tags viven en `ecr.yml`:
+
+➕ **AGREGAR dentro de `includes:` en `Taskfile.yml`**. Si es el primer include, escribe primero `includes:` al nivel raíz; conserva los anteriores.
+
+```yaml
+  ecr:
+    taskfile: ./tasks/ecr.yml
+    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}' }
+```
+
+✅ **VALIDAR:** ejecuta `task --list`; debe aparecer el namespace recién agregado junto con los anteriores. Esto comprueba el catálogo, no ejecuta sus operaciones.
+
+
+
+Las imágenes del manifest son `trainer`, `mlflow`, `api` y `ui`. Trainer, MLflow y API
+usan contexto raíz; UI usa `ui-react/` y se construye para `/app/`.
+
+#### 4.4.1 Cómo funciona
+
+El constructor comprueba el commit limpio, reutiliza tags inmutables si ya existen,
+escanea las cuatro imágenes y escribe sus digests y SBOM en `release/`. La tarea copia
+`release.auto.tfvars.json` al entorno de Terraform. No construyas dentro del paso apply.
+
+#### 4.4.2 Cambiar o restaurar un release
+
+Para un cambio, materializa y revisa los archivos, haz commit y repite `ecr:build-all`.
+Para rollback, recupera el manifest aprobado anterior y copia su `release.auto.tfvars.json`
+al entorno; ejecuta `infra:plan`, revisa compatibilidad con DB/modelos y ejecuta `infra:apply`.
+No reconstruyas el commit antiguo ni cambies solo una etiqueta en tfvars.
 
 #### 4.4.3 Ejecutar
 
@@ -7155,16 +8324,13 @@ task ecr:build-all
 task ecr:list     # los 4 repos con su tag default: si alguno sale vacio, ese build fallo
 ```
 
-> **En consola AWS veras** despues de Ola B:
-> - ECR → Repositories → `ml-training` → Images: 2 tags
->   (`latest` + `sha-<12chars>`) con `imageSizeInBytes` >0 y
->   `imagePushedAt` reciente.
-> - ECR → `ml-training-mlflow` → Images: 2 tags (`v3.12.0` + `sha-...`).
-> - Cada imagen muestra el resultado del scan-on-push (vulnerabilities
->   findings: usualmente "No findings" en imagenes oficiales, algunos
->   MEDIUM/LOW en `ml-training` por las deps de Python).
+En ECR, cada repositorio debe mostrar `sha-<commit completo>` y el digest del manifest.
+Un scan fallido impide completar el release. Los cuatro SBOM deben existir en `release/`.
 
-> **Gotcha #4.4**: `docker buildx` falla en WSL con `no space left on device` → `docker system prune -a` libera capas viejas. Si `aws ecr get-login-password` da `403`, re-autenticar el perfil AWS. Tiempo: ~10 min primera vez, ~3 min con cache.
+#### 4.4.4 Entregar el release a Terraform
+
+`ecr:build-all` ya copia `release/release.auto.tfvars.json` en `infra/envs/prod/`.
+Conserva `database_bootstrap_complete=false` durante el primer arranque y continúa con #4.5.
 
 ### 4.5 Ola C — apply full (en 4 sub-olas con checkpoint)
 
@@ -7187,40 +8353,248 @@ task infra:apply TARGET=module.network
 > Security Groups → 6 (`ml-training-sg-alb`, `-sg-mlflow`, `-sg-batch`,
 > `-sg-rds`, `-sg-api`, `-sg-ui`).
 
-#### 4.5.2 Sub-ola C2 — `mlflow` + `api` + `ui` (RDS + ALB + 3 Fargate, ~12 min)
+#### 4.5.2 Sub-ola C2 — crear servicios detenidos e inicializar sus dependencias
+
+Conserva `database_bootstrap_complete = false`. Configura antes `public_hostname`,
+`dns_zone_id`, `operator_cidrs` y el manifest de imágenes de #4.4. El certificado y Cognito
+se crean con los bloques de #3.5.94; si aportas identidades externas, completa esas variables.
 
 ```bash
-task infra:plan TARGET=module.mlflow
-task infra:apply TARGET=module.mlflow
-
-task infra:apply TARGET=module.api
-task infra:apply TARGET=module.ui
-export ALB="$(task infra:output-raw NAME=alb_dns)"
-curl -sI "http://${ALB}/" | head -1          # MLflow   -> HTTP/1.1 200 OK
-curl -sI "http://${ALB}/app/" | head -1      # UI       -> HTTP/1.1 200 OK
-curl -s  "http://${ALB}/api/health" | head -c 200; echo  # API -> JSON {"status":...}
+task infra:plan
+task infra:apply
 ```
 
-> **Nota**: en un stand-up de cero todavia no hay modelos `rnd-forest-*`
-> registrados, asi que `/api/health` puede reportar `degraded` (sin modelos).
-> Es esperado — la API los servira en cuanto entrenes la primera variedad
-> (#4.6). El servicio igual queda `running`/healthy a nivel ECS (el health
-> check del container es `/api/health`, que responde 200 aunque no haya modelos).
+Resultado esperado: RDS disponible, ALB y tareas definidos, servicios con cero réplicas.
+Todavía no ejecutes smoke, scheduler.start ni pruebas de servicio. Completa #4.5.2.a y
+#4.5.2.b en ese orden. El plan completo reconcilia también los recursos que no dependen
+inmediatamente de un módulo; los planes por `TARGET` son solo checkpoints de bootstrap.
 
-> **En consola AWS**: RDS → Databases → `ml-training-mlflow`
-> (status=Available); ECS → Clusters → `ml-training-cluster` → Services
-> (mlflow + **api + ui**, runningCount=1 cada uno); EC2 → Load
-> Balancers → `ml-training-alb` → Listener :80 → Rules (reglas nuevas:
-> prio 70 `/app/*` → tg-ui; prio 88/89 `/api/*`+`/docs` → tg-api); EC2 →
-> Target Groups → `ml-training-tg-api` + `ml-training-tg-ui` (healthy);
-> Cloud Map → `api.ml-training.local`.
+### 4.5.2.a Inicializar DB antes de encender servicios
+
+Con el manifest de #4.4 copiado, conserva `database_bootstrap_complete=false` y aplica la
+base. Luego aplica la tarea de administración y ejecútala desde la terminal del operador:
+
+```bash
+task infra:plan TARGET=aws_ecs_task_definition.db_bootstrap
+task infra:apply TARGET=aws_ecs_task_definition.db_bootstrap
+python - <<'PY_BOOTSTRAP'
+import json, subprocess, boto3
+
+def output(name):
+    return json.loads(subprocess.check_output(["terraform", "-chdir=infra/envs/prod", "output", "-json", name], text=True))
+ecs = boto3.client("ecs")
+cluster = output("ecs_cluster_name")
+result = ecs.run_task(cluster=cluster, taskDefinition=output("database_bootstrap_task"),
+    launchType="FARGATE", networkConfiguration=output("database_bootstrap_network"), count=1)
+if result.get("failures") or len(result.get("tasks", [])) != 1:
+    raise SystemExit("No se pudo iniciar el bootstrap")
+arn = result["tasks"][0]["taskArn"]
+ecs.get_waiter("tasks_stopped").wait(cluster=cluster, tasks=[arn])
+observed = ecs.describe_tasks(cluster=cluster, tasks=[arn])
+if observed.get("failures") or len(observed.get("tasks", [])) != 1:
+    raise SystemExit("No se pudo verificar el bootstrap")
+containers = observed["tasks"][0].get("containers", [])
+if len(containers) != 1 or containers[0].get("exitCode") != 0:
+    raise SystemExit("Bootstrap DB falló: revisar sus logs")
+print("OK bootstrap DB", arn)
+PY_BOOTSTRAP
+```
+
+Resultado: roles separados, TLS y pruebas negativas aprobadas. Ahora fija
+`database_bootstrap_complete=true` en tfvars, revisa un plan completo y aplica el plan guardado.
+El scheduler arranca los servicios después de esta atestación; si falla el bootstrap, no cambies
+la bandera. La identidad de administración no se entrega al trainer ni a los servicios.
+
+
+Como el scheduler administra `desired_count` y Terraform ignora sus cambios, cambiar la
+bandera a true **no sube automáticamente** las réplicas creadas a cero. Arranca solo MLflow
+para configurar identidades, manteniendo Batch cerrado y los horarios desactivados:
+
+```bash
+CLUSTER=$(terraform -chdir=infra/envs/prod output -raw ecs_cluster_name)
+aws ecs update-service --cluster "$CLUSTER" --service mlflow --desired-count 1 \
+  --query 'service.serviceName' --output text
+aws ecs wait services-stable --cluster "$CLUSTER" --services mlflow
+```
+
+### 4.5.2.b Crear las identidades de MLflow
+
+Tras comprobar DB, permite el arranque de MLflow con la bandera del release aprobada.
+Los horarios siguen desactivados y la admisión cerrada. Prepara las variables canónicas:
+
+📝 **CREAR/COPIAR `tasks/lib/mlflow_identity.sh`:**
+
+```bash
+#!/usr/bin/env bash
+mlflow_identity() {
+  local role="${1:?Usar admin, reader o promoter}" arn
+  case "$role" in admin|reader|promoter) ;; *) return 1 ;; esac
+  MLFLOW_TRACKING_URI=$(terraform -chdir=infra/envs/prod output -raw tracking_uri) || return 1
+  case "$MLFLOW_TRACKING_URI" in https://*) ;; *) return 1 ;; esac
+  arn=$(terraform -chdir=infra/envs/prod output -json mlflow_auth_secret_arns | jq -er --arg r "$role" '.[$r]') || return 1
+  MLFLOW_TRACKING_PASSWORD=$(aws secretsmanager get-secret-value --secret-id "$arn" --query SecretString --output text) || return 1
+  MLFLOW_TRACKING_USERNAME="$role"
+  VARIETIES_ALLOWED=$(terraform -chdir=infra/envs/prod output -raw varieties_allowed) || return 1
+  MODEL_REGISTRY_PREFIX=$(terraform -chdir=infra/envs/prod output -raw model_registry_prefix) || return 1
+  PROMOTION_LOCK_TABLE=$(terraform -chdir=infra/envs/prod output -raw promotion_lock_table) || return 1
+  export MLFLOW_TRACKING_URI MLFLOW_TRACKING_PASSWORD MLFLOW_TRACKING_USERNAME
+  export VARIETIES_ALLOWED MODEL_REGISTRY_PREFIX PROMOTION_LOCK_TABLE
+}
+```
+
+No actives `set -x` mientras cargas identidades. Al terminar, ejecuta
+`unset MLFLOW_TRACKING_PASSWORD MLFLOW_TRACKING_USERNAME`. El trainer recibe su identidad
+mediante ECS secrets, nunca mediante esta terminal. Después de guardar el script Python siguiente, ejecuta este bloque (no antes):
+
+```bash
+source tasks/lib/mlflow_identity.sh
+mlflow_identity admin
+python -m scripts.bootstrap_mlflow_auth
+mlflow_identity reader
+```
+
+📝 **CREAR/COPIAR `scripts/bootstrap_mlflow_auth.py`:**
+
+```python
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+
+import boto3
+import mlflow
+from mlflow.exceptions import MlflowException
+from mlflow.server.auth.client import AuthServiceClient
+
+from src import config
+from src.utils.model_registry import registered_model_name
+
+
+def existing_or_create(create, update, **kwargs):
+    try:
+        return create(**kwargs)
+    except MlflowException as exc:
+        if exc.error_code != "RESOURCE_ALREADY_EXISTS":
+            raise
+        return update(**kwargs)
+
+
+def main():
+    uri = os.environ["MLFLOW_TRACKING_URI"]
+    if not uri.startswith("https://"):
+        raise ValueError("La administración remota requiere HTTPS")
+    arns = json.loads(
+        subprocess.check_output(
+            ["terraform", "-chdir=infra/envs/prod", "output", "-json", "mlflow_auth_secret_arns"],
+            text=True,
+        )
+    )
+    sm = boto3.client("secretsmanager")
+    passwords = {
+        role: sm.get_secret_value(SecretId=arns[role])["SecretString"]
+        for role in ["admin", "trainer", "reader", "promoter"]
+    }
+    os.environ["MLFLOW_TRACKING_USERNAME"] = "admin"
+    os.environ["MLFLOW_TRACKING_PASSWORD"] = passwords["admin"]
+    mlflow.set_tracking_uri(uri)
+    auth, client = AuthServiceClient(uri), mlflow.MlflowClient()
+    for role in ["trainer", "reader", "promoter"]:
+        existing_or_create(
+            auth.create_user, auth.update_user_password, username=role, password=passwords[role]
+        )
+    varieties = [v.strip().upper() for v in os.environ["VARIETIES_ALLOWED"].split(",") if v.strip()]
+    if not varieties:
+        raise ValueError("Configura al menos una variedad autorizada")
+    for variety in varieties:
+        exp_name = config.MLFLOW_EXPERIMENT_PREFIX + variety
+        exp = client.get_experiment_by_name(exp_name)
+        exp_id = exp.experiment_id if exp else client.create_experiment(exp_name)
+        for role, permission in [("trainer", "EDIT"), ("reader", "READ"), ("promoter", "READ")]:
+            existing_or_create(
+                auth.create_experiment_permission,
+                auth.update_experiment_permission,
+                experiment_id=exp_id,
+                username=role,
+                permission=permission,
+            )
+        model = registered_model_name(variety)
+        try:
+            client.create_registered_model(model)
+        except MlflowException as exc:
+            if exc.error_code != "RESOURCE_ALREADY_EXISTS":
+                raise
+        for role, permission in [("trainer", "READ"), ("reader", "READ"), ("promoter", "MANAGE")]:
+            existing_or_create(
+                auth.create_registered_model_permission,
+                auth.update_registered_model_permission,
+                name=model,
+                username=role,
+                permission=permission,
+            )
+    name = "approved-candidates"
+    exp = client.get_experiment_by_name(name)
+    exp_id = exp.experiment_id if exp else client.create_experiment(name)
+    for role, permission in [
+        ("trainer", "NO_PERMISSIONS"),
+        ("reader", "READ"),
+        ("promoter", "EDIT"),
+    ]:
+        existing_or_create(
+            auth.create_experiment_permission,
+            auth.update_experiment_permission,
+            experiment_id=exp_id,
+            username=role,
+            permission=permission,
+        )
+    print("Identidades y permisos configurados; ejecutar las pruebas negativas antes de promover")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+✅ **Checkpoint de autenticación antes de abrir admisión:**
+
+- Sin credenciales, la API de MLflow devuelve 401; con `reader`, puede leer modelos pero no
+  escribir runs, versiones ni aliases. Con `trainer`, puede escribir en los experimentos de
+  variedades, pero la creación de versiones y cambio de alias de un modelo canónico deben dar 403.
+- `trainer` no puede leer/escribir `approved-candidates`. `promoter` puede congelar y validar.
+  Prueba cada denegación con una versión de prueba existente; un 404 no demuestra autorización.
+- UI/API pasan por Cognito: sin sesión no devuelven datos, una sesión vencida obliga a renovar
+  autenticación y el logout invalida la sesión. Crea al operador autorizado en el user pool,
+  completa MFA y prueba el recorrido en el navegador antes de #4.6.
+- Desde Batch/API no se puede conectar directamente a `mlflow.<project>.local:5000`; su URI
+  es HTTPS y la validación de certificado permanece habilitada. Los secretos solo van a los
+  roles definidos; registra las pruebas de IAM y de aplicación como evidencias distintas.
+
+Crea el usuario humano de Cognito, si elegiste el pool gestionado por esta guía:
+
+```bash
+export OPERATOR_EMAIL="tu-correo@tu-dominio.example"
+aws cognito-idp admin-create-user \
+  --user-pool-id "$(terraform -chdir=infra/envs/prod output -raw operator_user_pool_id)" \
+  --username "$OPERATOR_EMAIL" \
+  --user-attributes "Name=email,Value=$OPERATOR_EMAIL" "Name=email_verified,Value=true" \
+  --desired-delivery-mediums EMAIL
+```
+
+Usa tu correo real; la invitación llega por email. Abre la URL HTTPS `/app/`, cambia la
+clave temporal y configura TOTP. Si el pool es externo, el administrador de ese pool da
+el alta. No pases al smoke hasta verificar login y las denegaciones indicadas arriba.
+`work_schedule_enabled` permanece false; después del smoke podrás activarlo con plan/apply.
+
+Con estos resultados usa `task ops:up`: el scheduler verifica servicios y abre admisión. No
+borres ni edites directamente registros de control para sortear una prueba que falló.
 
 #### 4.5.3 Sub-ola C3 — `batch` + `lambdas` (compute + orquestacion, ~3 min)
 
 > **Nota de dependencias**: `module.lambdas` referencia `module.monitoring.sns_topic_arn` para el notifier. Al usar `terraform apply -target=module.lambdas`, Terraform arrastra `module.monitoring` automaticamente — asi que aunque el orden documentado es C3 (batch + lambdas) antes que C4 (monitoring), en la practica `monitoring` se crea durante C3 como dependencia transitiva. C4 entonces es no-op para `monitoring`.
 
 ```bash
+task infra:plan TARGET=module.batch
 task infra:apply TARGET=module.batch
+task infra:plan TARGET=module.lambdas
 task infra:apply TARGET=module.lambdas
 ```
 
@@ -7232,8 +8606,11 @@ task infra:apply TARGET=module.lambdas
 #### 4.5.4 Sub-ola C4 — `monitoring` + `scheduler` + `cicd` (~2 min)
 
 ```bash
+task infra:plan TARGET=module.monitoring
 task infra:apply TARGET=module.monitoring
+task infra:plan TARGET=module.scheduler
 task infra:apply TARGET=module.scheduler
+task infra:plan TARGET=module.cicd
 task infra:apply TARGET=module.cicd
 ```
 
@@ -7270,29 +8647,139 @@ task infra:apply
 | `permission denied: iam:CreateRole` | Tu profile AWS no tiene IAM permissions | `aws sts get-caller-identity` y revisa que sea admin/role-with-IAM |
 | State lock acquire timeout | Otro `terraform apply` corriendo / state lock huerfano | `terraform force-unlock <LOCK_ID>` (mostrado en el error) |
 
-#### Verificacion Ola C
+#### Verificación Ola C
 
 ```bash
-task prod:status          # outputs de Terraform + RDS/ECS + URLs publicas, de una
-
-export ALB="$(task infra:output-raw NAME=alb_dns)"
-curl -sf "http://${ALB}/" > /dev/null          && echo "MLflow OK"
-curl -sf "http://${ALB}/app/" > /dev/null      && echo "UI OK"
-curl -sf "http://${ALB}/api/health" > /dev/null && echo "API OK"
-
-# El estado del RDS y de los 3 servicios ECS ya los imprime `task prod:status`.
+task ops:status
+task infra:urls
+source tasks/lib/mlflow_identity.sh
+mlflow_identity reader
+python - <<'PY_READY'
+import mlflow
+print("MLflow accesible con reader; experimentos:", len(mlflow.MlflowClient().search_experiments()))
+PY_READY
 ```
 
-Si los 4 chequeos pasan, la infra esta arriba. Lambdas + EventBridge rules no se
-verifican aca: si el apply termino sin error, existen — `task infra:apply` aborta
-en el primer recurso roto.
-
-> **Gotchas #4.5**:
-> - **C2 (RDS)**: subnet group requiere 2 AZs. Si la VPC solo tiene 1 subnet privada → `DBSubnetGroupDoesNotCoverEnoughAZs`. Agregar segunda AZ a `module.network`.
-> - **C3 (CI/CD)**: con `enable_cicd=false` (default) este chequeo NO aplica — el `data "aws_iam_openid_connect_provider"` tiene count=0 y el plan no lo evalua. Solo con `enable_cicd=true`: si el OIDC provider de #2.5 no existe, el `data` falla → bootstrapear OIDC antes de re-aplicar `module.cicd`.
-> - **Tiempo**: C1 ~2m + C2 ~10m (RDS domina) + C3 ~3m + C4 ~2m = ~17m total.
+Abre la URL HTTPS `/app/` y `/docs` en el navegador, completa Cognito y consulta
+`/api/health` con la sesión autenticada. Sin modelos aprobados puede reportar degraded:
+no es un permiso para omitir #7. Comprueba también una solicitud sin sesión: API/UI debe
+redirigir a autenticación o denegar, y las operaciones de MLflow deben rechazar anónimos.
+Conserva sus códigos HTTP. Los health checks internos de contenedor/ALB usan HTTP privado;
+no son instrucciones de acceso del operador.
 
 ### 4.6 Smoke test — entrenar 1 variedad end-to-end
+
+<a id="tasks-batch-incremental"></a>
+
+#### Preparación incremental de Batch antes del smoke
+
+📝 **CREAR/COPIAR `tasks/batch.yml`** con el bloque completo siguiente, antes de agregar su include.
+
+```yaml
+version: "3"
+
+vars:
+  DISPATCHER_FN: '{{.DISPATCHER_FN | default (printf "%s-dispatcher" .PROJECT)}}'
+  JOBDEF:        '{{.JOBDEF        | default (printf "%s-trainer" .PROJECT)}}'
+  WAIT:          '{{.WAIT          | default "false"}}'
+  LOG_GROUP:     '{{.LOG_GROUP     | default (printf "/aws/batch/%s" .PROJECT)}}'
+
+tasks:
+
+  train:
+    desc: "Entrena en Batch (background). Vars: VARIETIES=POP[,VENTURA|all] (REQ), TUNING, PARALLEL=N (variedades a la vez), WAIT=true para bloquear"
+    vars:
+      TUNING: '{{.TUNING | default "prod_xl"}}'
+    requires:
+      vars: [VARIETIES]
+    cmds:
+      - |
+        set -e
+        source tasks/lib/batch_wait.sh
+        PAYLOAD=$(build_train_payload "{{.VARIETIES}}" "{{.TUNING}}" "{{.PARALLEL | default 1}}")
+        dispatch_job "{{.JOBDEF}}" "{{.REGION}}" "{{.DISPATCHER_FN}}" "$PAYLOAD" \
+          "train {{.VARIETIES}} tuning={{.TUNING}} parallel={{.PARALLEL | default 1}}" "{{.WAIT}}"
+
+  eda:
+    desc: "EDA exploratorio en Batch (opcional, standalone, on-demand). Vars: VARIETIES=POP[,VENTURA] (REQ), WAIT"
+    requires:
+      vars: [VARIETIES]
+    cmds:
+      - |
+        set -e
+        source tasks/lib/batch_wait.sh
+        PAYLOAD=$(build_eda_payload "{{.VARIETIES}}")
+        dispatch_job "{{.JOBDEF}}" "{{.REGION}}" "{{.DISPATCHER_FN}}" "$PAYLOAD" \
+          "eda {{.VARIETIES}}" "{{.WAIT}}"
+
+  smoke:
+    desc: "Sanity check end-to-end (~1 min). Equivalente a train VARIETIES=POP TUNING=smoke"
+    cmds:
+      - task: train
+        vars: { VARIETIES: POP, TUNING: smoke, WAIT: "true" }
+
+  watch:
+    desc: "Seguir un job hasta SUCCEEDED/FAILED. Vars: JOB_ID (default: ultimo submiteado)"
+    silent: true
+    cmds:
+      - |
+        source tasks/lib/batch_wait.sh
+        JOB_ID=$(batch_need_job "{{.JOB_ID}}") || exit 0
+        follow_job "$JOB_ID" "watch"   # nunca rompe la terminal (exit 0 aun en FAILED)
+
+  logs:
+    desc: "Tail de logs (CloudWatch) de un job. Vars: JOB_ID (default: ultimo), FOLLOW=true para vivo"
+    silent: true
+    cmds:
+      - |
+        source tasks/lib/batch_wait.sh
+        JOB_ID=$(batch_need_job "{{.JOB_ID}}") || exit 0
+        tail_job_logs "$JOB_ID" "{{.LOG_GROUP}}" "{{.FOLLOW | default "false"}}"
+
+  status:
+    desc: "Jobs activos (SUBMITTED/PENDING/RUNNABLE/STARTING/RUNNING) en ambas queues"
+    silent: true
+    cmds:
+      - |
+        source tasks/lib/batch_wait.sh
+        for queue in "{{.QUEUE_SPOT}}" "{{.QUEUE_OD}}"; do
+          echo "=== $queue ==="
+          for s in $BATCH_ACTIVE_STATES; do
+            aws batch list-jobs --job-queue "$queue" --job-status $s \
+              --query 'jobSummaryList[].[jobId,jobName,status,createdAt]' --output table 2>/dev/null || true
+          done
+          echo ""
+        done
+
+  cancel:
+    desc: "Terminar un job. Vars: JOB_ID (default: ultimo submiteado), REASON=<texto>"
+    silent: true
+    cmds:
+      - |
+        source tasks/lib/batch_wait.sh
+        JOB_ID=$(batch_need_job "{{.JOB_ID}}") || exit 0
+        aws batch terminate-job --job-id "$JOB_ID" \
+          --reason "{{.REASON | default "cancelled via task"}}" \
+          && echo ">>> terminate enviado a job=$JOB_ID"
+```
+
+**Enganchar en el raiz** — los nombres de las dos queues los fija `module.batch` (#3.7.3):
+
+➕ **AGREGAR dentro de `includes:` en `Taskfile.yml`**. Si es el primer include, escribe primero `includes:` al nivel raíz; conserva los anteriores.
+
+```yaml
+  batch:
+    taskfile: ./tasks/batch.yml
+    vars: { PROJECT: '{{.PROJECT}}', REGION: '{{.REGION}}', QUEUE_SPOT: '{{.QUEUE_SPOT}}', QUEUE_OD: '{{.QUEUE_OD}}' }
+```
+
+Las variables `QUEUE_*` ya se agregaron en #4.1.6 para el drenaje; reutilízalas sin duplicarlas.
+
+✅ **VALIDAR:** ejecuta `task --list`; debe aparecer el namespace recién agregado junto con los anteriores. Esto comprueba el catálogo, no ejecuta sus operaciones.
+
+Una sola via de submit (el Lambda dispatcher) — valida que la variety exista en `data/training/DB-HISTORICA.xlsx` antes de encolar y maneja hydrate desde S3. No envíes jobs por fuera del dispatcher: eludirías el control de admisión y la deduplicación.
+
+
 
 > [!IMPORTANT]
 > **Gate de salida del Tramo II.** Si pasa, avanzás a las Partes 5-7. Si falla, **no parches
@@ -7307,7 +8794,7 @@ Parte 5; acá no se valida.)
 
 `batch:smoke` es un atajo a `batch:train VARIETIES=POP TUNING=smoke`. El path:
 
-0. **Preflight** `assert_jobdef_image` (en `tasks/lib/batch_wait.sh`): resuelve la imagen de la job-def `ml-training-trainer` ACTIVE y confirma que ese tag exista en ECR. Si falta, aborta en ~2s con el comando exacto a correr — antes de gastar Lambda invoke + ~3 min de Spot.
+0. **Preflight del dispatcher:** describe el ARN y revisión aprobados y exige una imagen por digest. La comprobación local no busca una revisión alternativa.
 1. **Lambda invoke** al `ml-training-dispatcher` con payload `{varieties:"POP", tuning:"smoke"}`.
 2. El dispatcher valida variety + S3 key, llama `aws batch submit-job` con `S3_DATA_KEY` como env override, y devuelve el `jobId`. (El hydrate real ocurre dentro del trainer en `main.py::_hydrate_data_from_s3`.)
 3. **Polling** via `aws batch describe-jobs` cada 30s hasta que `status` sea `SUCCEEDED` (exit 0) o `FAILED` (exit 1). Funcion `wait_job` en `tasks/lib/batch_wait.sh`.
@@ -7331,30 +8818,243 @@ Breakdown:
 #### 4.6.3 Verificacion post-smoke
 
 ```bash
-source scripts/prod.env   # define PROJECT/ACCOUNT_SUFFIX y llama a ensure-env.sh
-
-export ALB="$(task infra:output-raw NAME=alb_dns)"
-export ARTIFACTS_BUCKET="${PROJECT}-artifacts-${ACCOUNT_SUFFIX}"
-
-curl "http://${ALB}/api/2.0/mlflow/experiments/search" \
-    -X POST -H "Content-Type: application/json" \
-    -d '{}'
-
-aws s3 ls "s3://${ARTIFACTS_BUCKET}/artifacts/" --recursive --human-readable | grep POP
-
-# El reporte gerencial, servido desde el artifact del run (lo mismo que embebe la UI)
-curl -sI "http://${ALB}/api/varieties/POP/dashboard" | head -1   # esperado: HTTP/1.1 200 OK
+source tasks/lib/mlflow_identity.sh
+mlflow_identity reader
+python - <<'PY_RUNS'
+import mlflow
+client = mlflow.MlflowClient()
+exp = client.get_experiment_by_name('POP')
+if exp is None:
+    raise SystemExit('Falta experimento POP')
+for run in client.search_runs([exp.experiment_id], max_results=5, order_by=['start_time DESC']):
+    print(run.info.run_id, run.info.status, run.data.tags.get('training_invocation_id'), run.data.tags.get('image_digest'))
+PY_RUNS
 ```
 
-Si (1) y (2) salen OK, **el smoke pasa**. El (3) tambien deberia salir OK: el
-cliente MLflow sube los artifacts del run al `--artifacts-destination` del server
-(`artifacts/<exp>/<run>/artifacts/`), sin que el trainer toque S3 directamente.
+El listado es diagnóstico. Para aprobar smoke, el run debe estar FINISHED y su `training_invocation_id` debe coincidir con el request_key del job SUCCEEDED. Comprueba que puedes descargar sus artifacts con reader; no elijas un run anterior solo por ser el más reciente.
 El (4) exige ademas que el smoke haya **registrado** el modelo: con
 `--tuning smoke` no registra (invariante #2), asi que ahi devuelve 503 — esperado.
 
 > **Gotcha #4.6**: si el job queda en `RUNNABLE` eternamente → #8.3.1 (típicamente Spot bid bajo, sin capacity en la AZ del CE, o role Batch sin `ec2:RunInstances`). Tiempo: ~8 min (spin-up Spot + pull 3 GB + Optuna 5 iter).
 
-> **Gotcha #4.6b (imagen ausente)**: si el job pasa `RUNNABLE → STARTING → FAILED` con `reason=Task failed to start` y `container.reason=CannotPullImageManifestError: manifest unknown`, el tag que pinea la job-def NO existe en ECR (típico: bump de `trainer_image_tag` sin el `task ecr:build` correspondiente — ver Gotcha Parte 5). Desde esta versión el preflight `assert_jobdef_image` lo detecta antes de encolar. Verificá los tags reales con `aws ecr describe-images --repository-name ml-training --query 'imageDetails[].imageTags'` y construí el que falte: `task ecr:build IMG=trainer TAG=<tag>`.
+> **Imagen ausente:** verifica el digest del manifest y el ARN/revisión exactos de la Lambda. No selecciones la última revisión ACTIVE ni construyas una etiqueta distinta para esquivar el error.
+
+#### 4.6.4 Agregar atajos después de completar el recorrido
+
+Los módulos `infra`, `ops`, `ecr` y `batch` ya están creados e incluidos. Ahora agrega los atajos que reúnen el recorrido comprobado; conserva las tareas locales.
+
+Los includes se incorporaron en #4.1.3, #4.1.6, #4.4 y #4.6. El namespace `local:` es opcional para buckets sandbox; no es una dependencia del despliegue productivo. Falta la ultima capa: los **atajos de runbook** que
+encadenan namespaces, `data:upload` (#4.1.8.2) y el menu `default` (#4.1.8.1).
+
+**Nada del Tramo I se borra.** Los dos atajos que chocarian con una clave local van
+namespaced (**`prod:status`**, **`prod:urls`**): el `status` de docker compose y el de
+Terraform son distintos y se usan el mismo dia. La unica clave que cambia es `default`.
+
+> **SUFFIX lazy** — Task evalua las vars `sh:` del `vars:` raiz en **cada** invocacion,
+> incluso `task --list`. Poner ahi el sufijo de Account ID exigiria credenciales AWS para
+> listar tasks, asi que se computa por-tarea, dentro de `destroy` y `nuke`.
+
+Vars que agrega esta capa — el inventario que vacia `destroy`, en un solo lugar:
+
+➕ **AGREGAR dentro del `vars:` existente de `Taskfile.yml`:**
+
+```yaml
+  S3_BUCKETS: "data artifacts"
+  ECR_REPOS: '{{.PROJECT}} {{.PROJECT}}-mlflow {{.PROJECT}}-api {{.PROJECT}}-ui'
+```
+
+➕ **AGREGAR estas tareas al final del `tasks:` existente de `Taskfile.yml`**, después de completar #4.6:
+
+```yaml
+  # ── AWS · atajos high-level (encadenan infra:/ecr:/batch:/ops:) ───────────
+
+  deploy:
+    desc: "Preparar release y plan completo después del bootstrap; revisar y ejecutar infra:apply"
+    cmds:
+      - task: ecr:build-all
+      - task: infra:plan
+
+  smoke:
+    desc: "Probar la infraestructura ya aplicada, sin desplegar ni promover"
+    cmds:
+      - task: ops:up
+      - task: batch:smoke
+
+  wake:
+    desc: "AWS: encender stack (idempotente)"
+    cmds:
+      - task: ops:up
+
+  sleep:
+    desc: "AWS: apagar stack (pausa corta 1-2 noches; para idle largo usar teardown)"
+    cmds:
+      - task: ops:down
+
+  prod:status:
+    desc: "AWS: outputs de Terraform + estado del cluster + URLs publicas"
+    cmds:
+      - 'echo "=== Terraform outputs ==="'
+      - task: infra:output
+      - 'echo ""'
+      - 'echo "=== Cluster ==="'
+      - task: ops:status
+      - task: infra:urls
+
+  prod:urls:
+    desc: "AWS: imprime las URLs publicas de produccion (derivadas del ALB)"
+    cmds:
+      - task: infra:urls
+
+  backups:
+    desc: "AWS: lista los backups del RDS que pueden consumir deploy/rebuild"
+    cmds:
+      - task: ops:backups
+
+  teardown:
+    desc: "AWS: pausa con backup y mantenimiento; conserva identidad, red y almacenamiento"
+    cmds:
+      - task: ops:teardown
+
+  rebuild:
+    desc: "AWS: volver de pausa con backup y verificar servicios"
+    cmds:
+      - task: ops:rebuild
+
+  destroy:
+    desc: "Retiro definitivo: preparar plan de destrucción para revisión (#8.7)"
+    cmds:
+      - terraform -chdir={{.TF_DIR}} plan -destroy -out=retirement.tfplan
+
+  nuke:
+    desc: "Retiro definitivo: seguir #8.7; nunca borrar el state automáticamente"
+    cmds:
+      - 'echo "Revisar #8.7: preservar evidencias, respaldos y state; no hay purga automática"'
+      - exit 1
+
+```
+
+##### 4.6.4.1 Expandir el `default` (menu unico local + AWS)
+
+♻️ **REEMPLAZAR únicamente `tasks.default` en `Taskfile.yml`**, después de incorporar los atajos anteriores. Conserva todas las demás tareas.
+
+El `default` mínimo de local #4.6.1.1 lista las tareas disponibles. Aquí se reemplaza solo esa tarea por un menú de referencia local y AWS, ordenado por
+ciclo de vida (bootstrap / primer stand-up / dia a dia / semanal-limpieza), para que `task`
+sin args siga siendo el unico comando que hay que recordar:
+
+```yaml
+  default:
+    desc: "Menu: quickstart local (4 comandos) + ciclo AWS. Catalogo completo: task --list"
+    silent: true
+    cmds:
+      # Menu curado para alguien que llega nuevo: primero la secuencia exacta que
+      # lleva de un clone a un modelo entrenado, despues la referencia. El
+      # catalogo completo y exacto vive en `task --list`.
+      - |
+        cat <<'EOF'
+
+          ml_training · pronostico de productividad de cosecha (KG/JR_H) por variedad
+          Entrena XGBoost + LightGBM por variedad y elige un campeon por variedad.
+
+          ── PRIMERA VEZ · corre estos 4 comandos EN ORDEN (~15 min) ───────────────
+            1  task setup                             .env + bucket S3 (una sola vez)
+            2  task build                             imagenes + stack arriba (~5 min)
+            3  task data:split                        genera el Excel de entrenamiento
+            4  task local:smoke                       entrenamiento + verificación del intento
+            5  abri http://localhost:3000             UI; smoke no registra modelos
+
+            Cada comando termina en OK o te dice exactamente que falta. Antes del
+            paso 1 necesitas: Docker corriendo, `aws configure` hecho y el archivo
+            data/BD_HISTORICO_ACUMULADO.xlsx (`task setup` verifica los tres).
+
+          ── DIA A DIA ────────────────────────────────────────────────────────────
+            task up                   levanta el stack (sin rebuild)
+            task down                 lo apaga (Postgres conserva sus datos)
+            task build                rebuild: solo si cambiaste codigo o Dockerfile
+            task eda VARIETIES=POP    opcional: calidad de datos, sin entrenar
+            task lint                 ruff sobre src/ main.py scripts/ api/
+
+          ── ENTRENAR · task train VARIETIES=<var> TUNING=<perfil> ────────────────
+            TUNING=smoke   ~1 min    prueba de humo; NO registra modelo
+            TUNING=dev     ~30 min   perfil de trabajo local · DEFAULT si omitis TUNING
+            smoke y dev son los dos perfiles que corren en una laptop.
+            VARIETIES=POP (default) | POP,VENTURA | all
+            PARALLEL=3   variedades en paralelo — nunca mas que tus vCPU
+            SEED=42      semilla de reproducibilidad
+
+          ── VER COMO VA ──────────────────────────────────────────────────────────
+            task status   que servicio corre + URLs + como leer los logs
+            task urls     solo las URLs (UI, API, MLflow)
+            task --list   catalogo completo de tareas
+
+          ══ AWS / PRODUCCION ═════════════════════════════════════════════════════
+            Requiere infra/ pegado desde docs/02-produccion-aws.md (Partes 2 y 3)
+            y `source scripts/prod.env` en cada terminal nueva.
+
+          ── BOOTSTRAP · una vez por cuenta+region ────────────────────────────────
+            task infra:bootstrap        backend tfstate en S3
+            task infra:bootstrap-oidc   rol IAM para GitHub Actions
+
+          ── PRIMER STAND-UP · seguir #4.2–#4.6 ──────────────────────────────────
+            plan storage -> revisar -> apply -> subir datos -> build release
+            plan completo -> revisar -> apply con servicios a cero
+            bootstrap DB -> habilitar bandera -> arrancar MLflow
+            bootstrap identidades -> verificar auth -> ops:up -> batch:smoke
+            Cada apply consume su plan guardado. Ver comandos exactos en #4.
+
+          ── DIA A DIA EN AWS ─────────────────────────────────────────────────────
+            task deploy             prepara release + plan; luego revisar y task infra:apply
+            task smoke              prueba la infraestructura ya aplicada
+            task prod:status        estado y URLs HTTPS
+            task wake / task sleep  arranque / drain verificados
+            task batch:train VARIETIES=POP TUNING=prod
+            task batch:watch / task batch:logs FOLLOW=true
+            Promocion: identidad promoter + version explicita + revision (#7)
+
+          ── PAUSA Y RECUPERACION · despues de #8.0 ────────────────────────────────
+            task teardown   mantenimiento + backup + pausa; conserva recursos
+            task rebuild    vuelve de la pausa y verifica arranque
+            task backups    lista snapshots (no certifica restore)
+            task destroy    prepara plan de retiro; revisar #8.7
+
+        EOF
+```
+
+> **Por que ordenado por ciclo de vida** — "primer stand-up" repite la secuencia numerada de
+> #4.1.10, asi que `task` muestra que ejecutar y en que orden; los atajos van al pie como resumen.
+
+##### 4.6.4.2 `data:upload` — paridad del hydrate con Batch
+
+En AWS Batch el trainer no ve tu disco: `main.py::_hydrate_data_from_s3` baja el
+Excel acumulado desde `s3://$S3_DATA_BUCKET/$S3_DATA_KEY` al arrancar
+(contrato `s3_hydrate`, [`01-local.md` #4.13](01-local.md)). Esta task sube ese
+Excel para que el mismo camino funcione desde la laptop — útil para reproducir
+un fallo de Batch localmente antes de encolar un job.
+
+**Por qué no está en el Taskfile local**: en local `train` lee `./data` por
+bind-mount y el hydrate está apagado (sin `S3_DATA_BUCKET` en `.env`), así que
+la task no haría nada. Es código de paridad con producción, y por eso se pega
+acá. Va junto a `data:split`, para que `task --list` las muestre agrupadas.
+
+```yaml
+  data:upload:
+    desc: "Sube el Excel acumulado a s3://$S3_DATA_BUCKET/$S3_DATA_KEY. Habilita el hydrate S3 en local, igual que en Batch."
+    cmds:
+      # main.py::_hydrate_data_from_s3 baja este Excel al boot solo si
+      # S3_DATA_BUCKET+S3_DATA_KEY estan en .env; sin el objeto en S3 -> 404.
+      - |
+        : "${S3_DATA_BUCKET:?S3_DATA_BUCKET no esta en .env -> hydrate S3 desactivado; nada que subir (train leeria ./data)}"
+        KEY="${S3_DATA_KEY:-BD_HISTORICO_ACUMULADO.xlsx}"
+        if [ ! -f data/BD_HISTORICO_ACUMULADO.xlsx ]; then
+          echo "ERROR: data/BD_HISTORICO_ACUMULADO.xlsx no existe localmente."
+          exit 1
+        fi
+        aws s3 cp data/BD_HISTORICO_ACUMULADO.xlsx "s3://${S3_DATA_BUCKET}/${KEY}" --region "{{.REGION}}"
+```
+
+> El bucket `data` lo crea `task local:ensure-buckets` ([`01-local.md` #4.6.2](01-local.md))
+> en la cuenta sandbox, y el módulo `storage` de Terraform en la productiva.
+> `task setup` **no** lo crea: en local solo hace falta el de artifacts.
+
 
 ### 4.7 Confirmar suscripcion SNS
 
@@ -7435,7 +9135,7 @@ task teardown
 task rebuild
 ```
 
-`ops:up` es la misma task que usan los workflows CI auto-train. Hace pre-check `/health`, invoca `scheduler.start` si MLflow esta DOWN, y espera RDS available (12 min max) + ALB 200 (5 min max). El estado previo queda en `/tmp/wake-status` (`true|false`) para que el workflow decida si tiene que apagar al final.
+`ops:up` verifica el arranque a través del scheduler. `ops:down` cierra admisión, drena trabajos y detiene RDS; conserva ALB y NAT. No libera red ni destruye recursos automáticamente.
 
 #### 4.8.3 Destroy total
 
@@ -7467,7 +9167,85 @@ task nuke
 
 ---
 
+
+
 ## Parte 5 — Patch del trainer (emitir MAPE a CloudWatch)
+
+### 5.0 Protocolo de evaluación reproducible: no cambiarlo después de ver el ganador
+
+Conserva la implementación y los resultados ya corregidos del proyecto. Este paso añade el
+contrato de aceptación; no cambia imputadores, lags, familias de modelos ni hiperparámetros.
+
+**Orden de trabajo obligatorio:**
+
+1. Congela VersionId y SHA-256 del dataset, selección de filas, fechas de corte, unidad,
+   familias de features y presupuesto de búsqueda antes del experimento confirmatorio.
+2. Separa el bloque temporal futuro que se utilizará una sola vez para confirmar la decisión.
+   Si ya exploraste ese bloque para elegir features, se convierte en validación de desarrollo;
+   necesitas otro período no usado para confirmar la selección.
+3. Dentro del desarrollo, el outer temporal estima generalización y el inner temporal ajusta
+   Optuna. Imputación, lags, outliers y selección de features se ajustan en el fold de training.
+   Early stopping tampoco observa el outer test. Usa gap cuando ventanas, horizontes o demora
+   de etiquetas puedan cruzar la frontera; justifica su longitud con el proceso de datos.
+4. Compara candidato y baseline en las mismas observaciones, cortes y unidades. Conserva
+   predicciones OOF, identidad de fila y fold; no compares métricas agregadas de datasets distintos.
+5. Compara con el incumbent solo con procedencia compatible. Si no es compatible, evalúa ambos
+   modelos en un nuevo conjunto común antes de decidir, sin modificar el gate para que pasen.
+6. Registra también fallos y trials interrumpidos. Seed, librerías, plataforma, configuración y
+   presupuesto hacen una corrida rastreable; no garantizan igualdad bit a bit entre máquinas.
+7. Refita solo después de seleccionar el procedimiento. El modelo refitado no produce una nueva
+   métrica independiente al predecir las mismas filas usadas para ajustarlo.
+
+| Evidencia | Interpretación correcta | Condición de rechazo |
+|---|---|---|
+| MAE y WAPE | Error en unidad de negocio y ponderación agregada; WAPE requiere denominador no nulo | Métrica no finita o cambio de unidad |
+| MAPE | Porcentaje con regla de denominador mínimo declarada | Comparar MAPE con políticas de ceros distintas |
+| R² | Capacidad explicativa; puede ser negativo | Promover por MAPE sin revisar deterioro de R² |
+| Baseline skill | Mejora contra un baseline temporal calculado con información pasada | Baseline calculado usando test o signo interpretado al revés |
+| Folds temporales | Estabilidad entre períodos, no solo promedio | Fold omitido o evidencia temporal ausente |
+| Slices | Variedad, fundo, formato, temporada y volumen | Ocultar un segmento material detrás del promedio |
+| Intervalos | Cobertura y anchura sobre datos no usados para calibrarlos | Bandas in-sample o cobertura sin tamaño muestral |
+| Intervalo de mejora | Remuestreo por bloques temporales/unidades dependientes cuando corresponda | Bootstrap iid aplicado a filas dependientes sin justificación |
+
+Una mejora exploratoria es una hipótesis. Si probaste múltiples familias sobre los mismos
+folds, nested tuning no elimina el sesgo de esa selección externa. Mantén la distinción entre
+experimento diagnóstico, selección y confirmación; no renombres un diagnóstico como holdout.
+
+### 5.0.1 Registrar la política efectiva sin duplicar umbrales
+
+▶️ **EJECUTAR — entorno Python del release, antes del entrenamiento confirmatorio:**
+
+```bash
+python - <<'PY_POLICY'
+import json
+from src import config as c
+names = [
+    "CHAMPION_MAX_MAPE", "CHAMPION_MAX_GAP", "CHAMPION_MAX_GAP_REL",
+    "CHAMPION_MIN_BASELINE_SKILL", "CHAMPION_MAX_TEMPORAL_MAPE",
+    "CHAMPION_MIN_TEMPORAL_BASELINE_SKILL", "MIN_TEMPORAL_FOLDS",
+    "PROMOTION_MIN_MAPE_IMPROVEMENT_PP", "PROMOTION_MIN_R2_IMPROVEMENT",
+    "REQUIRE_TEMPORAL_GATE", "MAPE_MIN_DENOM", "RANDOM_STATE",
+]
+print(json.dumps({name: getattr(c, name) for name in names}, sort_keys=True, indent=2))
+PY_POLICY
+```
+
+Guarda esta salida como evidencia del release y registra además los overrides por variedad.
+No cambies esos umbrales durante la promoción. El proceso promotor debe cargar la misma política
+que la evaluación; un cambio de política es una nueva decisión versionada y revisada.
+
+### 5.0.2 Calibración y límites de incertidumbre
+
+Calibra con residuos OOF temporales compatibles con el procedimiento que se sirve, sin reutilizar
+el test final para ajustar cuantiles. Documenta nominal, cobertura observada, anchura, número de
+observaciones y período por variedad. Reporta grupos pequeños como evidencia insuficiente.
+La dependencia temporal y el cambio de distribución impiden prometer cobertura incondicional:
+compruébala de nuevo cuando maduren las etiquetas. No inventes una banda si falta calibración.
+
+Cold-start y categorías desconocidas siguen la política ya implementada; registra cuándo se
+aplicó. No cambies esa política al desplegar ni presentes una ampliación heurística de banda
+como una calibración nueva. El artefacto de calibración debe viajar con la misma versión del modelo.
+
 
 > [!NOTE]
 > **El código de esta Parte YA ESTÁ en el repo** (`src/utils/cloudwatch_metrics.py` +
@@ -7480,164 +9258,62 @@ Sin este patch, las alarmas de `module.monitoring` (#3.8) escuchan un namespace 
 
 ### Mapa del camino — Parte 5
 
-**En esta Parte: ~15 min** (10 de rebuild+push+apply+smoke, 5 de edición si tocás código).
-**Saltarla no rompe nada** — solo perdés la señal de alarma.
+Audita la implementación existente → comprueba IAM/namespace → publica un nuevo release
+solo si cambió el código → identifica una corrida → compara datapoints con su run.
+Conserva la política y el código ya corregidos. Esta sección no te pide reescribirlos.
 
-**Antes de empezar, los 3 prerrequisitos**:
+### 5.1 Verificar la implementación existente sin reemplazarla
 
-- Smoke de la Parte 4 verde (`task batch:smoke` → SUCCEEDED).
-- Alarmas creadas en la Ola C4: `aws cloudwatch describe-alarms --alarm-name-prefix ml-training-mape-` lista N alarmas.
-- El trainer corre en local: `task train VARIETIES=POP TUNING=smoke` termina en exit 0.
-
-```mermaid
-flowchart TD
-    P1["1. Localizar insert point<br/><i>champion.oof_mape tras quality gate</i>"]
-    P2["2. Crear src/utils/cloudwatch_metrics.py<br/><i>Gate por AWS_BATCH_JOB_ID (no-op local)</i>"]
-    P3["3. Invocar emit_mape_metric() en variety_runner.py<br/><i>1 import + 1 línea</i>"]
-    P4["4. Verify local<br/><i>docker compose run trainer → exit 0,<br/>log SIN 'CloudWatch MAPE=...'</i>"]
-    P5["5. Re-build + push + apply + smoke<br/><i>task ecr:build TAG=v0.2.0 → bump tfvars →<br/>task infra:apply TARGET=module.batch → task batch:smoke</i>"]
-    GATE["✅ Gate Parte 5<br/>CloudWatch namespace<br/>'ml-training/Training' con<br/>datapoints dim=variety"]
-
-    P1 --> P2 --> P3 --> P4 --> P5 --> GATE
-
-    style GATE fill:#d4edda,stroke:#155724
-```
-
-**Reglas de esta Parte:**
-
-- **No toques infra hasta pasar el paso 4** (verify local). Un patch mal importado se ve en 2 s con
-  `python3 -m py_compile`, no en 12 min de Batch fallido.
-- **No dejes el tag en `latest`**: ECR sobrescribe el digest y perdés el rollback rápido.
-- El gate por `AWS_BATCH_JOB_ID` (y no por `S3_ARTIFACTS_BUCKET`) es a propósito: compose siempre
-  tiene el bucket seteado y los runs locales contaminarían el namespace de prod.
-
-**Dónde está cada paso:** 1 → #5.1 · 2 → #5.2 · 3 → #5.3 · 4 → #5.4 · 5 → #5.5.
-
-> **Gotcha Parte 5 (bump y build son DOS pasos; el orden importa)**: el tag trainer vive en dos sitios — `terraform.tfvars` (lo que la job-def referencia) y ECR (lo que existe para pullear). Desincronizarlos rompe de dos formas opuestas:
->
-> - **Build sin bump**: corres `task ecr:build IMG=trainer TAG=v0.2.0` pero olvidás editar `terraform.tfvars` → la imagen está en ECR pero el job-def sigue en el tag viejo y CloudWatch sigue vacío.
-> - **Bump sin build**: editás `terraform.tfvars = "v0.2.0"` + `task infra:apply` pero nunca construís ese tag → la job-def apunta a un manifest inexistente y el job **falla al arrancar** con `CannotPullImageManifestError: manifest unknown` (`reason=Task failed to start`, tras ~3 min en RUNNABLE/STARTING).
->
-> **Mitigaciones ya integradas** (no hace falta acordarse a mano):
-> - `task ecr:build-all` (y por ende `task deploy`) lee `trainer_image_tag` de `terraform.tfvars` y construye el trainer con ESE tag — el stand-up completo queda auto-consistente.
-> - `task batch:train` corre `assert_jobdef_image` (en `tasks/lib/batch_wait.sh`) antes de encolar: si la job-def apunta a un tag ausente en ECR, aborta en ~2s con el comando exacto a correr, en vez de quemar ~3 min en un Batch fallido.
->
-> Si bumpeás el tag a mano fuera de `build-all`, los DOS pasos siguen siendo tuyos: `task ecr:build IMG=trainer TAG=<nuevo>` **y** editar `terraform.tfvars` + `task infra:apply TARGET=module.batch`. Validá con `aws ecr describe-images --repository-name ml-training --query 'imageDetails[].imageTags'`. Commit: `feat(monitoring): emit MAPE custom metric a CloudWatch con dim=variety`.
-
-### 5.1 Donde se inserta
-
-El patch crea `src/utils/cloudwatch_metrics.py::emit_mape_metric()` y lo invoca al final de `train_variety()` en `src/orchestration/variety_runner.py`, justo despues del quality gate (donde el log dice "CAMPEON pasa quality gate" o "RECHAZADO por calidad operativa") y antes de generar el Excel/Dashboard.
-
-**Por que aca y no en `runners.py`**: el `champion` existe como objeto `ModelResult` (dataclass del paso 05) solo dentro de `train_variety`. En `runners.py` solo se ve el dict agregado. **Por que `champion.oof_mape` y no `champion.full_mape`**: la alarma mide degradacion en datos no vistos (OOF) — `full_mape` es in-sample (optimista) y mete ruido cuando el modelo memoriza el train.
-
-### 5.2 Crear `src/utils/cloudwatch_metrics.py`
-
-```python
-"""Emite custom metrics a CloudWatch.
-
-Solo se activa cuando el trainer corre dentro de AWS Batch (detectado via
-`AWS_BATCH_JOB_ID`, env var que el servicio Batch inyecta automaticamente y
-NO existe en local). En docker compose local es no-op silencioso, evitando
-contaminar el namespace prod con datos de smoke tests.
-"""
-from __future__ import annotations
-
-import logging
-import os
-from typing import Final
-
-log = logging.getLogger(__name__)
-
-NAMESPACE: Final[str] = "ml-training/Training"
-
-def emit_mape_metric(variety: str, mape_value: float) -> None:
-    """Publica MAPE a CloudWatch con dimension `variety`.
-
-    No falla el training si la publicacion falla (best-effort).
-    """
-    if not os.environ.get("AWS_BATCH_JOB_ID"):
-        return
-
-    try:
-        import boto3
-    except ImportError:
-        log.warning("boto3 no instalado, skip CloudWatch metric")
-        return
-
-    try:
-        cw = boto3.client("cloudwatch")
-        cw.put_metric_data(
-            Namespace=NAMESPACE,
-            MetricData=[{
-                "MetricName": "MAPE",
-                "Dimensions": [{"Name": "variety", "Value": variety}],
-                "Value":      float(mape_value),
-                "Unit":       "Percent",
-            }],
-        )
-        log.info("CloudWatch MAPE=%.4f emitido (variety=%s)", mape_value, variety)
-    except Exception as exc:
-        log.warning("CloudWatch put_metric_data fallo: %s", exc)
-```
-
-> **Por qué gatear en `AWS_BATCH_JOB_ID` y no en `S3_ARTIFACTS_BUCKET`**: el compose local declara `S3_ARTIFACTS_BUCKET` como requerido (`:?`), así que en local SIEMPRE está seteada — gatear ahí haría que el smoke local publique a CloudWatch prod con las creds del bind-mount `~/.aws`. `AWS_BATCH_JOB_ID` solo existe dentro del container de Batch — gate seguro contra contaminación.
-
-Verificar: `python3 -m py_compile src/utils/cloudwatch_metrics.py` no debe imprimir nada.
-
-### 5.3 Invocar desde el runner
-
-En `src/orchestration/variety_runner.py`:
-
-```python
-from src.utils.cloudwatch_metrics import emit_mape_metric
-
-emit_mape_metric(variety=variety, mape_value=champion.oof_mape)
-```
-
-**Importante**: la llamada se hace **siempre**, incluso si el quality gate rechaza el modelo (`mape_ok=False`). Eso es deliberado — un MAPE alto rechazado es justamente el caso que la alarma `ml-training-mape-<variety>` quiere capturar. Si solo se emitiera cuando el gate aprueba, las alarmas nunca dispararian en los runs malos.
-
-### 5.4 Verificar local que no rompe
+`src/utils/cloudwatch_metrics.py` y su llamada en `variety_runner.py` ya existen. Conserva
+estas correcciones: namespace derivado de `PROJECT` (o `CLOUDWATCH_METRIC_NAMESPACE`),
+emisión solo dentro de Batch y `champion.oof_mape`. No copies una versión histórica que
+fije `ml-training/Training` cuando tu proyecto usa otro prefijo.
 
 ```bash
-task train VARIETIES=POP TUNING=smoke
+rg -n 'emit_mape_metric|oof_mape' src/orchestration/variety_runner.py
+rg -n 'AWS_BATCH_JOB_ID|CLOUDWATCH_METRIC_NAMESPACE|PROJECT|put_metric_data' src/utils/cloudwatch_metrics.py
+task check
 ```
 
-El log NO debe tener "CloudWatch MAPE=..." (es Batch-only). El training termina exitoso y NO se contamina el namespace prod de CloudWatch.
+### 5.2 Verificar permisos y correspondencia de la señal
 
-### 5.5 Re-build + push + verificar end-to-end
+El job role de #3.8 incluye `cloudwatch:PutMetricData`. El namespace de la alarma debe
+coincidir con `${PROJECT}/Training`, métrica `MAPE`, dimensión `variety=POP`. Esta señal
+resume OOF de entrenamiento: no es el error de inferencias con etiquetas futuras. La
+publicación es best-effort; un job exitoso no demuestra que el datapoint llegó.
+
+### 5.3 Publicar solo si cambió el código
+
+Si corriges un hueco en tu implementación futura, revisa el diff, ejecuta `task check` y
+haz commit antes de construir. Sigue el mismo recorrido de release de #4.4:
 
 ```bash
-git add src/utils/cloudwatch_metrics.py src/orchestration/variety_runner.py
-git commit -m "feat(monitoring): emit MAPE custom metric a CloudWatch con dim=variety"
+task ecr:build-all
+task infra:plan
+task infra:apply
+```
 
-task ecr:build IMG=trainer TAG=v0.2.0
+### 5.4 Generar evidencia con un entrenamiento identificado
 
-task infra:apply TARGET=module.batch
+Ejecuta un entrenamiento deliberado mediante #4.6/#7.0, conserva jobId, request_key y
+run_id, y anota inicio/fin UTC. No repitas un submit solo porque la métrica tarda en aparecer.
+Un smoke verifica transporte; no convierte su MAPE en evidencia de calidad productiva.
 
-task batch:smoke
+### 5.5 Leer la ventana de métricas y decidir
 
-aws cloudwatch list-metrics \
-    --namespace "ml-training/Training" \
-    --metric-name MAPE \
-    --dimensions Name=variety,Value=POP \
-    --query 'Metrics[]' --output table
-
+```bash
 aws cloudwatch get-metric-statistics \
-    --namespace "ml-training/Training" \
-    --metric-name MAPE \
-    --dimensions Name=variety,Value=POP \
-    --start-time "$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)" \
-    --end-time   "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    --period 60 \
-    --statistics Maximum \
-    --query 'Datapoints'
+  --namespace "${PROJECT}/Training" --metric-name MAPE \
+  --dimensions Name=variety,Value=POP \
+  --start-time "$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)" \
+  --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --period 60 --statistics Maximum --query Datapoints
 ```
 
-Si trae un valor, la alarma `ml-training-mape-pop` ya tiene datos y va a dispararse cuando supere `mape_alarm_threshold` (default 25%).
-
-> **Gotcha #5.x (CloudWatch)**: si `Datapoints` vuelve vacío, confirmar que `terraform.tfvars` tenga el tag nuevo y `module.batch` se re-aplicó. Commit: `feat(runner): invocar emit_mape_metric post-quality-gate`.
-
-> **Orden de pasos según el path**: la secuencia manual de arriba construye el tag *antes* de pinearlo en `terraform.tfvars` — orden seguro. Si en cambio usás el stand-up completo (`task deploy` → `task ecr:build-all`), `build-all` **lee** `trainer_image_tag` de `terraform.tfvars`, así que ahí el bump de tfvars va PRIMERO y el build lo sigue automáticamente. En ambos paths, `task batch:train` valida con `assert_jobdef_image` que el tag exista en ECR antes de encolar.
+Compara el valor con `business_oof_mape` del run en esa ventana. Si hubo varios jobs,
+`Maximum` no identifica por sí solo cuál produjo la muestra: usa logs y timestamps.
+Sin datapoints, revisa IAM, namespace, región y logs de publicación; marca la observabilidad
+pendiente, no la calidad como aprobada. Continúa en #10.6 con drift y etiquetas reales.
 
 ---
 
@@ -7669,7 +9345,7 @@ flowchart TD
     P3["3. gh variable set ×9<br/><i>AWS_REGION, role ARNs, ECR,<br/>ALB DNS, ALERT_EMAIL...<br/>Secrets = 0 (OIDC)</i>"]
     P4["4. Crear deploy.yml<br/><i>push main → lint + build + push +<br/>plan + apply (5 jobs)</i>"]
     P5["5. Crear training.yml<br/><i>workflow_dispatch + auto-train<br/>on push (action=train|promote)</i>"]
-    P6["6. Crear destroy.yml<br/><i>3 modos: TEAR-DOWN / DESTROY / NUKE<br/>+ confirm textual + approval</i>"]
+    P6["6. Crear operations.yml<br/><i>pausa con backup / vuelta<br/>+ approval</i>"]
     P7["7. Branch protection<br/><i>main: require PR + deploy.yml verde</i>"]
     GATE["✅ Gate Parte 6<br/>Push trivial a main →<br/>deploy.yml verde → ALB 200"]
 
@@ -7681,7 +9357,7 @@ flowchart TD
 **Reglas de esta Parte:**
 
 - **Escribí los 3 workflows, no uno solo**: `deploy.yml` mueve código+infra, `training.yml` dispara
-  modelos, `destroy.yml` baja con auditoría. Si falta uno, esa operación queda a mano.
+  modelos, `operations.yml` pausa con backup y vuelve con verificación. Si falta uno, esa operación queda a mano.
 - **No uses `gh secret set` nunca acá**: todo va como `gh variable set`, porque OIDC reemplaza las
   access keys. Si sentís que necesitás un secret de AWS, frená — lo que falta es un permiso en el rol.
 - **No saltees branch protection (#6.6)**: sin ella se puede pushear a main salteando el CI.
@@ -7706,6 +9382,105 @@ task infra:output-raw NAME=gha_deploy_role_arn; echo
 task infra:output-raw NAME=gha_train_role_arn;  echo
 ```
 
+### 6.0.1 Crear la dependencia de promoción antes del workflow
+
+📝 **CREAR/COPIAR `scripts/promote_model.py`:** conserva la implementación siguiente para los
+consumidores de CI y `ops:promote`. La aceptación de su política se verifica en la Parte 7.
+No actives una promoción automática antes de completar sus gates.
+
+```python
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+from urllib.parse import urlparse
+
+
+def verify_frozen_candidate(client, model_name, version):
+    import hashlib
+    import json
+    import tempfile
+    from pathlib import Path
+
+    import mlflow
+
+    candidate = client.get_model_version(model_name, version)
+    frozen = client.get_run(candidate.run_id)
+    experiment = client.get_experiment_by_name("approved-candidates")
+    if experiment is None or frozen.info.experiment_id != experiment.experiment_id:
+        raise ValueError("El candidato no pertenece al experimento protegido")
+    with tempfile.TemporaryDirectory() as directory:
+        manifest_path = Path(
+            client.download_artifacts(candidate.run_id, "model-files.json", directory)
+        )
+        raw = manifest_path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != frozen.data.tags.get("frozen_model_sha256"):
+            raise ValueError("Manifest del modelo alterado")
+        expected = json.loads(raw)
+        local = Path(
+            mlflow.artifacts.download_artifacts(artifact_uri=candidate.source, dst_path=directory)
+        )
+        actual = {
+            f.relative_to(local).as_posix(): hashlib.sha256(f.read_bytes()).hexdigest()
+            for f in local.rglob("*")
+            if f.is_file()
+        }
+        if actual != expected:
+            raise ValueError("El contenido del modelo no coincide con sus hashes")
+    return candidate
+
+
+def main() -> None:
+    import mlflow
+
+    from src.orchestration.promotion import promote_registered_model
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("model_name")
+    parser.add_argument("version")
+    parser.add_argument("--tf-dir", default="infra/envs/prod")
+    parser.add_argument("--validate-only", action="store_true")
+    args = parser.parse_args()
+    if not args.version.isdigit() or int(args.version) <= 0:
+        parser.error("version debe ser una versión positiva explícita")
+    uri = os.environ.get("MLFLOW_TRACKING_URI")
+    if not uri:
+        uri = subprocess.check_output(
+            ["terraform", f"-chdir={args.tf_dir}", "output", "-raw", "tracking_uri"],
+            text=True,
+        ).strip()
+    parsed = urlparse(uri)
+    if parsed.scheme != "https" and parsed.hostname not in {"localhost", "127.0.0.1"}:
+        parser.error("La promoción remota requiere HTTPS; no usar el HTTP de service discovery")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        parser.error("La URI canónica no contiene credenciales, query ni fragment")
+    mlflow.set_tracking_uri(uri)
+    verify_frozen_candidate(mlflow.MlflowClient(), args.model_name, args.version)
+    promote_registered_model(
+        mlflow.MlflowClient(),
+        args.model_name,
+        args.version,
+        uri,
+        validate_only=args.validate_only,
+    )
+    print(
+        f"OK {'validado' if args.validate_only else 'promovido'} {args.model_name} v{args.version}"
+    )
+
+
+if __name__ == "__main__":
+    main()
+```
+
+✅ **VALIDAR — terminal local:**
+
+```bash
+python -c 'from pathlib import Path; compile(Path("scripts/promote_model.py").read_text(), "scripts/promote_model.py", "exec")'
+```
+
+Resultado: sintaxis Python válida; no consulta MLflow ni modifica aliases.
+
 ### 6.1 Filosofia: Task = single source of truth
 
 **Regla al escribir los workflows: no pongas lógica en el YAML.** Todo vive en `Taskfile.yml` +
@@ -7720,7 +9495,7 @@ el mismo comando.
 | Operacion | Herramienta | Por que |
 |---|---|---|
 | Crear VPC, RDS, Batch queue, Lambda, alarmas | **Terraform** (`infra/modules/*`) | Declarativo, idempotente, state |
-| Build + push imagen a ECR | **Task** (`task ecr:build-all`) | Imperativo, encadena docker + ECR login + tag dual |
+| Build + push imagen a ECR | **Task** (`task ecr:build-all`) | Construye una vez, escanea y registra cuatro digests |
 | Submit Batch job + polling hasta SUCCEEDED | **Task** (`task batch:train`) | Encadena `lambda invoke` + `jq` + `describe-jobs` con loop |
 | Apply Terraform en oleadas + smoke | **Task** (`task deploy`) | Orquesta oleadas A+B+C |
 | Wake / sleep RDS+Fargate | **Task** (`task wake`/`sleep`) | `ops:up` idempotente con polling RDS+ALB |
@@ -7728,7 +9503,7 @@ el mismo comando.
 | Approval antes de deploy o promote | **GHA `environment: production`** | Solo GHA tiene approval gates |
 | Cron Mi+Ju 08-16 PET encender/apagar | **EventBridge + Lambda** (`scheduler.py`) | Serverless, sin runner |
 | Quality gate + comparación vs `@champion` | **Task** (`task ops:promote`) llamado por GHA | Lógica reutilizable y auditable |
-| Apagar todo con confirmacion textual | **GHA workflow** (`destroy.yml`) + **Task** | Confirmacion + approval son features GHA; logica en Task |
+| Apagar todo con confirmacion textual | **GHA workflow** (`operations.yml`) + **Task** | Confirmacion + approval son features GHA; logica en Task |
 
 #### 6.1.2 Anti-patrones (cuando NO meter en Taskfile)
 
@@ -7740,674 +9515,363 @@ el mismo comando.
 
 Regla: si un task no (a) encadena >=2 cosas, (b) usa vars computadas, o (c) agrega idempotencia/polling — no justifica el namespace.
 
-### 6.2 Variables y secrets de GitHub
+### 6.2 Variables, secretos y prerrequisitos de GitHub
 
-**Corré los 9 `gh variable set` de abajo** (o cargalos por UI en Settings → Secrets and variables →
-Actions). **Secrets: ninguno** — OIDC reemplaza las access keys.
+Esta Parte se materializa **después** del primer bootstrap manual, con el código de las
+Partes 0–5 guardado, formateado y comprometido en Git. No ejecuta el bootstrap de usuarios
+ni la aceptación científica de un modelo. OIDC elimina access keys, no los secretos de
+configuración ni las credenciales de MLflow.
 
-| Nombre | Valor |
-|---|---|
-| `AWS_REGION` | `us-east-1` |
-| `AWS_GHA_DEPLOY_ROLE_ARN` | `arn:aws:iam::<account>:role/ml-training-gha-deploy` |
-| `AWS_GHA_TRAIN_ROLE_ARN` | `arn:aws:iam::<account>:role/ml-training-gha-train` |
-| `ECR_TRAINER` | `<account>.dkr.ecr.us-east-1.amazonaws.com/ml-training` |
-| `MLFLOW_ALB_DNS` | output de terraform `alb_dns` (sin `http://`) — **se vuelve obsoleta en cada `rebuild`**, ver aviso abajo |
-| `PROJECT` | `ml-training` |
-| `ALERT_EMAIL` | email para SNS (`TF_VAR_alert_email`) |
-| `CONSUMER_ORG` | org del repo consumer (`TF_VAR_consumer_org`) |
-| `CONSUMER_REPO` | nombre del repo consumer (`TF_VAR_consumer_repo`) |
+Configura las variables `AWS_REGION`, `PROJECT`, `EXPECTED_ACCOUNT_ID`,
+`AWS_GHA_DEPLOY_ROLE_ARN` y `AWS_GHA_TRAIN_ROLE_ARN` con los outputs de tu cuenta.
+Crea el environment `production`, permite despliegues solamente desde `main` y exige
+revisores. Mantén las acciones y dependencias fijadas en tu revisión del release.
+
+Crea dos secretos mediante entrada estándar desde la terminal del operador:
 
 ```bash
-gh variable set AWS_REGION              -b "us-east-1"
-gh variable set AWS_GHA_DEPLOY_ROLE_ARN -b "$(task infra:output-raw NAME=gha_deploy_role_arn)"
-gh variable set AWS_GHA_TRAIN_ROLE_ARN  -b "$(task infra:output-raw NAME=gha_train_role_arn)"
-gh variable set ECR_TRAINER             -b "${ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com/ml-training"
-gh variable set MLFLOW_ALB_DNS          -b "$(task infra:output-raw NAME=alb_dns)"
-gh variable set PROJECT                 -b "ml-training"
-gh variable set ALERT_EMAIL             -b "abantodca@gmail.com"
-gh variable set CONSUMER_ORG            -b "abantodca"
-gh variable set CONSUMER_REPO           -b "ml_serving"
+gh secret set PRODUCTION_TFVARS < infra/envs/prod/terraform.tfvars
+python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())' | gh secret set PLAN_FERNET_KEY
 ```
 
-> **No dejes `ALERT_EMAIL`, `CONSUMER_ORG` ni `CONSUMER_REPO` para después**: sin ellas, el primer
-> `infra-apply` en CI falla con `variable required value not provided`.
+`PRODUCTION_TFVARS` debe contener los valores **ya comprobados**, incluida
+`database_bootstrap_complete=true`, dominio, zona, CIDRs, prefijos de modelos y perfil de red.
+No incluye `release_images`: esos digests llegan del manifest de cada build. Conserva
+`.terraform.lock.hcl` en Git, excluye `release/`, `*.tfplan`, `*.target`, tfvars y los ZIP
+generados tanto de Git como de los contextos Docker. El runner necesita Trivy antes del build.
 
-> [!WARNING]
-> **`MLFLOW_ALB_DNS` caduca en cada `rebuild`.** El ALB se recrea con otro DNS (#8.6) y
-> `mlflow_uri()` (#4.1.7) **prioriza esta variable sobre `terraform output`** — en CI es la única
-> fuente, porque `gha-train` no tiene permisos sobre el bucket del tfstate. Si no la refrescás, el
-> `training.yml` del miércoles siguiente apunta a un ALB que ya no existe.
-> Por eso `task deploy` y `task rebuild` llaman a `ops:publish-alb-var`, que la republica sola. Esa
-> task es **best-effort**: si `gh` no está autenticado en tu máquina te imprime el comando y sigue —
-> corrélo vos:
->
-> ```bash
-> gh variable set MLFLOW_ALB_DNS -b "$(task infra:output-raw NAME=alb_dns)"
-> ```
->
-> El mismo cuidado aplica en local: si tenés `MLFLOW_ALB_DNS` exportada en la shell, gana sobre el
-> output de Terraform y vas a estar hablándole al ALB viejo sin ningún error visible.
+El rol deploy de #3.11 tiene permisos amplios para bootstrap. Antes de habilitar CI en una
+cuenta compartida revisa su alcance; las variables `cicd_*_policy_json` por sí solas no
+restringen un recurso IAM. El workflow usa el trust de `main` para preparar el plan y el de
+`environment:production` para aplicarlo; nunca entrega credenciales a una PR.
+Comprueba el formato `sub` de tu repositorio (puede incluir IDs inmutables) y adapta los dos
+valores exactos de #3.1.2. [Referencia OIDC](https://docs.github.com/en/actions/reference/security/oidc).
 
-### 6.3 `deploy.yml` — lint + build + plan + apply
+### 6.3 `deploy.yml` — validar, construir una vez, revisar y aplicar ese plan
 
-**Creá `.github/workflows/deploy.yml`** con el archivo completo de #6.3.1. Se dispara en push a
-`main`, PR a `main` y `workflow_dispatch`, y tiene cinco jobs:
+El primer job valida sin AWS. En `main`, el segundo construye las cuatro imágenes, prepara
+el plan y cifra un paquete que contiene plan, manifest, tfvars y ZIP de Lambda. El tercer
+job espera la aprobación de `production`, recupera **ese mismo paquete** y aplica **ese mismo
+plan**, sin reconstruir ni volver a planificar. Un plan obsoleto falla: se prepara otro y se revisa.
+Los planes pueden contener secretos, incluso con campos marcados sensitive.
+[Plan guardado](https://developer.hashicorp.com/terraform/cli/commands/plan).
 
-| Job | Disparo | Que hace |
-|---|---|---|
-| `changes` | siempre | `dorny/paths-filter@v3` setea outputs `infra` (toco `infra/**`) y `trainer` (toco `src/**`, `main.py`, `Dockerfile`, `requirements.txt`). |
-| `lint` | siempre | `task lint` (ruff) + `task infra:validate-offline` (fmt + validate **sin** backend remoto: el job no asume ningún rol AWS). Sin job `test`: el repo no tiene `tests/` — [ADR-008](adr/ADR-008-ci-sin-tests-todavia.md). |
-| `build-and-push` | push main **AND** `trainer == 'true'` | Asume `gha-deploy`, `task ecr:build IMG=trainer`. |
-| `terraform-plan` | PR **AND** `infra == 'true'` | **Sin credenciales AWS**: `task infra:validate-offline` + comentario en el PR. Una PR nunca asume el rol de apply; el plan remoto exigiría un tercer rol de solo lectura (#10.2). |
-| `infra-apply` | push main **AND** `infra == 'true'` **AND** lint OK | `environment: production` (approval). `task deploy` con `TF_VAR_trainer_image_tag=sha-<sha>`. |
+#### 6.3.0 Helper de cifrado, antes del workflow
 
-<details>
-<summary><strong>3 decisiones no obvias del workflow</strong> — leelas antes de "simplificar" el YAML (opcional)</summary>
+📝 **CREAR/COPIAR `scripts/sealed_plan.py`:**
 
-> - **`if: always()` en `infra-apply`**: el job depende de `build-and-push`, que puede haberse skipped (PR sin cambios al trainer). Sin `always()`, GHA marca `infra-apply` como skipped. Con `always()` + check explicito `(success || skipped)`, el apply corre aunque solo cambie infra.
-> - **`cancel-in-progress` condicional**: en PRs queremos cancelar runs viejos (ahorra CI minutes); en push a main NO (un apply a medias deja state inconsistente).
-> - **Build directo en bucle, no via `task ecr:build-all`**: el job construye las **cuatro** imágenes con el mismo `sha-<12>` para que trainer, MLflow, API y UI compongan un release único y verificable. Se usa el bucle en vez de `build-all` porque `build-all` resuelve el tag del trainer leyéndolo de `terraform.tfvars` (#4.1.4), y en CI el tag lo manda el commit, no el archivo.
+```python
+"""Authenticated encryption of a sensitive Terraform plan for private CI artifacts."""
 
-</details>
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+
+
+def main():
+    from cryptography.fernet import Fernet
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["seal", "open"])
+    parser.add_argument("source", type=Path)
+    parser.add_argument("destination", type=Path)
+    args = parser.parse_args()
+    cipher = Fernet(os.environ["PLAN_FERNET_KEY"].encode())
+    data = args.source.read_bytes()
+    result = cipher.encrypt(data) if args.action == "seal" else cipher.decrypt(data)
+    args.destination.write_bytes(result)
+    args.destination.chmod(0o600)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+La revisión del plan se hace en los logs privados del job `prepare`; no publiques el plan
+completo ni `terraform show -json` en comentarios de PR. En repositorios públicos usa el
+flujo manual de #4 para la revisión sensible o un canal privado de revisión.
 
 #### 6.3.1 Archivo completo `.github/workflows/deploy.yml`
 
+📝 **CREAR/COPIAR `.github/workflows/deploy.yml`:**
+
 ```yaml
 name: Deploy
-
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
   workflow_dispatch: {}
-
 permissions:
-  id-token: write
   contents: read
-  pull-requests: write
-
 concurrency:
-  group: deploy-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+  group: production-lifecycle
+  cancel-in-progress: false
 jobs:
-  changes:
-    runs-on: ubuntu-latest
-    outputs:
-      infra:   ${{ steps.filter.outputs.infra }}
-      trainer: ${{ steps.filter.outputs.trainer }}
-      release: ${{ steps.filter.outputs.release }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
-        id: filter
-        with:
-          filters: |
-            infra:
-              - 'infra/**'
-              - '.github/workflows/deploy.yml'
-            trainer:
-              - 'src/**'
-              - 'scripts/**'
-              - 'main.py'
-              - 'Dockerfile'
-              - 'requirements.txt'
-              - 'requirements-dev.txt'
-              - 'pyproject.toml'
-            release:
-              - 'src/**'
-              - 'scripts/**'
-              - 'main.py'
-              - 'Dockerfile'
-              - 'api/**'
-              - 'ui-react/**'
-              - 'docker/**'
-              - 'requirements*.txt'
-              - 'pyproject.toml'
-
   lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with: { python-version: '3.13', cache: 'pip' }
+        with: {python-version: '3.12'}
       - uses: hashicorp/setup-terraform@v3
-        with: { terraform_version: 1.10.5 }
+        with: {terraform_version: 1.10.5, terraform_wrapper: false}
       - uses: arduino/setup-task@v2
-        with: { version: 3.x, repo-token: "${{ secrets.GITHUB_TOKEN }}" }
-      - name: Install Python deps
-        run: |
-          pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install -r requirements-dev.txt
-      - run: task lint
-      # validate-offline, NO infra:validate: este job no asume ningun rol AWS y
-      # `infra:validate` lleva deps:[_init], que hace sts:GetCallerIdentity + init
-      # contra el backend S3. Ver #4.1.3.
+        with: {version: 3.x}
+      - run: task dev:setup
+      - run: task check
       - run: task infra:validate-offline
-      # Valida el HCL que publica docs/02-produccion-aws.md. Sin esto, la guia
-      # (que no esta versionada como codigo) diverge del stack sin que nadie se entere.
-      - run: task infra:validate-docs
-
-  build-and-push:
-    needs: [lint, changes]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.release == 'true'
+  prepare:
+    needs: lint
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PROJECT: ${{ vars.PROJECT }}
+      EXPECTED_ACCOUNT_ID: ${{ vars.EXPECTED_ACCOUNT_ID }}
+      AWS_DEFAULT_REGION: ${{ vars.AWS_REGION }}
+      TF_DIR: infra/envs/prod
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - uses: hashicorp/setup-terraform@v3
+        with: {terraform_version: 1.10.5, terraform_wrapper: false}
       - uses: arduino/setup-task@v2
-        with: { version: 3.x, repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+        with: {version: 3.x}
+      - uses: aquasecurity/setup-trivy@v0.2.2
+        with: {version: v0.61.1}
+      - run: pip install boto3 cryptography
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_GHA_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
-      - name: Build once and publish the four release images
-        run: |
-          SHA12=$(git rev-parse --short=12 HEAD)
-          for image in trainer mlflow api ui; do
-            task ecr:build IMG="$image" TAG="sha-$SHA12"
-          done
+      - name: Private configuration
         env:
-          AWS_DEFAULT_REGION: ${{ vars.AWS_REGION }}
-          PROJECT: ${{ vars.PROJECT }}
-      - run: echo "::notice title=Pushed::release sha-$(git rev-parse --short=12 HEAD)"
-
-  terraform-plan:
-    needs: [lint, changes]
-    if: github.event_name == 'pull_request' && needs.changes.outputs.infra == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
-        with: { terraform_version: 1.10.5 }
-      - uses: arduino/setup-task@v2
-        with: { version: 3.x, repo-token: "${{ secrets.GITHUB_TOKEN }}" }
-      - name: Static Terraform validation (no AWS credentials on PRs)
-        id: plan
-        run: task infra:validate-offline
-      - uses: actions/github-script@v7
+          TFVARS: ${{ secrets.PRODUCTION_TFVARS }}
+        run: |
+          umask 077
+          test -n "$TFVARS"
+          printf '%s\n' "$TFVARS" > infra/envs/prod/terraform.tfvars
+      - run: task ecr:build-all
+      - run: task infra:plan
+      - name: Seal exact plan and local apply dependencies
+        env:
+          PLAN_FERNET_KEY: ${{ secrets.PLAN_FERNET_KEY }}
+        run: |
+          umask 077
+          python - <<'PY_PACKAGE'
+          import tarfile
+          from pathlib import Path
+          with tarfile.open('/tmp/reviewed.tar', 'w') as tar:
+              for name in ['release', 'infra/envs/prod/terraform.tfvars',
+                           'infra/envs/prod/release.auto.tfvars.json',
+                           'infra/envs/prod/reviewed.tfplan', 'infra/envs/prod/reviewed.target']:
+                  tar.add(name)
+              for path in Path('infra/modules').rglob('*.zip'):
+                  tar.add(path)
+          PY_PACKAGE
+          python -m scripts.sealed_plan seal /tmp/reviewed.tar /tmp/reviewed.enc
+      - uses: actions/upload-artifact@v4
         with:
-          script: |
-            const body = [
-              "### Terraform validation",
-              "",
-              "Formato, inicialización sin backend y `terraform validate`: OK.",
-              "",
-              "El plan remoto se ejecuta únicamente con un rol `plan` de solo lectura;",
-              "nunca con el rol privilegiado de apply desde una PR."
-            ].join("\n");
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: body
-            });
-
-  infra-apply:
-    needs: [lint, changes, build-and-push]
-    if: |
-      always() &&
-      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      needs.lint.result == 'success' &&
-      (needs.build-and-push.result == 'success' || needs.build-and-push.result == 'skipped') &&
-      (needs.changes.outputs.infra == 'true' || needs.changes.outputs.release == 'true')
+          name: reviewed-${{ github.sha }}
+          path: /tmp/reviewed.enc
+          retention-days: 1
+  apply:
+    needs: prepare
     runs-on: ubuntu-latest
     environment: production
-    concurrency:
-      group: tf-apply-${{ github.ref }}
-      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PROJECT: ${{ vars.PROJECT }}
+      EXPECTED_ACCOUNT_ID: ${{ vars.EXPECTED_ACCOUNT_ID }}
+      AWS_DEFAULT_REGION: ${{ vars.AWS_REGION }}
+      TF_DIR: infra/envs/prod
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - uses: hashicorp/setup-terraform@v3
+        with: {terraform_version: 1.10.5, terraform_wrapper: false}
+      - uses: arduino/setup-task@v2
+        with: {version: 3.x}
+      - run: pip install cryptography
+      - uses: actions/download-artifact@v4
+        with:
+          name: reviewed-${{ github.sha }}
+          path: /tmp/reviewed
+      - name: Restore approved package
+        env:
+          PLAN_FERNET_KEY: ${{ secrets.PLAN_FERNET_KEY }}
+        run: |
+          python -m scripts.sealed_plan open /tmp/reviewed/reviewed.enc /tmp/reviewed.tar
+          python - <<'PY_UNPACK'
+          import tarfile
+          with tarfile.open('/tmp/reviewed.tar') as tar:
+              tar.extractall('.', filter='data')
+          PY_UNPACK
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_GHA_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
-      - uses: hashicorp/setup-terraform@v3
-        with: { terraform_version: 1.10.5 }
-      - uses: arduino/setup-task@v2
-        with: { version: 3.x, repo-token: "${{ secrets.GITHUB_TOKEN }}" }
-      - name: task deploy (oleadas A+B+C)
-        env:
-          AWS_DEFAULT_REGION:       ${{ vars.AWS_REGION }}
-          PROJECT:                  ${{ vars.PROJECT }}
-          TF_VAR_alert_email:       ${{ vars.ALERT_EMAIL }}
-          TF_VAR_github_org:        ${{ github.repository_owner }}
-          TF_VAR_github_repo:       ${{ github.event.repository.name }}
-          TF_VAR_consumer_org:      ${{ vars.CONSUMER_ORG }}
-          TF_VAR_consumer_repo:     ${{ vars.CONSUMER_REPO }}
+      - name: Initialize backend without replacing provider selections
         run: |
-          SHA12=$(git rev-parse --short=12 HEAD)
-          if [ "${{ needs.changes.outputs.release }}" = "true" ]; then
-            export TF_VAR_trainer_image_tag="sha-$SHA12"
-            export TF_VAR_mlflow_image_tag="sha-$SHA12"
-            export TF_VAR_api_image_tag="sha-$SHA12"
-            export TF_VAR_ui_image_tag="sha-$SHA12"
-          fi
-          task deploy
-      - id: out
-        working-directory: infra/envs/prod
-        run: |
-          echo "alb_dns=$(terraform output -raw alb_dns)"                       >> $GITHUB_OUTPUT
-          echo "tracking_uri=$(terraform output -raw tracking_uri)"             >> $GITHUB_OUTPUT
-          echo "job_queue_spot=$(terraform output -raw job_queue_spot)"         >> $GITHUB_OUTPUT
-          echo "dispatcher=$(terraform output -raw dispatcher_function_name)"   >> $GITHUB_OUTPUT
-      - run: |
-          {
-            echo "## Despliegue aplicado"
-            echo ""
-            echo "| Recurso | Valor |"
-            echo "|---|---|"
-            echo "| MLflow UI | ${{ steps.out.outputs.tracking_uri }} |"
-            echo "| UI | http://${{ steps.out.outputs.alb_dns }}/app/ |"
-            echo "| API (Swagger) | http://${{ steps.out.outputs.alb_dns }}/docs |"
-            echo "| Batch queue Spot | ${{ steps.out.outputs.job_queue_spot }} |"
-            echo "| Lambda dispatcher | ${{ steps.out.outputs.dispatcher }} |"
-            echo ""
-            echo "**Trainer image tag:** \`sha-${{ github.sha }}\`"
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+          SUFFIX=$(bash scripts/aws-suffix.sh)
+          terraform -chdir=infra/envs/prod init -input=false -lockfile=readonly \
+            -backend-config="bucket=${PROJECT}-tfstate-${SUFFIX}" \
+            -backend-config="key=envs/prod/terraform.tfstate" \
+            -backend-config="region=${AWS_DEFAULT_REGION}" -backend-config=use_lockfile=true
+      - run: task infra:apply
 ```
 
-> **Hacé esto en GitHub UNA vez, antes del primer push**: Settings → Environments → New environment
-> → `production` → Required reviewers → agregate. Sin eso, `infra-apply` corre **sin approval**.
+✅ **Salida:** el run conserva commit, manifest y aprobación del plan. Completa el smoke de
+#4.6 y el checkpoint de serving #7.6 tras aplicar. `Deploy success` acredita apply, no calidad
+de un modelo ni una predicción válida.
 
-> El workflow publica trainer, MLflow, API y UI con el **mismo** `sha-<12>`, así que las cuatro
-> imágenes componen un release único: nunca queda una API nueva sirviendo un pipeline viejo.
+### 6.4 `training.yml` — entrenar sin promover ni apagar servicios compartidos
 
-> **Gotcha #6.3 (deploy)**: `AccessDenied for
-> sts:AssumeRoleWithWebIdentity` → el job no corre desde `main` ni desde
-> `environment:production`, o el environment tiene otro nombre.
-
-### 6.4 `training.yml` — train + auto-train + promote
-
-**Creá `.github/workflows/training.yml`** con el archivo de #6.4.1. Se dispara a mano
-(`workflow_dispatch`) o solo, cuando `Deploy` termina en success. Seis jobs:
-
-| Job | Disparo | Que hace |
-|---|---|---|
-| `detect` | siempre | Decide modo. Si `workflow_dispatch`: usa `inputs.action`. Si `workflow_run`: `git diff` entre el SHA y el ultimo `Deploy success` anterior (via `gh run list`) — si toco `src/`, `main.py`, `Dockerfile`, `scripts/`, `requirements.txt`: `mode=train`; sino `skip`. |
-| `wake-services` | `mode == 'train'` | `task ops:up` (idempotente). Outputs `mlflow_was_up=true/false`. |
-| `train` | `mode == 'train'` | `task batch:train VARIETIES=... TUNING=... WAIT=true`. |
-| `cool-down-and-stop` | `mode == 'train'` **AND** `mlflow_was_up == 'false'` | `task ops:down COOLDOWN=600`. **Solo apaga si nosotros lo levantamos**. |
-| `validate-promotion` | `mode == 'promote'` | Ejecuta gates automáticos sin mover aliases. |
-| `promote` | validación OK | Espera approval de `environment: production`, revalida y reasigna `@champion`. |
-
-<details>
-<summary><strong>3 decisiones no obvias</strong> — leelas antes de tocar este YAML (opcional)</summary>
-
-> - **`permissions: actions: read`**: el job `detect` corre `gh run list --workflow Deploy --status success` para encontrar el BASE_SHA correcto (cubre push de N commits y squash merges; `HEAD~1` fallaba).
-> - **Cool-down condicional**: si un humano ya prendio MLflow para mirar dashboards y dispara un train manual, no queremos apagarlo al terminar.
-> - **`train` NO hace `aws batch submit-job` directo**: seguridad. El rol `gha-train` solo tiene `lambda:InvokeFunction` sobre `dispatcher`. La validacion de payload (varieties whitelist, tuning whitelist) vive en Lambda.
-
-</details>
+El workflow solo admite entrenamiento. Congelar y promover requiere la identidad `promoter`,
+la revisión científica de #7 y conectividad HTTPS al ALB; se ejecuta desde la terminal autorizada
+con #7.0.2 y #7.5. No se entrega el secret de promoción al rol `gha-train`.
 
 #### 6.4.1 Archivo completo `.github/workflows/training.yml`
 
+📝 **CREAR/COPIAR `.github/workflows/training.yml`:**
+
 ```yaml
 name: Training
-
 on:
   workflow_dispatch:
     inputs:
-      action:     { type: choice, options: [train, promote], default: train, required: true }
-      varieties:  { type: string, default: 'all', description: '[train] CSV (POP,JUPITER) o "all"' }
-      tuning:     { type: choice, options: [smoke, dev, prod, prod_xl], default: prod }
-      model_name: { type: string, description: '[promote] ej: rnd-forest-POP' }
-      version:    { type: string, description: '[promote] version a promover' }
-      max_mape:   { type: string, default: '20', description: '[promote] umbral MAPE %' }
-
-  workflow_run:
-    workflows: ["Deploy"]
-    types: [completed]
-    branches: [main]
-
+      varieties: {type: string, default: 'all', required: true}
+      tuning: {type: choice, options: [smoke, dev, prod, prod_xl], default: smoke}
 permissions:
-  id-token: write
   contents: read
-  actions:  read
-
+  id-token: write
 concurrency:
-  group: training-${{ github.event.inputs.action || 'auto' }}
+  group: production-lifecycle
   cancel-in-progress: false
-
 jobs:
-  detect:
-    runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
-    outputs:
-      mode:      ${{ steps.decide.outputs.mode }}
-      varieties: ${{ steps.decide.outputs.varieties }}
-      tuning:    ${{ steps.decide.outputs.tuning }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-      - id: decide
-        env: { GH_TOKEN: "${{ github.token }}" }
-        run: |
-          set -e
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "mode=${{ inputs.action }}"                  >> $GITHUB_OUTPUT
-            echo "varieties=${{ inputs.varieties || 'all' }}" >> $GITHUB_OUTPUT
-            echo "tuning=${{ inputs.tuning || 'prod' }}"      >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          HEAD_SHA="${{ github.event.workflow_run.head_sha }}"
-          PREV_SHA=$(gh run list --workflow Deploy --branch main --status success --limit 20 --json headSha \
-            --jq "[.[] | select(.headSha != \"$HEAD_SHA\")] | .[0].headSha" 2>/dev/null || echo "")
-
-          if [ -n "$PREV_SHA" ] && [ "$PREV_SHA" != "null" ]; then
-            BASE_SHA="$PREV_SHA"
-          else
-            BASE_SHA="${HEAD_SHA}^"
-          fi
-
-          CHANGED=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" 2>/dev/null || echo "")
-          if echo "$CHANGED" | grep -qE '^(src/|main\.py|Dockerfile|requirements\.txt|scripts/)'; then
-            echo "mode=train"      >> $GITHUB_OUTPUT
-            echo "varieties=all"   >> $GITHUB_OUTPUT
-            echo "tuning=prod"     >> $GITHUB_OUTPUT
-          else
-            echo "mode=skip"       >> $GITHUB_OUTPUT
-            echo "::notice::Push no toco trainer, skip auto-train"
-          fi
-
-  wake-services:
-    needs: detect
-    if: needs.detect.outputs.mode == 'train'
-    runs-on: ubuntu-latest
-    outputs:
-      mlflow_was_up: ${{ steps.wake.outputs.was_up }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: arduino/setup-task@v2
-        with: { version: 3.x, repo-token: "${{ secrets.GITHUB_TOKEN }}" }
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.AWS_GHA_TRAIN_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
-      - id: wake
-        env:
-          MLFLOW_ALB_DNS: ${{ vars.MLFLOW_ALB_DNS }}
-          PROJECT: ${{ vars.PROJECT }}
-          STATUS_FILE: /tmp/wake-status
-        run: |
-          task ops:up
-          echo "was_up=$(cat $STATUS_FILE)" >> $GITHUB_OUTPUT
-
   train:
-    needs: [detect, wake-services]
-    if: needs.detect.outputs.mode == 'train'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 480
+    env:
+      PROJECT: ${{ vars.PROJECT }}
+      AWS_DEFAULT_REGION: ${{ vars.AWS_REGION }}
+      VARIETIES: ${{ inputs.varieties }}
+      TUNING: ${{ inputs.tuning }}
     steps:
       - uses: actions/checkout@v4
-      - uses: arduino/setup-task@v2
-        with: { version: 3.x, repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install boto3
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_GHA_TRAIN_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
-      - run: task batch:train VARIETIES="${{ needs.detect.outputs.varieties }}" TUNING="${{ needs.detect.outputs.tuning }}" WAIT=true
-        env:
-          AWS_DEFAULT_REGION: ${{ vars.AWS_REGION }}
-          PROJECT: ${{ vars.PROJECT }}
-
-  cool-down-and-stop:
-    needs: [detect, wake-services, train]
-    if: |
-      always() && needs.detect.outputs.mode == 'train' &&
-      needs.wake-services.result == 'success' &&
-      needs.wake-services.outputs.mlflow_was_up == 'false'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: arduino/setup-task@v2
-        with: { version: 3.x, repo-token: "${{ secrets.GITHUB_TOKEN }}" }
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.AWS_GHA_TRAIN_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
-      - run: task ops:down COOLDOWN=600
-        env:
-          AWS_DEFAULT_REGION: ${{ vars.AWS_REGION }}
-          PROJECT: ${{ vars.PROJECT }}
-
-  validate-promotion:
-    needs: detect
-    if: needs.detect.outputs.mode == 'promote'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: arduino/setup-task@v2
-        with: { version: 3.x, repo-token: "${{ secrets.GITHUB_TOKEN }}" }
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.AWS_GHA_TRAIN_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
-      - name: Automated promotion gates
-        run: >-
-          python scripts/promote_model.py
-          "${{ inputs.model_name }}"
-          "${{ inputs.version }}"
-          --max-mape "${{ inputs.max_mape }}"
-          --validate-only
-        env:
-          MLFLOW_ALB_DNS: ${{ vars.MLFLOW_ALB_DNS }}
-
-  promote:
-    needs: [detect, validate-promotion]
-    if: needs.detect.outputs.mode == 'promote'
-    runs-on: ubuntu-latest
-    environment: production
-    steps:
-      - uses: actions/checkout@v4
-      - uses: arduino/setup-task@v2
-        with: { version: 3.x, repo-token: "${{ secrets.GITHUB_TOKEN }}" }
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.AWS_GHA_TRAIN_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
-      - name: Revalidate and move @champion
-        run: >-
-          task ops:promote
-          MODEL_NAME="${{ inputs.model_name }}"
-          VERSION="${{ inputs.version }}"
-          MAX_MAPE="${{ inputs.max_mape }}"
-        env:
-          MLFLOW_ALB_DNS: ${{ vars.MLFLOW_ALB_DNS }}
+      - run: python -m scripts.invoke_scheduler start
+      - name: Admit exactly one request and verify Batch terminal status
+        run: |
+          python - <<'PY_TRAIN'
+          import json, os, time, boto3
+          from botocore.config import Config
+          client = boto3.client('lambda', config=Config(read_timeout=120, retries={'total_max_attempts': 1}))
+          result = client.invoke(FunctionName=os.environ['PROJECT']+'-dispatcher',
+              Payload=json.dumps({'varieties': os.environ['VARIETIES'], 'tuning': os.environ['TUNING']}).encode())
+          payload = json.load(result['Payload'])
+          if result.get('FunctionError') or result.get('StatusCode') != 200 or payload.get('statusCode') != 200:
+              raise RuntimeError('Admisión fallida o incierta: revisar logs antes de repetir')
+          job_id = payload['body']['jobId']
+          print(json.dumps(payload['body']))
+          batch = boto3.client('batch')
+          deadline = time.monotonic() + 7 * 3600
+          while time.monotonic() < deadline:
+              jobs = batch.describe_jobs(jobs=[job_id])['jobs']
+              if len(jobs) != 1:
+                  raise RuntimeError('No se pudo observar el job admitido')
+              status = jobs[0]['status']
+              if status == 'SUCCEEDED':
+                  break
+              if status == 'FAILED':
+                  raise RuntimeError('Batch FAILED: '+jobs[0].get('statusReason', 'sin razón'))
+              time.sleep(30)
+          else:
+              raise TimeoutError('El job sigue en AWS; consultar el mismo jobId, no reenviar')
+          PY_TRAIN
 ```
 
-Uso desde la UI: Actions → Training → Run workflow. Para entrenar: `action=train`, `varieties=POP`, `tuning=smoke`. Para promover: `action=promote`, `model_name=rnd-forest-POP`, `version=5`. Espera "Waiting for review" y aproba.
+✅ **Salida:** jobId y request_key explícitos, Batch SUCCEEDED y run verificable en MLflow.
+Repetir los mismos datos/payload/revisión devuelve el job previo. Para un reentrenamiento
+intencional usa `retrain_token` desde el procedimiento de admisión, después de resolver
+cualquier incertidumbre. Este workflow no abre aliases ni dispara promoción automáticamente.
 
-> **Gotcha #6.4 (training)**: sin `permissions: actions: read`, `gh run list` falla con 403 silencioso y cae al fallback `${HEAD_SHA}^` que solo cubre single-commit pushes. Test: `gh workflow run training.yml -f action=train -f varieties=POP -f tuning=smoke` → `detect` debe resolver `mode=train`.
+### 6.5 `operations.yml` — pausa con backup y vuelta verificadas
 
-### 6.5 `destroy.yml` — 3 modos (TEAR-DOWN / DESTROY / NUKE)
-
-**Creá `.github/workflows/destroy.yml`** con el archivo de #6.5.2, pero **no lo ejecutes ahora**:
-solo se dispara a mano y el único modo del ciclo semanal es **TEAR-DOWN**. DESTROY y NUKE se corren
-cuando terminaste el proyecto.
-
-| Modo | Que destruye | Que preserva | Reversible con |
-|---|---|---|---|
-| **TEAR-DOWN** | Los 8 de `VOLATILE_MODULES` (mlflow, api, ui, batch, lambdas, monitoring, scheduler, cicd) + libera el NAT (`enable_nat=false`) | S3 + ECR + network (VPC/subnets/SGs, sin NAT) + tfstate + OIDC + `consumer_iam` (IAM, cuesta $0) | `task rebuild` (~25-40 min: restaura el RDS del backup; artifacts intactos en S3). Costo restante: ~$1/mes. |
-| **DESTROY** | TODOS los modulos administrados (incluye storage). Vacia buckets versionados + purga ECR antes del `terraform destroy`. | tfstate bucket + OIDC provider | Re-crear via `task deploy`. Costo: $0/mes. |
-| **NUKE** | DESTROY + tfstate bucket + OIDC provider. Cuenta limpia. | Nada | Re-bootstrap desde cero (Parte 2). |
-
-#### 6.5.1 Doble salvaguarda
-
-```
-┌─ Salvaguarda 1: input textual ────────────────────────────┐
-│  El campo "confirmar" requiere escribir literalmente:     │
-│                                                           │
-│     DESTRUIR-ML-TRAINING                                  │
-│                                                           │
-│  El `if:` matchea string-exacto. Cualquier variacion      │
-│  (lowercase, abreviado, espacios) -> conclusion=skipped.  │
-└───────────────────────────────────────────────────────────┘
-                        │
-                        ▼
-┌─ Salvaguarda 2: environment approval ─────────────────────┐
-│  `environment: production` requiere que un reviewer       │
-│  clickee "Approve and deploy" antes de que arranque.      │
-│  Ultima ventana para cancelar si elegiste mal el modo.    │
-└───────────────────────────────────────────────────────────┘
-```
-
-#### 6.5.2 Archivo completo `.github/workflows/destroy.yml`
+Materializa primero #8.0 (helper de mantenimiento). Después **CREAR/COPIAR
+`.github/workflows/operations.yml`**. Comparte exclusión con deploy/training y requiere el
+mismo environment protegido. No ejecuta el retiro definitivo de #8.7.
 
 ```yaml
-name: Destroy
-
+name: Operations
 on:
   workflow_dispatch:
     inputs:
-      confirmar:
-        description: 'Escribe exactamente: DESTRUIR-ML-TRAINING'
-        required: true
-        type: string
-      modo:
-        description: 'TEAR-DOWN (preserva storage) | DESTROY (borra storage, preserva tfstate+OIDC) | NUKE (borra TODO)'
-        required: true
-        default: TEAR-DOWN
-        type: choice
-        options: [TEAR-DOWN, DESTROY, NUKE]
-
+      action: {type: choice, options: [pause, resume], required: true}
 permissions:
-  id-token: write
   contents: read
-
+  id-token: write
 concurrency:
-  group: destroy-${{ github.ref }}
+  group: production-lifecycle
   cancel-in-progress: false
-
 jobs:
-  destroy:
-    if: ${{ inputs.confirmar == 'DESTRUIR-ML-TRAINING' }}
-    runs-on: ubuntu-latest
+  operate:
+    if: github.ref == 'refs/heads/main'
     environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PROJECT: ${{ vars.PROJECT }}
+      ADMISSION_TABLE: ${{ vars.PROJECT }}-admission
+      AWS_DEFAULT_REGION: ${{ vars.AWS_REGION }}
+      OPERATION: ${{ inputs.action }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install boto3
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_GHA_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
-      - uses: hashicorp/setup-terraform@v3
-        with: { terraform_version: 1.10.5 }
-      - uses: arduino/setup-task@v2
-        with: { version: 3.x, repo-token: "${{ secrets.GITHUB_TOKEN }}" }
-
-      - id: lambdas
+      - name: Execute selected operation
         run: |
-          FNS=$(aws lambda list-functions \
-            --query 'Functions[?starts_with(FunctionName, `ml-training-`)].FunctionName' \
-            --output text || true)
-          echo "fns=${FNS}" >> $GITHUB_OUTPUT
-
-      - name: TEAR-DOWN (volatiles, preserva storage + network)
-        if: ${{ inputs.modo == 'TEAR-DOWN' }}
-        env:
-          AWS_DEFAULT_REGION:   ${{ vars.AWS_REGION }}
-          PROJECT:              ${{ vars.PROJECT }}
-          TF_VAR_alert_email:   ${{ vars.ALERT_EMAIL }}
-          TF_VAR_github_org:    ${{ github.repository_owner }}
-          TF_VAR_github_repo:   ${{ github.event.repository.name }}
-          TF_VAR_consumer_org:  ${{ vars.CONSUMER_ORG }}
-          TF_VAR_consumer_repo: ${{ vars.CONSUMER_REPO }}
-        run: task --yes teardown
-
-      - name: DESTROY (todos los modulos, preserva tfstate + OIDC)
-        if: ${{ inputs.modo == 'DESTROY' }}
-        env:
-          AWS_DEFAULT_REGION:   ${{ vars.AWS_REGION }}
-          PROJECT:              ${{ vars.PROJECT }}
-          TF_VAR_alert_email:   ${{ vars.ALERT_EMAIL }}
-          TF_VAR_github_org:    ${{ github.repository_owner }}
-          TF_VAR_github_repo:   ${{ github.event.repository.name }}
-          TF_VAR_consumer_org:  ${{ vars.CONSUMER_ORG }}
-          TF_VAR_consumer_repo: ${{ vars.CONSUMER_REPO }}
-        run: task --yes destroy
-
-      - name: NUKE (TODO + tfstate + OIDC)
-        if: ${{ inputs.modo == 'NUKE' }}
-        env:
-          AWS_DEFAULT_REGION:   ${{ vars.AWS_REGION }}
-          PROJECT:              ${{ vars.PROJECT }}
-          TF_VAR_alert_email:   ${{ vars.ALERT_EMAIL }}
-          TF_VAR_github_org:    ${{ github.repository_owner }}
-          TF_VAR_github_repo:   ${{ github.event.repository.name }}
-          TF_VAR_consumer_org:  ${{ vars.CONSUMER_ORG }}
-          TF_VAR_consumer_repo: ${{ vars.CONSUMER_REPO }}
-        run: task --yes nuke
-
-      - name: Limpiar log groups Lambda (cleanup post-destroy)
-        if: ${{ always() && inputs.modo != 'TEAR-DOWN' && steps.lambdas.outputs.fns != '' }}
-        run: |
-          for FN in ${{ steps.lambdas.outputs.fns }}; do
-            LG="/aws/lambda/${FN}"
-            if aws logs describe-log-groups --log-group-name-prefix "$LG" \
-                 --query "logGroups[?logGroupName=='$LG'].logGroupName" --output text \
-                 | grep -q "$LG"; then
-              aws logs delete-log-group --log-group-name "$LG"
-              echo "Borrado: $LG"
-            fi
-          done
-
-      - name: Verificacion post-operacion
-        if: ${{ always() }}
-        run: |
-          echo "=== EC2 con tag Project=ml-training ==="
-          aws ec2 describe-instances \
-            --filters "Name=tag:Project,Values=ml-training" \
-                      "Name=instance-state-name,Values=running,pending,stopping,stopped" \
-            --query 'Reservations[].Instances[].InstanceId' --output text || true
-          echo ""
-          echo "=== RDS ==="
-          aws rds describe-db-instances \
-            --query "DBInstances[?contains(DBInstanceIdentifier,'ml-training')].DBInstanceIdentifier" \
-            --output text || true
-          echo ""
-          echo "=== Fargate services ==="
-          aws ecs list-services --cluster ml-training-cluster \
-            --query 'serviceArns' --output text 2>/dev/null || echo "(cluster destruido)"
-          echo ""
-          echo "=== ALB ==="
-          aws elbv2 describe-load-balancers \
-            --query "LoadBalancers[?contains(LoadBalancerName,'ml-training')].LoadBalancerName" \
-            --output text || true
-          echo ""
-          echo "=== ECR ==="
-          aws ecr describe-repositories \
-            --query "repositories[?contains(repositoryName,'ml-training')].repositoryName" \
-            --output text 2>/dev/null || echo "(sin repos)"
-          echo ""
-          echo "=== S3 buckets ==="
-          aws s3 ls | grep ml-training || echo "(sin buckets)"
-          echo ""
-          echo "=== OIDC provider ==="
-          aws iam list-open-id-connect-providers \
-            --query "OpenIDConnectProviderList[?contains(Arn, 'token.actions.githubusercontent.com')].Arn" \
-            --output text || echo "(sin OIDC provider)"
+          set -euo pipefail
+          case "$OPERATION" in
+            pause)
+              python -m scripts.admission_admin maintenance-on
+              python -m scripts.invoke_scheduler stop
+              python -m scripts.rds_backup ensure "${PROJECT}-mlflow" --label pause
+              python -m scripts.invoke_scheduler stop
+              ;;
+            resume)
+              python -m scripts.admission_admin maintenance-off
+              python -m scripts.invoke_scheduler start
+              ;;
+            *) exit 1 ;;
+          esac
 ```
 
-> **Errores tipicos del destroy**:
->
-> | Sintoma | Causa | Solucion |
-> |---|---|---|
-> | `BucketNotEmpty` | Bucket S3 con versioning + objetos no vaciados | `task destroy` ya purga con `--all-versions`. Si persiste, re-correr. |
-> | `RepositoryHasImages` (ECR) | ECR repo con imagenes y `force_delete=false` | `task destroy` ya borra antes. Verificar `force_delete=true` en `module.storage`. |
-> | `DependencyViolation: Network interface in use` | Lambdas con ENIs activos (AWS los libera lento) | Esperar 15 min y re-correr. |
-> | Workflow status=skipped sin razon | `confirmar` no matcheo exacto | Texto debe ser `DESTRUIR-ML-TRAINING` (case-sensitive, sin espacios). |
-
-> **Checkpoint**: probar la salvaguarda textual sin destruir nada:
-> ```bash
-> # Texto incorrecto -> debe skippear
-> gh workflow run destroy.yml -f confirmar=destruir -f modo=TEAR-DOWN
-> gh run list --workflow=destroy.yml --limit 1   # esperado: skipped
-> ```
-> NUNCA pruebes DESTROY o NUKE la primera vez salvo que ya hayas terminado el proyecto.
+Si existe un submit incierto o un job activo, la pausa falla conservando servicios y cierra
+admisión. Reconcílialo con #8.0; no cambies el workflow para ignorar el error. Un backup
+fallido nunca dispara destrucción. Después de `resume` ejecuta el checkpoint de serving.
 
 ### 6.6 Branch protection
 
@@ -8429,11 +9893,10 @@ gh api "repos/${GITHUB_OWNER}/ml_training/branches/main/protection" -X PUT --inp
 EOF
 ```
 
-> **No agregues un context `test`.** El repo no tiene `tests/`
-> ([ADR-008](adr/ADR-008-ci-sin-tests-todavia.md)) y `pytest` no está en
-> `requirements-dev.txt`: ese context nunca reportaría y dejaría `main` bloqueada de forma
-> permanente. El único context es `Deploy / lint` (ruff + `terraform fmt`/`validate` offline). Si
-> algún día vuelve la suite, se agrega el context **y** se escribe el ADR que supere al 008.
+El job `lint` prepara `task dev:setup` y ejecuta `task check` en contenedores: lint, tipos y tests existentes. Conserva el
+context real `Deploy / lint`; no inventes un context `test` si no hay un job con ese nombre.
+Después de materializar los workflows, comprueba en un PR que ese job se ejecuta y que un
+fallo bloquea el merge. Una regla de branch protection sin un check que reporte no prueba CI.
 
 ---
 
@@ -8472,9 +9935,30 @@ Son dos jobs: `validate-promotion` (sin environment protegido) corre los gates y
 recién ahí reasigna `@champion`. La segunda validación existe para no promover algo que cambió
 mientras esperaba aprobación.
 
+### 7.0 Obtener un candidato real: el smoke no sirve modelos
+
+**Entrada:** Batch y MLflow comprobados en #4.6, dataset versionado y release con lineage
+completo. Elige `VARIETIES` y el perfil de entrenamiento permitido antes de ejecutar.
+El siguiente ejemplo usa POP y `prod`; revisa presupuesto y duración para tu dataset.
+
+▶️ **EJECUTAR — terminal local, una vez para el candidato elegido:**
+
+```bash
+task batch:train VARIETIES=POP TUNING=prod
+```
+
+✅ **VALIDAR:** conserva el job ID y el run ID de esta ejecución. En MLflow confirma que el run
+finalizó, que sus artefactos y métricas corresponden a ese run. La versión candidata se crea después, mediante #7.0.2, y debe cumplir #7.1–#7.2. No selecciones
+simplemente la versión de número mayor ni un run histórico. El trainer no registra versiones canónicas: `REGISTER_ENABLED=0` es parte de la separación de permisos. Si falla el freeze o el gate, revisa su motivo sin crear el alias manualmente.
+
+**Resultado:** candidato identificado, todavía no una predicción aceptada. La promoción puede
+rechazarse legítimamente por calidad o falta de evidencia; completar infraestructura no obliga a
+aprobar el modelo. La política actual y el script documentado deben estar reconciliados antes de
+mutar el alias; los controles pendientes están en la matriz final.
+
 ### 7.1 Contrato de una versión candidata
 
-Una versión que no cumpla **todo** esto no promociona — el gate la rechaza:
+Antes de promover, revisa este contrato completo. El script aplica lineage, calidad operacional/temporal, comparabilidad y firma; MAE/WAPE, cobertura, residuos y adecuación de negocio requieren evidencia de revisión adicional:
 
 - `validation_status=pending`;
 - run terminado en `FINISHED`;
@@ -8482,10 +9966,167 @@ Una versión que no cumpla **todo** esto no promociona — el gate la rechaza:
 - commit completo y digest de imagen;
 - `dataset_sha256`, key y VersionId de S3;
 - signature e input example;
-- métricas `mape_test`, `mape_oof`, `gap_oof_test` y una métrica robusta
-  adicional (`mae` o `wape`);
+- métricas de negocio `business_oof_mape`, `business_oof_r2`, evidencia de gap y
+  evaluación temporal nested exigida por la política, más revisión de MAE/WAPE;
 - reporte asociado al mismo hash de dataset;
 - ausencia de NaN/inf en métricas y outputs.
+
+### 7.0.1 Separación de identidades: entrenamiento no publica modelos servidos
+
+El trainer usa `REGISTER_ENABLED=0`: registra runs y Logged Models, pero no crea versiones en
+los modelos canónicos servidos. Precrea esos modelos con la identidad de administración antes
+del primer entrenamiento. Asigna READ a trainer/reader sobre ellos y MANAGE únicamente al
+promotor. El permiso EDIT también permite cambiar aliases; no se lo concedas al trainer.
+
+El promotor publica una copia del artefacto validado en un experimento reservado, inaccesible
+para escritura del trainer, y crea la versión canónica contra esa copia. Esto evita que editar
+el artefacto del run experimental cambie silenciosamente lo servido. El freeze y la creación
+de versión preceden a la validación de #7.1.1; un candidato puede rechazarse sin mover el alias.
+
+[Permisos de MLflow](https://mlflow.org/docs/latest/self-hosting/security/basic-http-auth/).
+
+### 7.0.2 Congelar el artefacto antes de crear la versión candidata
+
+Ejecuta con la identidad `promoter`, la URI HTTPS y el run ID exacto:
+`python -m scripts.freeze_candidate RUN_ID`. No carga ni reentrena el pickle; copia los bytes,
+registra hashes y crea una versión pendiente contra el experimento protegido. Solo artefactos
+producidos por el entrenamiento autorizado son admisibles; un pickle externo no se vuelve
+confiable por tener SHA-256. Conserva el manifest de salida y usa esa versión en el gate.
+El intento repetido puede crear otra candidata, pero no mueve aliases: usa la versión registrada
+en el manifest, nunca "la última". La limpieza de candidatas rechazadas se hace fuera del release.
+
+📝 **CREAR/COPIAR `scripts/freeze_candidate.py`:**
+
+```python
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import tempfile
+from pathlib import Path
+
+import mlflow
+from mlflow.entities import Metric, Param
+
+from src.utils.model_registry import registered_model_name
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("run_id")
+    args = parser.parse_args()
+    client = mlflow.MlflowClient()
+    run = client.get_run(args.run_id)
+    if run.info.status != "FINISHED" or run.data.tags.get("tuning") == "smoke":
+        raise ValueError("Se requiere un run terminado y no smoke")
+    model_uri = run.data.tags.get("model_uri", "")
+    if not re.fullmatch(r"models:/m-[A-Za-z0-9]+", model_uri):
+        raise ValueError("El run debe identificar su Logged Model de MLflow 3")
+    logged = client.get_logged_model(model_uri.split("/")[-1])
+    if logged.source_run_id != args.run_id:
+        raise ValueError("El Logged Model pertenece a otro run")
+    model_name = registered_model_name(run.data.tags["variety"])
+    exp = client.get_experiment_by_name("approved-candidates")
+    if exp is None:
+        raise ValueError("Falta bootstrap de identidades")
+    tags = {k: v for k, v in run.data.tags.items() if not k.startswith("mlflow.")}
+    tags.update(source_run_id=args.run_id, validation_status="pending")
+    frozen = client.create_run(exp.experiment_id, tags=tags)
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            evidence_dir = Path(directory) / "evidence"
+            evidence_dir.mkdir()
+            evidence = Path(client.download_artifacts(args.run_id, "", str(evidence_dir)))
+            if any(path.is_symlink() for path in evidence.rglob("*")):
+                raise ValueError("Evidencia con symlinks no admitida")
+            client.log_artifacts(frozen.info.run_id, str(evidence))
+            model_dir = Path(directory) / "logged-model"
+            model_dir.mkdir()
+            local = Path(
+                mlflow.artifacts.download_artifacts(artifact_uri=model_uri, dst_path=str(model_dir))
+            )
+            hashes = {}
+            for file in sorted(local.rglob("*")):
+                if file.is_symlink():
+                    raise ValueError("Artefacto con symlink no admitido")
+                if file.is_file():
+                    hashes[file.relative_to(local).as_posix()] = hashlib.sha256(
+                        file.read_bytes()
+                    ).hexdigest()
+            if "MLmodel" not in hashes:
+                raise ValueError("Modelo incompleto")
+            manifest = json.dumps(hashes, sort_keys=True, separators=(",", ":"))
+            client.log_artifacts(frozen.info.run_id, str(local), "model")
+            client.log_text(frozen.info.run_id, manifest, "model-files.json")
+            client.set_tag(
+                frozen.info.run_id,
+                "frozen_model_sha256",
+                hashlib.sha256(manifest.encode()).hexdigest(),
+            )
+        metrics = [Metric(k, v, run.info.end_time, 0) for k, v in run.data.metrics.items()]
+        params = [Param(k, v) for k, v in run.data.params.items()]
+        for i in range(0, len(metrics), 100):
+            client.log_batch(frozen.info.run_id, metrics=metrics[i : i + 100])
+        for i in range(0, len(params), 100):
+            client.log_batch(frozen.info.run_id, params=params[i : i + 100])
+        uri = f"runs:/{frozen.info.run_id}/model"
+        client.set_tag(frozen.info.run_id, "model_uri", uri)
+        client.set_terminated(frozen.info.run_id, status="FINISHED")
+        version = client.create_model_version(
+            model_name, source=uri, run_id=frozen.info.run_id, tags={"validation_status": "pending"}
+        )
+        print(
+            json.dumps(
+                {
+                    "model": model_name,
+                    "version": version.version,
+                    "run_id": frozen.info.run_id,
+                    "source_run_id": args.run_id,
+                }
+            )
+        )
+    except Exception:
+        client.set_terminated(frozen.info.run_id, status="FAILED")
+        raise
+
+
+if __name__ == "__main__":
+    main()
+```
+
+▶️ **EJECUTAR después de registrar el run exacto del job admitido:**
+
+```bash
+source tasks/lib/mlflow_identity.sh
+mlflow_identity promoter
+export SOURCE_RUN_ID="RUN_ID_VERIFICADO_DEL_ENTRENAMIENTO"
+python -m scripts.freeze_candidate "$SOURCE_RUN_ID"
+```
+
+Conserva la salida (modelo, versión, run protegido y source_run_id). El freeze copia también
+los diagnósticos/reportes: la API los busca bajo el run de la versión servida. No basta copiar
+solo el pickle. Valida el contenido antes de promover y mantén al trainer sin permisos S3
+directos sobre el bucket de artifacts; el proxy de MLflow aplica los permisos del experimento.
+
+
+### 7.1.1 Política única entre entrenamiento, revisión y promoción
+
+El helper de #6.0.1 delega en `src/orchestration/promotion.py`; no mantiene una segunda fórmula
+de MAPE/gap. Verifica la identidad del modelo y variedad, run terminado, producto nowcasting,
+procedencia completa, evidencia temporal nested y mejora conjunta frente al incumbent cuando
+existe. Comprueba signature e input example antes de mutar el alias.
+
+`--validate-only` no escribe tags, alias ni locks. La mutación vuelve a validar dentro del lock;
+no basta con que un job anterior haya aprobado. La ausencia de métricas, VersionId, digest,
+contrato de evaluación o artefacto verificable produce rechazo. Una versión legacy no se
+convierte en candidata válida rellenando tags retrospectivamente sin reproducir la evaluación.
+
+La identidad de promoción es distinta de la de entrenamiento y serving. El lock coordina
+promotores cooperantes; la autorización del servidor es la que impide que otra identidad
+cambie el alias. Completa las pruebas negativas de #10.2 antes de permitir promoción remota.
+
 
 ### 7.2 Gates
 
@@ -8498,40 +10139,55 @@ Una versión que no cumpla **todo** esto no promociona — el gate la rechaza:
 | Operación | Latencia, tamaño y memoria compatibles con la API |
 | Humano | Revisión de residuos, drift, explicabilidad y contexto de negocio |
 
-Cada gate escribe tags (`validation_status`, `validation_reason`,
-`validated_at`, `validated_by_workflow`) en la versión. Los umbrales viven en
-Git y se registran en el run; no se editan durante la promoción.
+El script escribe `validation_status=passed`, `validated_at` y `deployment_status=champion` después de mover el alias. `--validate-only` no modifica tags ni aliases. Guarda responsable, motivo y evidencia de revisión en el registro de aceptación; no inventes un `validated_by_workflow` que el script no emite. Los umbrales se revisan antes del entrenamiento, no para hacer pasar una promoción.
 
-### 7.3 Carga de modelos en serving
+### 7.3 Carga y comprobación del modelo servido
 
-*(Contrato que la API ya cumple — verificalo si la tocás.)* Carga siempre
-`models:/rnd-forest-<VARIETY>@champion`, y expone en logs y en `/api/health` el nombre, versión, run
-ID, digest de imagen y dataset hash cargados. **Al cambiar el alias hay que invalidar su cache o
-redeployar**: un proceso que cachea el modelo para siempre nunca recibe la promoción.
+El alias operativo es `@champion`. La aplicación conserva compatibilidad con `@production`:
+no mantengas un alias legacy divergente. Comprueba el modelo/versión/run de la réplica y
+asócialos al digest de su task definition y al dataset del run. `/api/health` por sí solo no
+acredita toda esa identidad ni demuestra una predicción correcta.
+
+▶️ **EJECUTAR después de promover o revertir**, para renovar todas las réplicas y su caché:
+
+```bash
+CLUSTER=$(terraform -chdir=infra/envs/prod output -raw ecs_cluster_name)
+aws ecs update-service --cluster "$CLUSTER" --service api --force-new-deployment \
+  --query 'service.taskDefinition' --output text
+aws ecs wait services-stable --cluster "$CLUSTER" --services api
+```
+
+Después ejecuta #7.6 con la sesión Cognito. Si no puedes vincular la predicción con la versión
+aprobada, el checkpoint falla. No reemplaces esa comprobación por un dashboard histórico.
 
 ### 7.4 Rollback
 
 **Rollback no reentrena: reasignás el alias a una versión que ya funcionaba.**
 
 ```bash
+source tasks/lib/mlflow_identity.sh
+mlflow_identity promoter
 export MODEL_NAME="rnd-forest-POP"
-export ROLLBACK_VERSION="3"
-
-python - <<'PY'
+export ROLLBACK_VERSION="VERSION_PREVIAMENTE_APROBADA"
+export ROLLBACK_REASON="INCIDENTE_Y_MOTIVO"
+python - <<'PY_ROLLBACK'
 import os
+from datetime import datetime, UTC
 from mlflow import MlflowClient
+from scripts.promote_model import verify_frozen_candidate
+from src.utils.promotion_lock import promotion_lock
 
+name, version = os.environ['MODEL_NAME'], os.environ['ROLLBACK_VERSION']
 client = MlflowClient()
-client.set_registered_model_alias(
-    os.environ["MODEL_NAME"],
-    "champion",
-    os.environ["ROLLBACK_VERSION"],
-)
-print(
-    f"OK {os.environ['MODEL_NAME']}@champion -> "
-    f"v{os.environ['ROLLBACK_VERSION']}"
-)
-PY
+with promotion_lock(name, os.environ['MLFLOW_TRACKING_URI']):
+    candidate = verify_frozen_candidate(client, name, version)
+    if candidate.tags.get('validation_status') != 'passed':
+        raise RuntimeError('Rollback exige una versión previamente aprobada')
+    previous = client.get_model_version_by_alias(name, 'champion')
+    client.set_registered_model_alias(name, 'champion', version)
+    client.set_model_version_tag(name, previous.version, 'rollback_reason', os.environ['ROLLBACK_REASON'])
+    print(name, previous.version, '->', version, datetime.now(UTC).isoformat())
+PY_ROLLBACK
 ```
 
 **Después del rollback, hacé los 5 pasos** (si salteás el 1, la API sigue sirviendo el modelo malo):
@@ -8542,128 +10198,13 @@ PY
 4. etiquetar la versión retirada con `rollback_reason`;
 5. abrir incidente con la evidencia de la reasignación.
 
-### 7.5 `scripts/promote_model.py`
+### 7.5 Helper de promoción
 
-**Creá este archivo**: `tasks/ops.yml` lo invoca y sin él `task ops:promote` falla. Usa aliases y
-separa validación de mutación:
+`scripts/promote_model.py` se crea en #6.0, antes de los workflows que lo invocan.
+No lo recrees aquí. Los gates escritos en esta Parte deben contrastarse con ese script:
+un requisito narrado no implica que la implementación lo verifique.
 
-```python
-from __future__ import annotations
 
-import argparse
-import math
-import os
-import subprocess
-from datetime import datetime, timezone
-
-import mlflow
-from mlflow import MlflowClient
-from mlflow.exceptions import MlflowException
-
-def tracking_uri(tf_dir: str) -> str:
-    explicit = os.getenv("MLFLOW_TRACKING_URI")
-    if explicit:
-        return explicit.rstrip("/")
-    result = subprocess.run(
-        ["terraform", f"-chdir={tf_dir}", "output", "-raw", "tracking_uri"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip().rstrip("/")
-
-def metric(run, name: str) -> float:
-    value = run.data.metrics.get(name)
-    if value is None:
-        raise SystemExit(f"FAIL falta métrica obligatoria: {name}")
-    result = float(value)
-    if not math.isfinite(result):
-        raise SystemExit(f"FAIL métrica no finita: {name}={result}")
-    return result
-
-def required_tag(tags: dict[str, str], name: str) -> str:
-    value = tags.get(name)
-    if value in (None, "", "unknown", "missing"):
-        raise SystemExit(f"FAIL falta tag válido: {name}")
-    return value
-
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("model_name")
-    parser.add_argument("version")
-    parser.add_argument("--max-mape", type=float, default=20.0)
-    parser.add_argument("--max-gap", type=float, default=5.0)
-    parser.add_argument("--max-regression-pct", type=float, default=0.0)
-    parser.add_argument("--tf-dir", default="infra/envs/prod")
-    parser.add_argument("--validate-only", action="store_true")
-    args = parser.parse_args()
-
-    mlflow.set_tracking_uri(tracking_uri(args.tf_dir))
-    client = MlflowClient()
-    candidate = client.get_model_version(args.model_name, args.version)
-    run = client.get_run(candidate.run_id)
-
-    if run.info.status != "FINISHED":
-        raise SystemExit(f"FAIL run status={run.info.status}")
-
-    tags = {**run.data.tags, **candidate.tags}
-    required_tag(tags, "git_commit")
-    required_tag(tags, "image_digest")
-    required_tag(tags, "dataset_sha256")
-    required_tag(tags, "dataset_s3_key")
-    required_tag(tags, "dataset_s3_version_id")
-    if tags.get("git_dirty", "").lower() != "false":
-        raise SystemExit("FAIL git_dirty debe ser false")
-
-    candidate_mape = metric(run, "mape_test")
-    candidate_gap = abs(metric(run, "gap_oof_test"))
-    if candidate_mape > args.max_mape:
-        raise SystemExit(
-            f"FAIL mape_test={candidate_mape:.4f} > {args.max_mape:.4f}"
-        )
-    if candidate_gap > args.max_gap:
-        raise SystemExit(
-            f"FAIL gap_oof_test={candidate_gap:.4f} > {args.max_gap:.4f}"
-        )
-
-    try:
-        champion = client.get_model_version_by_alias(args.model_name, "champion")
-    except MlflowException:
-        champion = None
-
-    if champion and str(champion.version) != str(candidate.version):
-        champion_run = client.get_run(champion.run_id)
-        champion_mape = metric(champion_run, "mape_test")
-        allowed = champion_mape * (1 + args.max_regression_pct / 100)
-        if candidate_mape > allowed:
-            raise SystemExit(
-                f"FAIL candidate={candidate_mape:.4f} > "
-                f"champion_allowed={allowed:.4f}"
-            )
-
-    now = datetime.now(timezone.utc).isoformat()
-    client.set_model_version_tag(
-        args.model_name, args.version, "validation_status", "passed"
-    )
-    client.set_model_version_tag(
-        args.model_name, args.version, "validated_at", now
-    )
-
-    if args.validate_only:
-        print(f"OK validado {args.model_name} v{args.version}")
-        return
-
-    client.set_registered_model_alias(
-        args.model_name, "champion", args.version
-    )
-    client.set_model_version_tag(
-        args.model_name, args.version, "deployment_status", "champion"
-    )
-    print(f"OK {args.model_name}@champion -> v{args.version}")
-
-if __name__ == "__main__":
-    main()
-```
 
 > Este gate compara métricas ya registradas. Antes de usarlo, la suite debe
 > probar los casos “primer champion”, versión inexistente, métrica NaN, tags
@@ -8675,12 +10216,33 @@ if __name__ == "__main__":
 > production-grade depende además de completar el gate de la Parte 10: trainer
 > parchado
 > emitiendo MAPE por variedad a CloudWatch, 3 workflows GHA consolidados
-> (`deploy.yml` / `training.yml` / `destroy.yml` con OIDC + confirmación
+> (`deploy.yml` / `training.yml` / `operations.yml` con OIDC + confirmación
 > textual), promotion ciclo A/B documentado. **Próximos pasos**: #8 (runbook)
 > → #9 (costos/modos) → #11 (troubleshooting) →
 > #12 (apéndices).
 
 ---
+
+### 7.6 Checkpoint de salida: modelo aprobado y serving comprobado
+
+**Entrada:** gates aprobados para la versión exacta y promoción completada por el flujo autorizado.
+
+1. Comprueba en MLflow que `rnd-forest-POP@champion` apunta a la versión y run aprobados.
+2. Recarga o redespliega cada réplica de la API siguiendo #7.3; no asumas que cambiar el alias
+   actualiza un proceso que mantiene caché.
+3. En la UI abre POP y ejecuta una predicción con un ejemplo válido del contrato de la API,
+   o usa `POST /api/forecasts/POP/predict` desde su documentación interactiva. Elige la variante
+   de predicción sin persistir para esta comprobación.
+4. Comprueba una respuesta válida, finita, con la unidad de negocio esperada. Vincula la prueba
+   con la versión aprobada y revisa los logs de la réplica que respondió. Un HTTP 200 de health
+   o un dashboard histórico no prueban qué modelo atendió la solicitud.
+5. Conserva commit/digest, job/run, modelo/versión, fecha, entrada de prueba y resultado. Si la
+   aplicación no permite acreditar la identidad servida, deja esa condición pendiente.
+
+**Resultado:** serving comprobado para el candidato aprobado. Si falla, revisa los logs y el
+contrato de entrada; no declares completado el sistema por tener tres servicios ECS en running.
+La recuperación de la Parte 8 y los controles de la Parte 10 siguen siendo necesarios para
+aceptación productiva.
 
 ## Parte 8 — Runbook operativo extendido
 
@@ -8745,10 +10307,180 @@ flowchart TD
 | Pausa | Comando | Vuelta | Costo mientras |
 |---|---|---|---|
 | 1-2 noches | `task sleep` | `task wake`, ~5 min | apaga RDS+Fargate, no borra nada |
-| días o semanas | `task teardown` (#8.5) | `task rebuild`, 25-40 min | ~$1/mes |
+| días o semanas | `task teardown` (#8.5) | `task rebuild` | red, almacenamiento e identidades retenidos |
 | terminaste el proyecto | `task destroy` (#8.7) | re-crear de cero | $0/mes, **irreversible** |
 
 Frecuencia esperada: #8.1 semanal · #8.2 mensual · #8.3 cuando algo rompe · #8.5-#8.7 raro.
+
+### 8.0 Mantenimiento, admisión y recuperación de un submit incierto
+
+**Entrada:** terminal del operador con permisos de lectura de Lambda/Batch, control de la
+tabla de admisión y AWS de #2.0. No se entrega este permiso de recuperación al trainer.
+El script importa el helper ya creado en #3.9.4.1; no lo copies una segunda vez.
+
+📝 **CREAR/COPIAR `scripts/admission_admin.py`:**
+
+```python
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import boto3
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "infra" / "lambdas"))
+from admission import locked, table
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "action",
+        choices=["status", "maintenance-on", "maintenance-off", "recover-lock", "reconcile"],
+    )
+    parser.add_argument("--owner")
+    parser.add_argument("--request-key")
+    args = parser.parse_args()
+    db = table()
+    if args.action == "status":
+        for key in ["__control", "__lock"]:
+            print(
+                json.dumps(
+                    db.get_item(Key={"request_key": key}, ConsistentRead=True).get("Item", {}),
+                    default=str,
+                )
+            )
+        return
+    if args.action == "recover-lock":
+        row = db.get_item(Key={"request_key": "__lock"}, ConsistentRead=True).get("Item", {})
+        if not args.owner or row.get("owner") != args.owner or row.get("invocation") == "operator":
+            raise RuntimeError("Owner no coincide o es un proceso de operador; no borrar")
+        client = boto3.client("lambda")
+        maximum = max(
+            client.get_function_configuration(FunctionName=os.environ["PROJECT"] + "-" + name)[
+                "Timeout"
+            ]
+            for name in ["dispatcher", "scheduler"]
+        )
+        if time.time() - int(row["created_at"]) <= maximum + 120:
+            raise RuntimeError("La invocación podría seguir viva; esperar timeout máximo y margen")
+        # Expirada la duración máxima de Lambda, cerrar admisión antes de liberar el lock.
+        db.update_item(
+            Key={"request_key": "__control"},
+            UpdateExpression="SET enabled = :off, maintenance = :on",
+            ExpressionAttributeValues={":off": False, ":on": True},
+        )
+        db.delete_item(
+            Key={"request_key": "__lock"},
+            ConditionExpression="#o = :o AND created_at = :t",
+            ExpressionAttributeNames={"#o": "owner"},
+            ExpressionAttributeValues={":o": args.owner, ":t": row["created_at"]},
+        )
+        print("Lock recuperado; mantenimiento activo y admisión cerrada")
+        return
+    with locked() as db:
+        control = db.get_item(Key={"request_key": "__control"}, ConsistentRead=True).get("Item", {})
+        if args.action.startswith("maintenance-"):
+            control.update(
+                request_key="__control", enabled=False, maintenance=args.action == "maintenance-on"
+            )
+            db.put_item(Item=control)
+            print("Admisión cerrada; maintenance=", control["maintenance"])
+            return
+        if not control.get("maintenance") or control.get("enabled"):
+            raise RuntimeError("Reconciliar solo con mantenimiento activo y admisión cerrada")
+        key = args.request_key
+        if not key or len(key) != 64:
+            raise ValueError("request-key SHA256 requerido")
+        row = db.get_item(Key={"request_key": key}, ConsistentRead=True).get("Item", {})
+        if row.get("state") != "SUBMITTING":
+            raise RuntimeError("La solicitud no está SUBMITTING")
+        batch = boto3.client("batch")
+        job_name = os.environ["PROJECT"] + "-" + key[:32]
+        ids = set()
+        for queue in [os.environ["JOB_QUEUE_SPOT"], os.environ["JOB_QUEUE_ONDEMAND"]]:
+            for status in [
+                "SUBMITTED",
+                "PENDING",
+                "RUNNABLE",
+                "STARTING",
+                "RUNNING",
+                "SUCCEEDED",
+                "FAILED",
+            ]:
+                for page in batch.get_paginator("list_jobs").paginate(
+                    jobQueue=queue, jobStatus=status
+                ):
+                    ids.update(
+                        job["jobId"] for job in page["jobSummaryList"] if job["jobName"] == job_name
+                    )
+        matches = []
+        for job_id in ids:
+            jobs = batch.describe_jobs(jobs=[job_id])["jobs"]
+            if len(jobs) != 1:
+                raise RuntimeError("No se pudo observar un job candidato")
+            if jobs[0].get("tags", {}).get("request_key") == key:
+                matches.append(jobs[0])
+        if len(matches) != 1:
+            raise RuntimeError("Cero o varios matches: conservar SUBMITTING; no reenviar ni borrar")
+        job = matches[0]
+        if job["jobDefinition"] != row["definition"]:
+            raise RuntimeError("Revisión del job no coincide")
+        db.update_item(
+            Key={"request_key": key},
+            UpdateExpression="SET #s = :submitted, jobId = :id",
+            ConditionExpression="#s = :pending",
+            ExpressionAttributeNames={"#s": "state"},
+            ExpressionAttributeValues={
+                ":submitted": "SUBMITTED",
+                ":pending": "SUBMITTING",
+                ":id": job["jobId"],
+            },
+        )
+        print(json.dumps({"request_key": key, "jobId": job["jobId"], "status": job["status"]}))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+▶️ **EJECUTAR para entrar en mantenimiento:**
+
+```bash
+export ADMISSION_TABLE="$(terraform -chdir=infra/envs/prod output -raw admission_table_name)"
+export JOB_QUEUE_SPOT="$(terraform -chdir=infra/envs/prod output -raw job_queue_spot)"
+export JOB_QUEUE_ONDEMAND="$(terraform -chdir=infra/envs/prod output -raw job_queue_ondemand)"
+python -m scripts.admission_admin status
+python -m scripts.admission_admin maintenance-on
+task ops:down
+```
+
+Si hay jobs activos, `down` falla conservando el servicio y la admisión cerrada. Espera sus
+estados terminales y repite `down`. Si hay `SUBMITTING`, guarda request_key, logs de la
+invocación y owner; ejecuta `reconcile --request-key CLAVE_OBSERVADA`. Cero matches no prueba
+que Batch nunca aceptó el envío: preserva el registro y resuelve el incidente con los logs de
+CloudTrail/Batch dentro de su retención. No lo elimines para forzar un reintento.
+
+Si el lock es de una Lambda terminada, consulta `status`, conserva evidencia de su REPORT y
+usa `recover-lock --owner OWNER_OBSERVADO` después del timeout máximo más margen. Un lock
+`operator` requiere confirmar que ese proceso terminó; el script no lo borra automáticamente.
+No hay TTL que permita dos propietarios vivos. Para locks de promoción aplica la misma
+regla: detener el proceso/runner propietario y borrar solo con condición de owner coincidente.
+
+▶️ **EJECUTAR para volver después de resolver el incidente:**
+
+```bash
+python -m scripts.admission_admin maintenance-off
+task ops:up
+```
+
+`maintenance-off` no abre admisión. Solo el arranque verificado lo hace. Para habilitar los
+horarios tras la aceptación inicial, agrega `work_schedule_enabled=true` a tfvars y revisa/aplica
+el plan completo. Conserva sus valores anteriores en el registro de la intervención.
 
 ### 8.1 Manual diario / mas frecuente
 
@@ -8757,14 +10489,11 @@ Frecuencia esperada: #8.1 semanal · #8.2 mensual · #8.3 cuando algo rompe · #
 **Por que se hace**: data nueva subida al bucket (`aws s3 cp` del Excel
 acumulado), o pediste un re-train porque cambiaste hiperparametros.
 
+▶️ **EJECUTAR una sola vez por entrenamiento deliberado:**
+
 ```bash
 task batch:train VARIETIES=POP TUNING=prod WAIT=true
 
-aws lambda invoke 
-    --function-name ml-training-dispatcher 
-    --cli-binary-format raw-in-base64-out 
-    --payload '{"varieties":"POP","tuning":"prod"}' 
-    /tmp/out.json
 ```
 
 **Que pasa por debajo**: Lambda valida el payload (variedad esta en
@@ -8772,6 +10501,8 @@ allowlist, tuning es uno de los 4 validos) → boto3 `submit_job` con
 queue Spot (o On-Demand si tuning=prod_xl) → Batch wakea un EC2 c6i.2xlarge
 → pull image → entrenamiento corre → champion log a MLflow → sync a S3
 → container muere → EC2 termina. Todo dura 30-60 min en prod.
+
+El dispatcher ya se invoca dentro de `batch:train`; no ejecutes además un `aws lambda invoke` para el mismo entrenamiento.
 
 #### 8.1.2 Re-entrenar TODAS las variedades en un dia (recovery)
 
@@ -8800,7 +10531,7 @@ paralelo de verdad, subir `spot_max_vcpus=48` ANTES (via terraform.tfvars).
 |---|---|---|---|
 | `smoke`  | 2-4 min  | <1% | Spot SIEMPRE |
 | `dev`    | 10-20 min | <2% | Spot SIEMPRE |
-| `prod`   | 30-60 min | ~5% | Spot (retry=2 cubre el caso) |
+| `prod`   | 30-60 min | ~5% | Spot; un fallo requiere reentrenamiento deliberado |
 | `prod_xl`| 4-6 h    | 15-30% | **On-Demand** (forzado por dispatcher: tuning=prod_xl → queue ondemand) |
 
 **Por que la regla**: la probabilidad de interrupcion crece con el
@@ -8811,38 +10542,23 @@ computo) supera al 70% de ahorro. La logica esta en `dispatcher.py`:
 queue = JOB_QUEUE_ONDEMAND if tuning == "prod_xl" else JOB_QUEUE_SPOT
 ```
 
-#### 8.1.4 Rollback de imagen del trainer
+#### 8.1.4 Rollback de imágenes sin reconstruir
 
-**Por que se hace**: pushaste una version que tiene un bug y queres
-volver a la anterior sin re-build.
-
-**Opcion recomendada (deja audit log en el state)** — fijar la tag buena en
-`terraform.tfvars` y re-aplicar solo Batch: es el mismo camino que usa `task ecr:build-all`
-para leer la tag, asi que trainer y job-def no divergen.
+Entra en mantenimiento con #8.0 y confirma que no quedan jobs activos. Recupera el manifest
+del release anterior aprobado. Fija su ruta local y copia exactamente sus digests:
 
 ```bash
-task ecr:list     # ver que tags hay en el repo del trainer
-
-sed -i 's/^trainer_image_tag.*/trainer_image_tag = "sha-abcdef123456"/' infra/envs/prod/terraform.tfvars
-task infra:apply TARGET=module.batch
-task batch:smoke  # confirmar que la version vieja corre
+export APPROVED_RELEASE_DIR="/ruta/al/release-aprobado"
+python -m json.tool "$APPROVED_RELEASE_DIR/manifest.json"
+cp "$APPROVED_RELEASE_DIR/release.auto.tfvars.json" infra/envs/prod/release.auto.tfvars.json
+task infra:plan
+task infra:apply
 ```
 
-**Opcion rapida (sin Terraform)** — re-etiquetar `latest` a mano. No queda registro
-en el state; usar solo para un fix urgente:
-
-```bash
-task ecr:login
-export PREV_SHA="sha-abcdef123456"
-REG="${ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
-
-docker pull "${REG}/ml-training:${PREV_SHA}"
-docker tag  "${REG}/ml-training:${PREV_SHA}" "${REG}/ml-training:latest"
-docker push "${REG}/ml-training:latest"
-```
-
-> Batch arranca el container con la tag puntual del job-def: por eso la primera opcion
-> re-aplica `module.batch`, y la segunda funciona solo porque el job-def apunta a `latest`.
+Comprueba compatibilidad del esquema de DB y del modelo antes de aplicar; un cambio de datos
+irreversible requiere restauración, no solo imagen antigua. Sal del mantenimiento con #8.0,
+ejecuta smoke y #7.6, y conserva el plan/manifest del rollback. No muevas `latest`: el job
+aprobado referencia una revisión exacta con digest inmutable.
 
 ### 8.2 Manual semanal / mensual
 
@@ -8977,13 +10693,13 @@ aws batch describe-compute-environments \
     --compute-environments "$CE_SPOT" \
     --query 'computeEnvironments[0].status' --output text
 
-aws service-quotas get-service-quota 
-    --service-code ec2 
-    --quota-code L-1216C47A 
+aws service-quotas get-service-quota \
+    --service-code ec2 \
+    --quota-code L-1216C47A \
     --query 'Quota.Value'
 
-aws ec2 describe-spot-instance-requests 
-    --filters Name=state,Values=open,active 
+aws ec2 describe-spot-instance-requests \
+    --filters Name=state,Values=open,active \
     --query 'SpotInstanceRequests[].[InstanceType,State,Status.Code]' --output table
 ```
 
@@ -9021,7 +10737,7 @@ default del stack completo es `small`.)
 
 **Sintoma**: job en FAILED con `statusReason = "Host EC2 ..."`.
 **Por que pasa**: AWS necesito tu c6i.2xlarge para otro customer.
-**Que pasa automaticamente**: `retry_strategy.attempts = 2` + filtro
+**Que pasa automaticamente**: `retry_strategy.attempts = 1` + filtro
 `Host EC2*` (Parte 3.7.3). El job se re-encola en otra instancia.
 **Que hace falta a mano**: nada si pasa una vez. Si pasa
 sistematicamente (3+ jobs FAILED por Spot en un dia), considerar:
@@ -9073,7 +10789,7 @@ de stop apago MLflow (Fargate desired_count=0). El trainer intenta
 conectar a `tracking_uri` y obtiene timeout.
 
 > Si el stack ya paso por el `teardown` del jueves, MLflow no esta apagado sino
-> **destruido**: `task wake` no alcanza, va `task rebuild` (recrea volatiles +
+> **destruido**: `task wake` no alcanza; sigue #8.6 (plan de recuperación +
 > restaura el RDS del backup). Y si levantas fuera de ventana, ojo con `keepstop`
 > (#3.10.2.b): cada 6h re-para el RDS si lo encuentra encendido fuera de horario.
 
@@ -9136,582 +10852,193 @@ signal.signal(signal.SIGTERM, _graceful_exit)
 **Por que NO matar el archivo con `pkill` o `kill -9`**: SIGKILL no
 es interceptable. Cualquier estado a medio escribir queda corrupto.
 
-### 8.5 TEAR-DOWN — apagar todo preservando state + datos
+### 8.5 Pausa con backup y ensayo de restauración aislada
 
-**Usalo cuando**: pausás el proyecto días o semanas. **Un solo comando: `task teardown`.**
-Es **reversible** con `task rebuild` (~25-40 min). Deja el costo en ~$1/mes.
-
-> **Para 1-2 noches no uses teardown, usá `task sleep`**: apaga RDS + Fargate sin destruir nada y el
-> `task wake` tarda 5 min en vez de 30.
-
-**Que SE PRESERVA** (no se borra):
-
-- S3 `ml-training-tfstate-XXXXXX` (Terraform state + lockfile efimero)
-- S3 `ml-training-data-XXXXXX` (Excels de input)
-- S3 `ml-training-artifacts-XXXXXX` (modelos serializados + reportes)
-- ECR `ml-training`, `ml-training-mlflow`, `ml-training-api`, `ml-training-ui` (todas las tags)
-- IAM roles (gha-deploy, batch-execution, lambda-exec, ...)
-- OIDC provider de GitHub
-- SNS topic + suscripcion email
-- EventBridge rules (vacias mientras esten apagadas)
-
-**Que SE APAGA / BORRA temporalmente**:
-
-- ECS Fargate services (MLflow + API + UI): `desired_count = 0`
-- RDS instance: **DESTRUIDA** (es parte de `module.mlflow`, uno de los
-  VOLATILE_MODULES). Antes de destruir nada se toma un **backup verificado**
-  (`<project>-mlflow-backup-YYYYMMDDHHMMSS`), y `task rebuild`/`task deploy`
-  **restauran desde ese backup** para recuperar Model Registry + `forecasts`.
-  Ver "Ciclo backup → restauración" mas abajo.
-  (Quien solo *para* el RDS es `task sleep`, no el teardown.)
-- Batch compute environments: `desired_vcpus = 0` (no hay EC2 corriendo)
-- ALB + listener: borrados (se recrean en rebuild — el DNS cambia)
-- NAT Gateway + EIP: **liberados** vía `enable_nat=false` (~$33/mes ahorro), sin destruir el resto de la red
-- Subnets/VPC/SGs: se preservan (el toggle `enable_nat` baja solo el NAT, no `module.network` entero)
-
-**Costo despues del tear-down**: ~$1/mes (S3 + ECR + los backups retenidos; ver matriz #9.3). El tear-down preserva `module.network` (VPC/subnets/SGs) pero **libera el NAT** vía `enable_nat=false` (`terraform apply -target=module.network -var enable_nat=false`), eliminando el ~$33/mes idle. `task rebuild`/`deploy` lo recrean. Al destruirse el RDS tambien desaparece el storage gp3 (~$2.30/mes) y en su lugar se paga solo el backup, facturado sobre datos **usados** (no sobre los 20 GB asignados): centavos para esta base.
-
-#### Comando `task teardown`
+El ciclo vigente conserva DB, secretos, tablas de coordinación, DNS, ALB y red. Evita destruir
+el bucket protegido de logs dentro de `module.mlflow` o perder las credenciales necesarias
+para una restauración. La red y almacenamiento conservados siguen teniendo costo (#9).
 
 ```bash
 task teardown
 ```
 
-#### Ciclo backup → restauración
+La tarea de #4 cierra admisión bajo lock, drena Batch/ECS, crea y verifica el snapshot y
+vuelve a detener RDS. Si falla un paso, termina con error; no destruye la base. El snapshot
+`available` acredita existencia, **no recuperabilidad**. Completa el ensayo siguiente después
+de contar con un candidato aprobado y al menos una predicción de prueba persistida.
 
-Esta es la pieza que hace que apagar y volver a levantar sea **"como si nada
-hubiera pasado"**. Es la sección de referencia del ciclo: #8.6 (rebuild) y #8.7
-(destroy) apuntan acá en vez de repetirla.
+#### 8.5.1 Crear una restauración aislada sin cambiar el endpoint productivo
 
-##### Vocabulario único
-
-La guía, los taskfiles y los mensajes en pantalla usan **estas tres palabras y
-no sinónimos**. Antes convivían "snapshot final", "snapshot manual", "backup" y
-"restore" para nombrar lo mismo, y eso hacía que dos secciones parecieran
-describir mecanismos distintos:
-
-| Palabra | Qué es exactamente | Dónde vive |
-|---|---|---|
-| **backup** | un snapshot **manual** del RDS | AWS RDS (no es un objeto de S3) |
-| **restaurar** | crear el RDS a partir de un backup (`rds_snapshot_identifier`) | `terraform apply` |
-| **artifacts** | modelos `.joblib` + reports HTML + Excels de entrada | **S3**, fuera de este ciclo |
-
-> [!IMPORTANT]
-> **Los backups de Postgres NO son objetos de S3.** Son snapshots de RDS,
-> almacenamiento gestionado por AWS, y se listan con `task backups` (no con
-> `aws s3 ls`). Lo que sí vive en S3 son los **artifacts**. Son dos mecanismos
-> de persistencia distintos y se pierden por causas distintas — ver la tabla
-> "Qué sobrevive a qué" abajo.
-
-##### Qué sobrevive a qué
-
-| Dato | Dónde vive | `sleep` | `teardown` | `destroy` | `nuke` |
-|---|---|---|---|---|---|
-| MLflow tracking + Model Registry (metadata) | RDS | ✅ vivo | ✅ **backup** | ✅ **backup** (¹) | ✅ backup, pero (²) |
-| Tabla `forecasts` de la API | RDS | ✅ vivo | ✅ **backup** | ✅ **backup** (¹) | ✅ backup, pero (²) |
-| Modelos `.joblib` + reports HTML | S3 `artifacts` | ✅ | ✅ intacto | ❌ **se vacía** | ❌ se vacía |
-| Excels de entrada | S3 `data` | ✅ | ✅ intacto | ❌ **se vacía** | ❌ se vacía |
-| Imágenes de contenedor | ECR | ✅ | ✅ intacto | ❌ purgado | ❌ purgado |
-| Terraform state | S3 `tfstate` | ✅ | ✅ intacto | ✅ intacto | ❌ borrado |
-
-(¹) El backup del RDS sobrevive al `destroy` — los snapshots no son un recurso
-gestionado por Terraform. Pero **el `destroy` sí vacía los buckets de S3**, así
-que los artifacts no vuelven. Restaurar el RDS te devuelve el Registry apuntando
-a artifacts que ya no existen.
-(²) `nuke` corre `purge_secret` de la password master: el backup queda en la
-cuenta sin el secret original; puede restaurarse y luego rotarse el password
-master, pero ya no es un rebuild automático (ver #8.7).
-
-> **Conclusión operativa**: para el ciclo recurrente usá **`teardown` + `rebuild`**,
-> nunca `destroy`. Es el único par que devuelve el sistema completo — metadata y
-> artifacts. `destroy` es para cerrar el proyecto, no para ahorrar.
-
-##### El flujo, de punta a punta
-
-```
-        ┌──────────────── APAGAR (task teardown / destroy) ────────────────┐
-        │  1. ensure_backup    ← backup ANTES de destruir nada, y se       │
-        │                        ESPERA a que quede `available`           │
-        │  2. terraform destroy  (rds_skip_final_snapshot=true: el backup  │
-        │                         ya está tomado y verificado)             │
-        │  3. assert_backup_exists  ← falla ruidosamente si no quedó nada  │
-        │  4. prune_snapshots       ← retención (SNAPSHOT_KEEP, default 6) │
-        └──────────────────────────────────────────────────────────────────┘
-                                      │
-                          backup manual timestamped
-                                      │
-        ┌───────────── LEVANTAR (task deploy / rebuild — mismo camino) ────┐
-        │  5. resolve_restore_snapshot                                     │
-        │       ¿el RDS ya existe?  → no restaura (apply normal)           │
-        │       SNAPSHOT=none       → RDS vacío                            │
-        │       SNAPSHOT=<id>       → ese backup (se valida `available`)   │
-        │       por defecto         → el backup más reciente               │
-        │       no hay ninguno      → RDS vacío, y NO es un error          │
-        │  6. terraform apply -var rds_snapshot_identifier=<id>            │
-        └──────────────────────────────────────────────────────────────────┘
-```
-
-**Dos propiedades de este diseño, y por qué importan:**
-
-1. **El backup se toma ANTES del destroy, no durante.** El `final_snapshot` de
-   `aws_db_instance` se materializa *en medio* del destroy. Si falla ahí —el caso
-   real es el RDS en `stopped` → `InvalidDBInstanceState`— el destroy aborta a la
-   mitad y quedás con la infra rota **y sin backup**. Tomándolo antes y
-   verificándolo, el peor caso pasa a ser "el teardown falló pero tus datos están
-   a salvo". Por eso el destroy corre con `rds_skip_final_snapshot=true`: el
-   backup ya existe, duplicarlo sólo agrega 8 min y storage.
-
-2. **`deploy` y `rebuild` resuelven el backup con la MISMA función.** Antes sólo
-   `rebuild` restauraba; un `destroy` seguido de `task deploy` levantaba un RDS
-   **vacío** aunque el backup estuviera ahí, en silencio. Ahora los dos caminos
-   llaman a `resolve_restore_snapshot()` y dan el mismo resultado.
-
-> [!NOTE]
-> **La primera vez NO hay backups, y es lo esperado.** En una cuenta virgen el
-> `task deploy` inicial crea el RDS **vacío**: nunca hubo un teardown, así que no
-> existe ningún backup. `task backups` sale vacío y eso no es un error.
->
-> | Momento | Backups en la cuenta | Qué hace `deploy`/`rebuild` |
-> |---|---|---|
-> | 1er `task deploy` (cuenta virgen) | 0 | RDS **vacío** (no hay nada que restaurar) |
-> | 1er `task teardown` | 1 | — |
-> | `deploy`/`rebuild` siguiente | 1 | **restaura** desde ese backup |
-> | ciclos sucesivos | hasta 6 (poda) | restaura el más reciente |
->
-> `latest_snapshot()` maneja el caso vacío devolviendo string vacío (no falla):
-> el apply corre sin `-var` y crea la instancia limpia. Por eso las mismas tareas
-> sirven para el estreno y para los ciclos posteriores — no hay un "modo primera
-> vez" que recordar.
-
-##### Tres detalles de implementación que **no son opcionales**
-
-1. **La credencial master vive en la raíz**, `infra/envs/prod/rds_secret.tf`, no
-   dentro de `module.mlflow`. Si viviera dentro, el teardown la destruiría junto
-   con el módulo y el rebuild generaría una password NUEVA — que no coincide con
-   la del backup restaurado. MLflow y la API no autenticarían hasta rotar el
-   password o recuperar el secret. Mantenerlo en la raíz evita esa interrupción
-   durante el ciclo normal; no convierte la contraseña en parte del backup. Ver
-   [ADR-009](adr/ADR-009-rds-secret-fuera-del-modulo.md).
-2. **El RDS debe estar `available` para poder respaldarlo.** `ops:down` (que el
-   teardown invoca primero) lo **para**, y AWS rechaza snapshotear una instancia
-   detenida. `ensure_rds_available` (`tasks/lib/nuke.sh`) la re-arranca y espera.
-   Con el backup movido al *pre*-destroy esto dejó de ser un riesgo de pérdida de
-   datos y pasó a ser sólo ~5-10 min de espera.
-3. **`snapshot_identifier` lleva `lifecycle { ignore_changes }`** en
-   `modules/mlflow/rds.tf`. El argumento es *ForceNew*: sin eso, cualquier apply
-   posterior que no repita el mismo `-var` (por ejemplo el apply completo que
-   hace `ops:up` cuando el ALB no existe) vería `""` contra el valor del state y
-   **destruiría y recrearía el RDS**, perdiendo lo restaurado.
-
-##### Tareas de apoyo
+En mantenimiento (#8.0), registra último run aprobado, versión/modelo, último forecast y
+fecha UTC del corte. Conserva el snapshot exacto y el manifest. No podes un snapshot que
+sea la única copia respaldando ese registro de aceptación.
 
 ```bash
-task backups
-task ops:backup-now
-task ops:verify-backup
+source tasks/lib/snapshot.sh
+export SNAPSHOT_ID=$(latest_snapshot "${PROJECT}-mlflow")
+export DRILL_ID="${PROJECT}-restore-drill-$(date -u +%Y%m%d%H%M%S)"
+python - <<'PY_RESTORE'
+import os, time, json, boto3
+rds = boto3.client('rds')
+source = rds.describe_db_instances(DBInstanceIdentifier=os.environ['PROJECT']+'-mlflow')['DBInstances'][0]
+snapshot = rds.describe_db_snapshots(DBSnapshotIdentifier=os.environ['SNAPSHOT_ID'])['DBSnapshots'][0]
+if snapshot['Status'] != 'available' or snapshot['DBInstanceIdentifier'] != source['DBInstanceIdentifier']:
+    raise RuntimeError('Snapshot no corresponde a la base esperada')
+start = time.time()
+rds.restore_db_instance_from_db_snapshot(
+    DBInstanceIdentifier=os.environ['DRILL_ID'], DBSnapshotIdentifier=snapshot['DBSnapshotIdentifier'],
+    DBInstanceClass=source['DBInstanceClass'], DBSubnetGroupName=source['DBSubnetGroup']['DBSubnetGroupName'],
+    VpcSecurityGroupIds=[g['VpcSecurityGroupId'] for g in source['VpcSecurityGroups']],
+    PubliclyAccessible=False, MultiAZ=False, DeletionProtection=True,
+    Tags=[{'Key':'Project','Value':os.environ['PROJECT']},{'Key':'Purpose','Value':'restore-drill'}])
+rds.get_waiter('db_instance_available').wait(DBInstanceIdentifier=os.environ['DRILL_ID'])
+restored = rds.describe_db_instances(DBInstanceIdentifier=os.environ['DRILL_ID'])['DBInstances'][0]
+print(json.dumps({'drill': restored['DBInstanceIdentifier'], 'host': restored['Endpoint']['Address'],
+                  'snapshot_utc': snapshot['SnapshotCreateTime'].isoformat(),
+                  'db_restore_seconds': time.time()-start}))
+PY_RESTORE
 ```
 
-##### Implementación
+No cambies Route 53, los secrets ni las URI de producción. Si el waiter vence, consulta esa
+instancia antes de repetir: no crees otra por asumir que la primera no existe.
 
-> De los tres bloques de abajo, **solo (a) se pega**: `tasks/lib/snapshot.sh` es el único
-> archivo del ciclo de backup que no aparece en #4.1.7. (b) y (c) ya vienen integrados en
-> `tasks/ops.yml` (#4.1.6) y en el `Taskfile.yml` raíz (#4.1.8) — acá quedan como referencia
-> de por qué están escritos así.
+#### 8.5.2 Verificar las tres bases con la tarea de administración existente
 
-**(a) `tasks/lib/snapshot.sh`** — el motor del ciclo. `backup_now`,
-`ensure_backup`, `assert_backup_exists` y `resolve_restore_snapshot` se sumaron
-a las tres funciones que ya existían:
+El task definition de #3.5.93 ya tiene conectividad, CA y permiso para leer secrets. Sobrescribe
+solo el comando y PGHOST para hacer lecturas en la copia; no ejecutes el bootstrap de roles
+contra esta restauración antes de comprobar que las credenciales respaldadas funcionan.
 
 ```bash
-#!/usr/bin/env bash
+python - <<'PY_DRILL'
+import json, os, subprocess, boto3
 
-latest_snapshot() {
-  local db_id="$1"
-  local snap
-  snap=$(aws rds describe-db-snapshots \
-    --snapshot-type manual \
-    --query "sort_by(DBSnapshots[?DBInstanceIdentifier=='${db_id}' && Status=='available'], &SnapshotCreateTime)[-1].DBSnapshotIdentifier" \
-    --output text 2>/dev/null || echo "")
-
-  if [ -z "$snap" ] || [ "$snap" = "None" ]; then
-    echo "  No hay backups de $db_id -> el RDS se creara VACIO." >&2
-    echo ""
-    return 0
-  fi
-  echo "  Backup mas reciente de $db_id: $snap" >&2
-  echo "$snap"
-}
-
-list_snapshots() {
-  local db_id="$1"
-  aws rds describe-db-snapshots \
-    --snapshot-type manual \
-    --query "reverse(sort_by(DBSnapshots[?DBInstanceIdentifier=='${db_id}'], &SnapshotCreateTime))[].[DBSnapshotIdentifier,Status,SnapshotCreateTime,AllocatedStorage]" \
-    --output table
-}
-
-backup_now() {
-  local db_id="$1"
-  local label="${2:-backup}"
-  local snap
-
-  if ! aws rds describe-db-instances --db-instance-identifier "$db_id" >/dev/null 2>&1; then
-    echo "  RDS $db_id no existe -> no hay nada que respaldar." >&2
-    return 1
-  fi
-
-  if ! command -v ensure_rds_available >/dev/null 2>&1; then
-    # shellcheck source=tasks/lib/nuke.sh
-    source tasks/lib/nuke.sh
-  fi
-  ensure_rds_available "$db_id" >&2
-
-  snap="${db_id}-${label}-$(date +%Y%m%d%H%M%S)"
-  echo "  Creando backup $snap..." >&2
-  aws rds create-db-snapshot \
-    --db-instance-identifier "$db_id" \
-    --db-snapshot-identifier "$snap" >/dev/null
-
-  echo "  Esperando a que $snap quede available (~3-8 min)..." >&2
-  aws rds wait db-snapshot-available --db-snapshot-identifier "$snap"
-  echo "  OK backup $snap verificado y restaurable." >&2
-  echo "$snap"
-}
-
-ensure_backup() {
-  local db_id="$1"
-  local label="${2:-backup}"
-  local max_age_min="${3:-0}"
-  local last created age_min
-
-  if ! aws rds describe-db-instances --db-instance-identifier "$db_id" >/dev/null 2>&1; then
-    echo "  RDS $db_id no existe -> no hay nada que respaldar (skip)." >&2
-    return 1
-  fi
-
-  if [ "$max_age_min" -gt 0 ]; then
-    last=$(aws rds describe-db-snapshots \
-      --snapshot-type manual \
-      --query "sort_by(DBSnapshots[?DBInstanceIdentifier=='${db_id}' && Status=='available'], &SnapshotCreateTime)[-1].[DBSnapshotIdentifier,SnapshotCreateTime]" \
-      --output text 2>/dev/null || echo "")
-    if [ -n "$last" ] && [ "$last" != "None" ]; then
-      created=$(echo "$last" | awk '{print $2}')
-      age_min=$(( ( $(date -u +%s) - $(date -u -d "$created" +%s) ) / 60 ))
-      if [ "$age_min" -le "$max_age_min" ]; then
-        echo "  Ya hay un backup de hace ${age_min} min (<= ${max_age_min}) -> se reutiliza." >&2
-        echo "$last" | awk '{print $1}'
-        return 0
-      fi
-    fi
-  fi
-
-  backup_now "$db_id" "$label"
-}
-
-assert_backup_exists() {
-  local db_id="$1"
-  local snap
-  snap=$(aws rds describe-db-snapshots \
-    --snapshot-type manual \
-    --query "sort_by(DBSnapshots[?DBInstanceIdentifier=='${db_id}' && Status=='available'], &SnapshotCreateTime)[-1].DBSnapshotIdentifier" \
-    --output text 2>/dev/null || echo "")
-
-  if [ -z "$snap" ] || [ "$snap" = "None" ]; then
-    echo ""
-    echo "ERROR No quedo NINGUN backup de $db_id."
-    echo "      MLflow Registry y la tabla forecasts NO son recuperables."
-    echo "      Si el RDS todavia existe: task ops:backup-now"
-    return 1
-  fi
-  echo "  OK backup vigente: $snap (lo consumira el proximo deploy/rebuild)."
-}
-
-resolve_restore_snapshot() {
-  local db_id="$1"
-  local pref="${2:-}"
-  local st
-
-  if aws rds describe-db-instances --db-instance-identifier "$db_id" >/dev/null 2>&1; then
-    echo "  RDS $db_id ya existe -> no se restaura nada (apply normal)." >&2
-    echo ""
-    return 0
-  fi
-
-  if [ "$pref" = "none" ]; then
-    echo "  SNAPSHOT=none -> RDS nuevo y VACIO (no se restaura)." >&2
-    echo ""
-    return 0
-  fi
-
-  if [ -n "$pref" ]; then
-    st=$(aws rds describe-db-snapshots --db-snapshot-identifier "$pref" \
-      --query 'DBSnapshots[0].Status' --output text 2>/dev/null || echo "")
-    if [ "$st" != "available" ]; then
-      echo "ERROR El backup '$pref' no existe o no esta available (estado: ${st:-inexistente})." >&2
-      echo "      Ver los disponibles con: task backups" >&2
-      return 1
-    fi
-    echo "  Backup fijado por el usuario: $pref" >&2
-    echo "$pref"
-    return 0
-  fi
-
-  latest_snapshot "$db_id"
-}
-
-prune_snapshots() {
-  local db_id="$1"
-  local keep="${2:-6}"
-  local all count victims
-
-  all=$(aws rds describe-db-snapshots \
-    --snapshot-type manual \
-    --query "reverse(sort_by(DBSnapshots[?DBInstanceIdentifier=='${db_id}'], &SnapshotCreateTime))[].DBSnapshotIdentifier" \
-    --output text 2>/dev/null || echo "")
-  if [ -z "$all" ] || [ "$all" = "None" ]; then
-    echo "  No hay backups de $db_id -> nada que podar."
-    return 0
-  fi
-
-  count=$(echo "$all" | tr '\t' '\n' | grep -c . || true)
-  if [ "$count" -le "$keep" ]; then
-    echo "  $count backup(s) <= retencion ($keep) -> nada que podar."
-    return 0
-  fi
-
-  victims=$(echo "$all" | tr '\t' '\n' | tail -n +$((keep + 1)))
-  echo "  $count backups, retencion $keep -> borrando $((count - keep)):"
-  for s in $victims; do
-    echo "    - $s"
-    aws rds delete-db-snapshot --db-snapshot-identifier "$s" >/dev/null
-  done
-}
+def output(name):
+    return json.loads(subprocess.check_output(['terraform','-chdir=infra/envs/prod','output','-json',name],text=True))
+rds = boto3.client('rds')
+restored = rds.describe_db_instances(DBInstanceIdentifier=os.environ['DRILL_ID'])['DBInstances'][0]
+probe = r"""
+import os, json, boto3, psycopg2
+from psycopg2 import sql
+sm=boto3.client('secretsmanager')
+password=sm.get_secret_value(SecretId=os.environ['ADMIN_SECRET'])['SecretString']
+for database, tables in [('mlflow',['runs','model_versions']),('mlflow_auth',['users']),('forecasts',['forecasts'])]:
+    with psycopg2.connect(host=os.environ['PGHOST'],dbname=database,user='mlflow',password=password,
+        sslmode='verify-full',sslrootcert='/etc/ssl/certs/rds-global-bundle.pem',connect_timeout=10) as conn:
+        conn.set_session(readonly=True)
+        with conn.cursor() as cur:
+            for table in tables:
+                cur.execute(sql.SQL('SELECT count(*) FROM {}').format(sql.Identifier(table)))
+                count=cur.fetchone()[0]
+                if count == 0:
+                    raise RuntimeError('Falta evidencia de aceptación: '+database+'.'+table)
+                print(json.dumps({'database':database,'table':table,'rows':count}), flush=True)
+"""
+ecs=boto3.client('ecs');cluster=output('ecs_cluster_name')
+result=ecs.run_task(cluster=cluster,taskDefinition=output('database_bootstrap_task'),launchType='FARGATE',
+    networkConfiguration=output('database_bootstrap_network'),overrides={'containerOverrides':[{
+    'name':'bootstrap','command':[probe],'environment':[{'name':'PGHOST','value':restored['Endpoint']['Address']}]}]})
+if result.get('failures') or len(result.get('tasks',[])) != 1:
+    raise RuntimeError('No inició el probe')
+arn=result['tasks'][0]['taskArn']
+ecs.get_waiter('tasks_stopped').wait(cluster=cluster,tasks=[arn])
+result=ecs.describe_tasks(cluster=cluster,tasks=[arn])
+if result.get('failures') or len(result.get('tasks',[])) != 1:
+    raise RuntimeError('No se pudo observar el probe')
+containers=result['tasks'][0]['containers']
+if len(containers)!=1 or containers[0].get('exitCode')!=0:
+    raise RuntimeError('Restore no aceptado; consultar logs del probe')
+print('Lecturas del restore OK; evidencia en task',arn)
+PY_DRILL
 ```
 
-**(b) `tasks/ops.yml`** — `teardown` respalda antes de destruir y verifica despues;
-`rebuild` delega en `apply-restore`, que resuelve el snapshot con `resolve_restore_snapshot`.
-Ya esta escrito asi en #4.1.6, junto con la var `BACKUP_MAX_AGE_MIN` — no hay nada que pegar aca.
+Compara los conteos con el corte registrado, además de recuperar los IDs aprobados y el último
+forecast. Usa la identidad reader de MLflow para descargar el modelo protegido y comprobar
+sus hashes (#6.0.1); S3 conserva esos artifacts y sus versiones. Una DB restaurada sin el
+artefacto correspondiente no permite recuperar serving. Registra por separado:
 
-**(c) `Taskfile.yml`** — la Oleada C de `deploy` llama a `ops:apply-restore` (el raiz no define
-`TF_DIR`; duplicar el bloque reintroduciria la divergencia que este diseno elimina) y `destroy`
-toma el backup como **primer** paso, antes de vaciar nada. Tambien viene ya integrado en #4.1.8.
+| Medición | Cómo se cierra |
+|---|---|
+| RPO observado | Diferencia entre último dato confirmado antes del incidente y último dato recuperado; no solo edad del snapshot |
+| Tiempo de DB | Desde restore solicitado hasta lecturas correctas del probe |
+| RTO del servicio | Desde incidente simulado hasta login, carga de modelo y predicción correcta tras recuperación (#7.6) |
+| Integridad | IDs/conteos, alias/versión/run, hashes de artifacts y credenciales recuperadas |
 
+El ensayo aislado de DB no acredita por sí solo el RTO completo. Completa #8.6 en el entorno
+de ensayo cuando midas recuperación integral. Documenta el resultado con responsable y fecha.
 
-#### Periodo de gracia de RDS — por que el teardown lo evita
+Después de guardar evidencia, retira **solo la instancia de ensayo**:
 
-> Esta limitacion aplica a `task sleep` (que **para** el RDS), no al teardown
-> (que lo **destruye**). Se documenta aca porque es la razon principal para
-> preferir teardown en idle largo.
+```bash
+aws rds modify-db-instance --db-instance-identifier "$DRILL_ID" --no-deletion-protection --apply-immediately
+aws rds wait db-instance-available --db-instance-identifier "$DRILL_ID"
+aws rds delete-db-instance --db-instance-identifier "$DRILL_ID" --skip-final-snapshot
+aws rds wait db-instance-deleted --db-instance-identifier "$DRILL_ID"
+```
 
-RDS auto-arranca despues de **7 dias** de estar stopped (limitacion AWS). Si la
-instancia arranca sola y nadie la vuelve a parar, se factura completa sin que
-nadie la use. Opciones:
+El snapshot original y producción permanecen conservados.
 
-- **Teardown (recomendada para 1+ semana)**: no hay instancia que pueda
-  auto-arrancar. El estado queda en el backup y `task rebuild` lo
-  restaura. Es el flujo automatizado descrito arriba.
-- **Lambda `ml-training-rds-keepstop`** (Parte 3.11): detecta que el RDS
-  arranco solo y lo vuelve a parar (cron cada 6h). Sirve mientras el stack esta
-  meramente dormido, pero **se destruye con el teardown** (es parte de
-  `module.lambdas`), asi que no protege una hibernacion larga hecha con `sleep`
-  + liberacion de red. `tasks/ops.yml::down` lo advierte explicitamente.
+### 8.6 Volver de una pausa y recuperar una pérdida real
 
-### 8.6 REBUILD — volver despues de tear-down
-
-Cuando lo uso: vuelvo de vacaciones, retomo el proyecto, necesito la UI
-de MLflow para mirar runs viejos.
-
-**Precondicion**: la cuenta tiene los recursos preservados del tear-down
-(buckets S3, ECR, IAM, OIDC).
-
-#### Comando `task rebuild`
+Después de la pausa de #8.5:
 
 ```bash
 task rebuild
-SNAPSHOT_ID="reemplazar-con-el-id-real"
-task rebuild SNAPSHOT="$SNAPSHOT_ID" # restaura uno específico (ver `task backups`)
-task rebuild SNAPSHOT=none
+task prod:status
 ```
 
-> [!IMPORTANT]
-> El rebuild restaura **Model Registry + tabla `forecasts`** desde el backup que
-> dejó el teardown. Sin ese restore (comportamiento anterior a esta versión) el
-> apply creaba un RDS **vacío** y el histórico se perdía en silencio.
-> Si el resultado no es el esperado, `task backups` lista los candidatos y
-> `task rebuild SNAPSHOT=<id>` permite elegir otro.
->
-> **`deploy` y `rebuild` restauran igual.** Comparten `resolve_restore_snapshot()`
-> (#8.5), así que no hay un camino "correcto" y otro que pierde datos. La
-> diferencia es de alcance, no de seguridad: `deploy` además corre el pre-check
-> de drift y re-buildea las 4 imágenes; `rebuild` asume que ya están en ECR.
->
-> **Ojo si es tu primera vez**: esta sección presupone que ya hubo un teardown.
-> En una cuenta virgen no hay backups y el flujo correcto es `task deploy`
-> (#1.1) — ver la nota "la primera vez NO hay backups" en #8.5.
+Comprueba login y #7.6. Para una **DB perdida**, con state, secretos y artifacts preservados:
+configura `SNAPSHOT` con el ID verificado del ensayo y ejecuta `task ops:apply-restore
+SNAPSHOT=ID_VERIFICADO`. Esta tarea solo prepara el plan; revisa y ejecuta `task infra:apply`.
+El JSON `restore.auto.tfvars.json` mantiene servicios detenidos. Verifica credenciales/roles
+con #4.5.2.a, cambia en ese JSON `database_bootstrap_complete` a true y revisa/aplica otro plan.
+Conserva el `rds_snapshot_identifier` utilizado: quitarlo sin revisar puede proponer reemplazar
+la instancia. Verifica identidades persistidas sin recrearlas por intuición y completa #7.6.
 
-**Tiempo**: 25-40 min, dominado por el restore del snapshot (~5-10 min) + RDS
-cold start (5 min) + Fargate task launch (~3 min) + ALB target registration (~2 min).
+Para medir RTO integral sin alterar producción, materializa esta misma guía con PROJECT,
+backend, dominio, secrets y buckets independientes; usa copias verificadas de DB y artifacts
+y no reutilices el estado ni el hostname productivos. Una contraseña o un artefacto faltante
+es un fallo del ensayo que se resuelve antes de autorizar recuperación real.
 
-**Lo unico que cambia respecto al stand-up original**: el DNS del ALB.
-Si tenías bookmark, actualizalo. (Si agregaste un dominio custom via Route53 (TLS, hardening),
-el dominio sigue igual; sólo el record A apunta al nuevo ALB.)
+### 8.7 Retiro definitivo y protecciones de retención
 
-> [!IMPORTANT]
-> **Ese DNS nuevo hay que publicarlo en GitHub o el CI queda apuntando al viejo.** `task rebuild`
-> ya lo intenta al final (`ops:publish-alb-var`), pero es best-effort: si `gh` no estaba
-> autenticado, imprime el comando y sigue. Verificá con `gh variable get MLFLOW_ALB_DNS` que
-> coincida con `terraform -chdir=infra/envs/prod output -raw alb_dns`. El detalle de por qué esa
-> variable manda sobre el output está en #6.2.
+No forma parte del ciclo semanal. Define qué datos conservarás y exporta el registro de
+aceptación, snapshots probados, artifacts versionados, inventario de secretos y state cifrado.
+Detén productores con #8.0. Las tablas de coordinación y el bucket de logs tienen
+`prevent_destroy=true`: el primer plan de retiro debe rechazar su borrado.
 
-### 8.7 DESTROY — eliminar TODO de la cuenta AWS
-
-> [!CAUTION]
-> **Operación irreversible**. `task destroy` borra buckets S3 (incluido
-> `tfstate`), repos ECR (todas las tags), la instancia RDS (Model Registry
-> completo), los IAM roles y el OIDC provider. Pide confirmación textual
-> **dos veces** (dos prompts y/n de Task). Antes de correrlo: hacer los 3
-> backups de la sub-sección siguiente (export Registry → JSON, snapshot
-> manual RDS, export tfstate) — sin ellos no hay forma de recuperar.
->
-> **Ojo con la credencial**: nunca exportes el password a `/tmp` ni lo subas como
-> objeto S3. Para una migración, conserva el secret en un stack de custodia
-> independiente con KMS y permisos mínimos, o restaura el snapshot y rota el
-> password master con RDS antes de conectar aplicaciones. Un snapshot no queda
-> “inservible” por haber eliminado el secret; el password puede restablecerse.
-
-> [!IMPORTANT]
-> **`destroy` NO es "teardown pero más".** Es la diferencia entre pausar y
-> cerrar, y se confunde justamente porque el RDS se comporta igual en los dos:
->
-> | | `teardown` | `destroy` |
-> |---|---|---|
-> | Backup del RDS antes de destruir | ✅ | ✅ |
-> | `deploy`/`rebuild` restauran ese backup | ✅ | ✅ |
-> | Artifacts en S3 (modelos, reports) | ✅ **intactos** | ❌ **buckets vaciados** |
-> | Excels de entrada en S3 | ✅ intactos | ❌ vaciados |
-> | Imágenes en ECR | ✅ intactas | ❌ purgadas |
-> | Credencial master del RDS | ✅ se preserva | ❌ `purge_secret` |
->
-> O sea: tras un `destroy`, `task deploy` **sí** te devuelve el Model Registry —
-> pero apuntando a `.joblib` y reports que ya no existen si no los archivaste.
-> La credencial se rota después del restore; los artifacts sí deben copiarse o
-> regenerarse.
->
-> **Para el ciclo recurrente de prender/apagar usá `teardown` (#8.5), nunca
-> `destroy`.**
-
-Cuando lo uso: cierre del proyecto, migracion a otra cuenta, hard reset
-para empezar de cero.
-
-> **Nota importante**: esta seccion solo aplica si ya estuviste operando
-> el sistema por un tiempo y queres salir. En el stand-up inicial (Parte
-> 1.1) no hay nada que respaldar — los backups de abajo presuponen que
-> tenes modelos registrados, una RDS poblada y un Terraform state con
-> recursos. Si no tenes nada de eso, salta directo al comando.
-
-**ATENCION**: esto borra:
-
-- TODOS los buckets S3 (incluido tfstate — perdes el historial de cambios
-  de Terraform; los modelos en `s3://artifacts/`; los Excels en `s3://data/`)
-- TODOS los repos ECR (perdes todas las tags / versiones de imagenes)
-- RDS instance + snapshots automaticos (perdes el Model Registry entero —
-  todas las versiones, transitions, tags)
-- IAM roles + OIDC provider (proximo deploy desde GHA va a fallar hasta
-  recrear)
-- VPC + NAT + ALB + Fargate + Batch + Lambdas + EventBridge + SNS +
-  CloudWatch alarms + log groups
-
-**ANTES de destruir, archivar esto fuera del proyecto** (el RDS lo respalda
-`task destroy` solo; lo demás no lo respalda nadie):
+Solo después de aprobar el inventario de retiro, cambia los `prevent_destroy` de los recursos
+seleccionados y la protección de RDS en los bloques originales. Aplica primero la modificación
+de protección mediante plan revisado. Prepara después `task destroy`, revisa `retirement.tfplan`
+y, si coincide exactamente con el inventario, aplica ese archivo:
 
 ```bash
-export ARCHIVE_BUCKET="${PROJECT}-archive-${ACCOUNT_SUFFIX}"
-if ! aws s3api head-bucket --bucket "${ARCHIVE_BUCKET}" 2>/dev/null; then
-  aws s3api create-bucket --bucket "${ARCHIVE_BUCKET}" --region "${AWS_DEFAULT_REGION}"
-  aws s3api put-bucket-versioning --bucket "${ARCHIVE_BUCKET}" \
-    --versioning-configuration Status=Enabled
-  aws s3api put-bucket-encryption --bucket "${ARCHIVE_BUCKET}" \
-    --server-side-encryption-configuration \
-    '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
-  aws s3api put-public-access-block --bucket "${ARCHIVE_BUCKET}" \
-    --public-access-block-configuration \
-    'BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true'
-fi
-
-export MLFLOW_TRACKING_URI="http://$(task infra:output-raw NAME=alb_dns)/"
-mlflow models search > artifacts/model-registry-export.json
-aws s3 cp artifacts/model-registry-export.json \
-  "s3://${ARCHIVE_BUCKET}/ml-training-$(date +%Y-%m-%d)/"
-
-task ops:backup-now       # snapshot del RDS (espera a que quede available)
-
-aws s3 sync "s3://ml-training-artifacts-${ACCOUNT_SUFFIX}/" \
-  "s3://${ARCHIVE_BUCKET}/ml-training-$(date +%Y-%m-%d)/artifacts/"
-aws s3 sync "s3://ml-training-data-${ACCOUNT_SUFFIX}/" \
-  "s3://${ARCHIVE_BUCKET}/ml-training-$(date +%Y-%m-%d)/data/"
-
-cd infra/envs/prod
-terraform state pull > /tmp/tfstate-final-backup.json
-aws s3 cp /tmp/tfstate-final-backup.json \
-  "s3://${ARCHIVE_BUCKET}/ml-training-$(date +%Y-%m-%d)/"
-rm -f /tmp/tfstate-final-backup.json
-cd ../../..
+terraform -chdir=infra/envs/prod apply retirement.tfplan
 ```
 
-> **Por que un bucket separado**: `task destroy` borra todos los buckets
-> del proyecto (`ml-training-data-*`, `ml-training-artifacts-*`,
-> `ml-training-tfstate-*`). Si pusieras los backups ahi, se borrarian
-> en el mismo apply. El `${PROJECT}-archive-${ACCOUNT_SUFFIX}` queda
-> intacto porque Terraform no lo conoce.
+Los buckets versionados no vacíos requieren una decisión explícita sobre **todas sus versiones**;
+no uses purgas genéricas de cuenta. Conserva state y OIDC hasta concluir el inventario; OIDC
+puede ser compartido por otros proyectos. Un error de AWS impide declarar la cuenta limpia.
+Las tareas históricas que vaciaban buckets antes de revisar el plan no son el flujo vigente.
 
-#### Comando `task destroy`
+### 8.8 Verificar el resultado operativo
 
-```bash
-task destroy
-```
-
-**Tiempo**: 30-45 min, dominado por el vaciado de buckets versionados
-(cada modelo es ~10 MB con N versions).
-
-### 8.8 Verificar que NO quedo nada (post-destroy)
-
-> [!IMPORTANT]
-> `terraform destroy` **no deja la cuenta perfectamente limpia**. Hay residuos
-> que no viven en el state y que por lo tanto nadie borra. Correr **siempre**:
->
-> ```bash
-> task infra:verify-clean              # audita 20 categorias; exit 1 si queda algo
-> task infra:verify-clean PURGE=true   # ademas borra los residuos borrables
-> ```
-
-Que se queda atras y por que:
-
-| Residuo | Por que sobrevive | Cuesta? |
-|---|---|---|
-| **Task definitions ECS INACTIVE** | `destroy` las *deregistra*, no las borra; quedan listadas para siempre | No, pero ensucian |
-| **Snapshots RDS finales** | Sobreviven **a proposito** (`skip_final_snapshot=false`) | Si, por GB usado |
-| **Target groups / DB subnet groups** | Solo si un destroy fallo a la mitad: nombre fijo, fuera del state | No, pero **rompen el proximo deploy** con `already exists` |
-| **Secrets en pending deletion** | Recovery window de 30 dias | No |
-
-Detalles verificados el **2026-07-20** ejecutando el ciclo completo:
-
-- Borrar task definitions es `aws ecs delete-task-definitions` — **PLURAL**. El
-  singular `delete-task-definition` **no existe**; si se ignora el stderr falla
-  en silencio y parece que funciono. Acepta hasta 10 ARNs por llamada.
-- Tras un `nuke`, los snapshots quedan pero su secret fue purgado -> son
-  **irrestaurables**. Si no vas a volver, borralos (`PURGE=true` lo hace).
-- Un destroy a medias dejo huerfanos `<project>-tg-api`, `<project>-tg-mlflow`
-  y el subnet group `<project>-rds-subnets`; el siguiente `deploy` fallo con
-  `already exists` hasta borrarlos.
-
-> **Ojo al auditar a mano**: `task infra:verify-clean` filtra por el prefijo
-> `{{.PROJECT}}`. Recursos de **otros** proyectos en la misma cuenta (EIPs,
-> instancias EC2, etc.) apareceran en un `aws ec2 describe-*` generico pero **no
-> son de este stack** — comprobar el tag `Project` antes de borrar nada.
+En pausa: admisión cerrada, mantenimiento activo, jobs terminales, ECS a cero, RDS stopped y
+snapshot disponible. ALB, NAT, almacenamiento, secrets, DNS y logs permanecen facturables.
+Al volver: scheduler completado, ECS estable, login válido y predicción con identidad aprobada.
+En retiro: compara el inventario final con el aprobado, incluyendo recursos retenidos; no
+confundas un recurso retenido deliberadamente con un residuo ni un error de consulta con cero.
 
 ---
 
 ## Parte 9 — Costos detallados
+
+> **Alcance de estos números:** las tablas conservadas describen el escenario histórico de
+> destrucción semanal, con precios supuestos; no son una cotización vigente ni el costo del
+> ciclo actual. `sleep` y `teardown` ahora conservan ALB, NAT, RDS storage, secrets y logs.
+> Presupuesta esas horas retenidas (hasta el mes completo), más DynamoDB, Cognito y DNS.
+> Recalcula en AWS Pricing Calculator para tu región/fecha y valida con Cost Explorer antes
+> de aceptar presupuesto. Los totales históricos de ~$27/$1 no son metas ni garantías.
+
 
 > [!IMPORTANT]
 > Los importes son una estimación de referencia, no una cotización. Antes de
@@ -9907,6 +11234,25 @@ documentados en secciones 8.5 a 8.7).
 Si queres bajar mas el modo operando, ver sección 9.4. El orden de palancas
 cambio con el ciclo semanal: ahora manda **Fargate** (#9.4.2), no la red.
 
+### 9.3.1 Dimensionar con carga representativa y presupuesto por corrida aceptada
+
+No elijas `PARALLEL` por el número de CPUs del host. El costo incluye variedades simultáneas,
+folds exteriores/interiores, trials, ensemble K y refit; cada proceso puede duplicar matrices y
+modelos en memoria. Mide RSS pico del árbol de procesos, duración, cola, reintentos, OOM y GB de
+artefactos por variedad/perfil. Conserva los límites ya corregidos hasta contar con esas mediciones.
+
+Antes de aumentar concurrencia, ejecuta una prueba con la variedad y tamaño de datos más exigentes;
+compara percentiles de memoria/latencia con los límites ECS/Batch y las cuotas reales de la cuenta.
+Reserva capacidad para API/MLflow durante entrenamiento. Usa un presupuesto explícito y registra
+costo por corrida aceptada, incluyendo intentos fallidos y recursos fijos ALB/NAT/RDS/EBS/IPv4.
+
+**Checkpoint:** carga representativa completada, margen documentado, alertas de presupuesto
+probadas y dueño de la decisión. Las tablas monetarias históricas son ejemplos fechados, no una
+cotización ni un motivo para eliminar controles. Cotiza región, horario, tráfico y retención reales
+antes de contratar capacidad; no cambies arquitectura basándote en diferencias de pocos dólares
+sin medir su efecto en recuperación y disponibilidad.
+
+
 ### 9.4 Optimizaciones adicionales (futuro)
 
 **Por que se llaman "futuras" en vez de aplicarlas dia 1**: cada una
@@ -9995,9 +11341,9 @@ rompe tu workflow. Mover MLflow a Spot solo en envs/dev.
 
 ## Parte 10 — Aseguramiento MLOps y hardening mínimo
 
-> **En esta Parte: EJECUTAR solo si vas a exponer el stack a Internet.** Si es tu laboratorio
-> personal detrás de una IP conocida, **no hacés nada acá** — leé #10.1 para saber en qué perfil
-> estás y seguí.
+> **En esta Parte: completar la aceptación del perfil elegido en #1.3.**
+> Seguridad, calidad y recuperación requieren evidencia antes de declarar producción; un
+> laboratorio restringido conserva su clasificación y no se certifica como producción.
 > **No cambia el stack**: no agrega orquestadores ni reemplaza nada. Suma los controles que faltan
 > para poder *demostrar* seguridad, calidad y recuperación.
 > **Checklist final en #10.8**: eso es lo que se firma para declarar un release productivo.
@@ -10070,16 +11416,15 @@ aws elbv2 describe-listeners --load-balancer-arn "$ALB_ARN" \
 ```
 
 > **Nota** — Los tres comandos dependen de `$PROJECT`. Si la terminal es nueva,
-> `source scripts/prod.env` antes (#3.5): sin esa variable los tres fallan con
+> `source scripts/prod.env` antes (#2.0): sin esa variable los tres fallan con
 > un nombre de recurso vacío, no con un error de permisos.
 
 ### 10.3 Suite de pruebas por riesgo
 
-> **Esta suite NO existe y CI no la corre** ([ADR-008](adr/ADR-008-ci-sin-tests-todavia.md): se
-> retiró el 2026-08-07 junto con `pytest`). Lo que sigue es **el inventario de lo que habría que
-> escribir**, no algo que puedas correr hoy. Hasta que exista, la única validación automática es
-> lint + `validate` + el smoke de #4.6 — y el smoke prueba el camino feliz, no la corrección
-> estadística.
+La suite local existente se ejecuta con `task check` y en `Deploy / lint`. Los contratos AWS
+y las pruebas de recuperación se ejecutan al materializar esta guía. La lista siguiente
+es un inventario de riesgos que debes contrastar con resultados, no una afirmación de
+que todos los ensayos de integración ya pasaron.
 
 No se persigue cobertura por vanidad: se prueban los contratos que pueden producir un modelo
 silenciosamente incorrecto.
@@ -10115,32 +11460,25 @@ silenciosamente incorrecto.
 - promoción seguida de invalidación de cache y prediction smoke;
 - restore de RDS + reconexión de artifacts S3.
 
-**Declarar un release productivo (#10.8) sin esta suite es una decisión consciente de riesgo, no un
-trámite cumplido.** Si la escribís, acordate de agregar el context `test` a la branch protection
-(#6.6) y de escribir el ADR que supere al 008.
+**No declares un release productivo sin la evidencia de estas pruebas.** La suite local ya existe y se ejecuta en `Deploy / lint`; los ensayos de integración, serving y recuperación requieren sus evidencias específicas. No se deducen de que pytest pase.
 
 ### 10.4 Lineage de datos e idempotencia
 
 El input canónico no debe ser solamente una key mutable. Al enviar un job:
 
 1. el dispatcher ejecuta `HeadObject`;
-2. captura `VersionId`, tamaño, ETag y checksum;
+2. captura `VersionId` y exige versionado activo;
 3. pasa `S3_DATA_VERSION_ID` al job;
 4. el trainer descarga esa versión exacta;
 5. calcula SHA-256 completo después de descargar;
 6. registra key, VersionId, hash, filas y fecha máxima del dataset en MLflow.
 
-La identidad lógica del entrenamiento es:
-
-```text
-run_key = sha256(
-  git_commit + image_digest + dataset_sha256 + variety + tuning + seed
-)
-```
-
-`run_key` se usa como tag y clave de idempotencia. Si Batch reintenta por una
-interrupción Spot, el segundo intento no crea dos versiones candidatas sin
-relación: reanuda o marca explícitamente el intento anterior.
+La identidad de admisión `request_key` combina payload normalizado (incluye variedad,
+preset, paralelismo y retrain_token), bucket/VersionId y ARN con revisión de Batch. El job
+recibe esa clave como `TRAINING_INVOCATION_ID`; el run añade SHA de datos y commit/digest.
+La revisión fija también el código/configuración. Batch usa un intento por solicitud:
+una interrupción requiere un reentrenamiento deliberado identificado, después de verificar
+el estado terminal anterior. No se afirma que reanude Optuna ni un run interrumpido.
 
 El JSON de EDA incluye `dataset_sha256`. `task train` ignora cualquier EDA cuyo
 hash no coincide con el dataset actual y exige regenerarlo.
@@ -10195,6 +11533,43 @@ CloudWatch + SNS ya existen; se amplían las señales, no la plataforma.
 Cada alarma tiene `owner`, severidad, umbral, ventana, acción y enlace a
 runbook. Una métrica sin respuesta operativa definida es telemetría, no control.
 
+#### 10.6.1 Cerrar el monitoreo con un caso observable
+
+**Entrada:** versión aprobada, referencia de datos asociada a esa versión, ventana de
+observación cerrada y responsable. En `/docs`, con Cognito, utiliza la operación de predicción
+batch sin persistencia para comparar un lote válido representativo y un lote fuera de la
+distribución habitual. Conserva las respuestas y la identidad de versión/run.
+
+El servicio actual devuelve `drift` por fila y `batch_drift` cuando puede estimarlo. El mínimo
+implementado para el lote es 30 filas; ese mínimo técnico no garantiza potencia estadística.
+Si falta baseline, hay pocas filas o el cálculo falla, puede devolver null sin fallar la
+predicción. **null significa no evaluado**, nunca ausencia de drift.
+
+| Señal | Evidencia y regla de avance | Respuesta |
+|---|---|---|
+| Contrato | Caso con columnas/unidades/categorías válidas y caso inválido rechazado | Corregir origen/schema; no imputar para ocultar una ruptura |
+| Freshness | Fecha máxima de observación y demora de etiquetas, por variedad | Pausar decisiones que dependan de datos vencidos |
+| Drift de entrada | Baseline del modelo, ventanas, tamaño, PSI/KS/categorías y variables afectadas | Investigar estacionalidad/cambio operativo; no promover automáticamente |
+| Calidad con labels | Unir prediction_id con observación real disponible después de predecir, sin duplicados y en la misma unidad | Comparar MAE/WAPE/MAPE y sesgo por variedad/versión |
+| Intervalos | Cobertura empírica y ancho en etiquetas maduras, por segmento | Revisar calibración si cobertura cae o amplitud deja de ser útil |
+| Disponibilidad | Petición autenticada válida, fallos, p95 y réplica/modelo observados | Aplicar runbook de servicio antes de atribuirlo al modelo |
+
+Define umbrales, ventanas y cantidad mínima con el baseline **antes** de examinar resultados.
+No confundas un p-value aislado con impacto operativo ni el MAPE OOF con error en producción.
+La ingesta de etiquetas depende de tu sistema de negocio: documenta origen, clave, frecuencia,
+fecha disponible y responsable. Sin etiquetas maduras registra `calidad no evaluable`.
+
+Para cerrar la alarma existente MAPE, publica un valor sintético **en una copia de prueba**
+de la alarma con otro nombre/dimensión, comprueba transición y recepción SNS y retírala.
+No contamines la serie productiva con una degradación inventada. Para cada señal nueva
+registra qué produce la métrica, qué alarma la consume, quién recibe y qué acción ejecuta.
+Comprueba que falta de datos no se presenta como OK; ninguna lista de alarmas sustituye
+la prueba de entrega y respuesta.
+
+✅ **Salida:** evidencia del caso normal, caso rechazado/degradado, caso sin observabilidad,
+notificación recibida y decisión del responsable. Puede continuar el desarrollo si falta una
+fuente; la aceptación productiva de #10.8 permanece abierta hasta cubrirla.
+
 ### 10.7 SLO, RTO y RPO
 
 Definirlos antes de elegir Multi-AZ:
@@ -10205,7 +11580,7 @@ Definirlos antes de elegir Multi-AZ:
 | Latencia API | p95 bajo el umbral acordado con negocio |
 | RPO metadata MLflow/forecasts | último snapshot verificado |
 | RPO artifacts/datasets | 0 para objetos versionados no eliminados |
-| RTO tras teardown | 40–60 min, medido con restore real |
+| RTO de recuperación por pérdida de DB | Objetivo acordado; medir hasta serving correcto con #8.5–#8.6 |
 | RTO rollback de modelo | 10 min incluyendo cache + smoke |
 
 Estos valores son ejemplos; se reemplazan por compromisos reales. El punto
@@ -10214,7 +11589,7 @@ experto es medirlos. Un snapshot que nunca se restauró no demuestra DR.
 **Ejercicio trimestral**
 
 1. restaurar el snapshot más reciente con otro identifier;
-2. rotar/inyectar la credencial sin exponerla;
+2. verificar primero las credenciales respaldadas; rotar después si procede;
 3. comprobar experiments, aliases y tabla `forecasts`;
 4. cargar un modelo desde S3 y ejecutar prediction smoke;
 5. medir RTO/RPO;
@@ -10228,57 +11603,146 @@ Los ítems marcados **[auto]** abajo son verificables por CLI — viven en
 hay que exigir antes de declarar el release. El resto son juicios humanos y se
 firman a mano.
 
-Ultima capa del Taskfile: apendear esta task al `tasks:` de `tasks/ops.yml` (#4.1.6).
+📝 **CREAR/COPIAR `scripts/release_gate.py` antes de agregar su tarea:**
+
+```python
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+import boto3
+
+
+def require(ok, label):
+    if not ok:
+        raise RuntimeError(label)
+    print("OK", label)
+
+
+def main():
+    project = os.environ["PROJECT"]
+    tf_dir = os.environ.get("TF_DIR", "infra/envs/prod")
+
+    def output(name):
+        return subprocess.check_output(
+            ["terraform", "-chdir=" + tf_dir, "output", "-raw", name], text=True
+        ).strip()
+
+    manifest = json.loads(Path("release/manifest.json").read_text())
+    expected = manifest["release_images"]
+    require(set(expected) == {"trainer", "mlflow", "api", "ui"}, "manifest de cuatro imágenes")
+    require(
+        all(re.search(r"@sha256:[0-9a-f]{64}$", image) for image in expected.values()),
+        "digests completos",
+    )
+    elb = boto3.client("elbv2")
+    alb = elb.describe_load_balancers(Names=[project + "-alb"])["LoadBalancers"][0]
+    listeners = elb.describe_listeners(LoadBalancerArn=alb["LoadBalancerArn"])["Listeners"]
+    secure = [
+        listener
+        for listener in listeners
+        if listener["Protocol"] == "HTTPS" and listener["Port"] == 443
+    ]
+    require(len(secure) == 1, "listener HTTPS 443")
+    plain = [listener for listener in listeners if listener["Port"] == 80]
+    require(
+        len(plain) == 1
+        and plain[0]["DefaultActions"][0]["Type"] == "redirect"
+        and plain[0]["DefaultActions"][0]["RedirectConfig"]["Protocol"] == "HTTPS",
+        "HTTP redirige a HTTPS",
+    )
+    rules = elb.describe_rules(ListenerArn=secure[0]["ListenerArn"])["Rules"]
+    protected = set()
+    for rule in rules:
+        paths = [
+            p
+            for condition in rule.get("Conditions", [])
+            if condition["Field"] == "path-pattern"
+            for p in condition.get("PathPatternConfig", {}).get(
+                "Values", condition.get("Values", [])
+            )
+        ]
+        require(not any(p.startswith("/artifacts") for p in paths), "sin regla de artifacts crudos")
+        if any(
+            p.startswith(("/app", "/api/health", "/api/forecasts", "/api/varieties", "/docs"))
+            for p in paths
+        ):
+            require(
+                any(a["Type"] == "authenticate-cognito" for a in rule["Actions"]),
+                "ruta de aplicación con Cognito",
+            )
+            protected.update(paths)
+    require(
+        any(p.startswith("/app") for p in protected)
+        and any(p.startswith("/api/forecasts") for p in protected),
+        "rutas UI/API protegidas presentes",
+    )
+    db = boto3.client("rds").describe_db_instances(DBInstanceIdentifier=project + "-mlflow")[
+        "DBInstances"
+    ][0]
+    require(not db["PubliclyAccessible"], "RDS privado")
+    ecs = boto3.client("ecs")
+    services = ecs.describe_services(
+        cluster=output("ecs_cluster_name"), services=["mlflow", "api", "ui"]
+    )
+    require(
+        not services.get("failures") and len(services["services"]) == 3,
+        "tres servicios observables",
+    )
+    for service in services["services"]:
+        name = service["serviceName"]
+        require(
+            service["desiredCount"] == 1
+            and service["runningCount"] == 1
+            and service["pendingCount"] == 0,
+            name + " estable",
+        )
+        require(
+            service["networkConfiguration"]["awsvpcConfiguration"]["assignPublicIp"] == "DISABLED",
+            name + " sin IP pública",
+        )
+        definition = ecs.describe_task_definition(taskDefinition=service["taskDefinition"])[
+            "taskDefinition"
+        ]
+        images = [
+            c["image"] for c in definition["containerDefinitions"] if c.get("essential", True)
+        ]
+        require(images == [expected[name]], name + " usa digest del manifest")
+    batch = boto3.client("batch").describe_job_definitions(
+        jobDefinitions=[output("job_definition_arn")]
+    )["jobDefinitions"]
+    require(
+        len(batch) == 1 and batch[0]["containerProperties"]["image"] == expected["trainer"],
+        "Batch usa digest y revisión aprobados",
+    )
+    require(batch[0]["retryStrategy"]["attempts"] == 1, "un intento por solicitud")
+    print(
+        "Gate técnico OK; adjuntar además auth negativa, serving, calidad, restore y SLO de #10.8"
+    )
+
+
+if __name__ == "__main__":
+    main()
+```
+
+➕ **AGREGAR al final del `tasks:` existente en `tasks/ops.yml` (#4.1.6)**. Es la capa de aceptación; no reemplaza las tareas operativas anteriores.
 
 ```yaml
 # tasks/ops.yml — gate de release productivo (#10.8)
   release-gate:
-    desc: "Verifica los controles automatizables de la Parte 10. Exit != 0 si alguno falla"
-    silent: true
+    desc: "Verificar recursos desplegados contra el manifest aprobado"
     cmds:
-      - |
-        set -uo pipefail
-        fail=0
-        chk() { # <etiqueta> <valor-obtenido> <valor-esperado>
-          if [ "$2" = "$3" ]; then printf "  OK    %-42s %s\n" "$1" "$2"
-          else printf "  FALLA %-42s %s (esperado: %s)\n" "$1" "$2" "$3"; fail=$((fail+1)); fi
-        }
-        ALB_ARN=$(aws elbv2 describe-load-balancers --names "{{.PROJECT}}-alb" \
-                   --query 'LoadBalancers[0].LoadBalancerArn' --output text)
-
-        chk "listener HTTPS presente" \
-          "$(aws elbv2 describe-listeners --load-balancer-arn "$ALB_ARN" \
-               --query "length(Listeners[?Protocol=='HTTPS'])" --output text)" "1"
-        chk "listener :80 solo redirige" \
-          "$(aws elbv2 describe-listeners --load-balancer-arn "$ALB_ARN" \
-               --query "Listeners[?Port==\`80\`].DefaultActions[0].Type|[0]" --output text)" "redirect"
-        chk "RDS no publico" \
-          "$(aws rds describe-db-instances --db-instance-identifier "{{.PROJECT}}-mlflow" \
-               --query 'DBInstances[0].PubliclyAccessible' --output text)" "False"
-        chk "/artifacts fuera del listener" \
-          "$(aws elbv2 describe-rules --listener-arn \
-               "$(aws elbv2 describe-listeners --load-balancer-arn "$ALB_ARN" \
-                    --query "Listeners[?Protocol=='HTTPS'].ListenerArn|[0]" --output text)" \
-               --query "length(Rules[?Conditions[?contains(to_string(Values),'/artifacts')]])" \
-               --output text 2>/dev/null || echo 0)" "0"
-        chk "imagenes por SHA (no latest/stable)" \
-          "$(grep -cE '^\s*(trainer|api|ui)_image_tag\s*=\s*"(latest|stable)"' \
-               {{.TF_DIR}}/terraform.tfvars 2>/dev/null || echo 0)" "0"
-        chk "restore de RDS ensayado (<90d)" \
-          "$(aws rds describe-db-snapshots --snapshot-type manual \
-               --query "length(DBSnapshots[?starts_with(DBSnapshotIdentifier,'{{.PROJECT}}')])" \
-               --output text)" "$(aws rds describe-db-snapshots --snapshot-type manual \
-               --query "length(DBSnapshots[?starts_with(DBSnapshotIdentifier,'{{.PROJECT}}')])" \
-               --output text)"
-
-        echo ""
-        [ "$fail" -eq 0 ] && echo ">>> GATE OK" || { echo ">>> GATE FALLA: $fail control(es)"; exit 1; }
+      - PROJECT={{.PROJECT}} TF_DIR={{.TF_DIR}} python -m scripts.release_gate
 ```
 
-> El último `chk` es deliberadamente un placeholder que siempre pasa: **la fecha del
-> último restore no es consultable por API**. Reemplazalo por una comprobación contra
-> el registro que lleves del ejercicio trimestral de #10.7 — un snapshot que nunca se
-> restauró no demuestra DR, y automatizar una mentira es peor que no automatizar.
+Este gate comprueba únicamente los controles técnicos expresados en su código. No certifica
+restore, autenticación de todas las rutas, calidad del modelo ni aceptación productiva. La
+comparación que siempre pasaba al contar snapshots fue retirada: la recuperación se acredita
+con el ensayo y sus resultados de #10.7. Un `GATE OK` no permite omitir los ítems humanos.
 
 ```text
 [ ] [auto] HTTPS activo y :80 solo redirige
@@ -10288,12 +11752,10 @@ Ultima capa del Taskfile: apendear esta task al `tasks:` de `tasks/ops.yml` (#4.
 [ ] roles DB separados; master fuera de aplicaciones
 [ ] OIDC restringido; PR sin rol de apply
 [ ] lint, Terraform validate (offline y con backend) y smoke verdes
-[ ] suite de pruebas de #10.3 escrita y verde, o riesgo aceptado por escrito
-    (hoy no existe: ADR-008)
-[ ] [auto] imagen por SHA/digest (ningun *_image_tag en latest/stable)
+[ ] suite local verde y evidencias de integración de #10.3 registradas
+[ ] [auto] cuatro imágenes desplegadas coinciden con los digests del manifest
 [ ] SBOM y scan aceptado
-[ ] ciclo teardown -> rebuild -> teardown ejecutado DOS veces sin fallos
-    (el 2do es el que detecta colisiones de snapshot final y NAT no liberado)
+[ ] pausa con backup -> vuelta -> pausa repetida sin perder credenciales, aliases ni datos
 [ ] dataset key + VersionId + SHA completo registrados
 [ ] signature e input example verificados contra API
 [ ] gates automáticos + approval + @champion
@@ -10594,7 +12056,7 @@ ml_training/
 ├── .github/workflows/                           # PENDIENTE — no existe aun (ver STATUS en Parte 6)
 │   ├── deploy.yml                               # Parte 6.3 — por crear
 │   ├── training.yml                             # Parte 6.4 — por crear
-│   └── destroy.yml                              # Parte 6.5 — por crear
+│   └── operations.yml                              # Parte 6.5 — por crear
 ├── src/                                         # MODIFICADO
 │   ├── orchestration/variety_runner.py          # Parte 5.3 (emit_mape_metric tras quality gate)
 │   └── utils/cloudwatch_metrics.py              # Parte 5.2 (archivo nuevo)
@@ -10636,3 +12098,6473 @@ Total LOC agregadas: ~3500 (HCL + Python + YAML + Markdown).
 > Mantenimiento de esta guia: cada vez que cambies un modulo
 > Terraform o un playbook, actualizar la seccion correspondiente +
 > registrar el cambio en el `CHANGELOG.md` o `git log`.
+
+
+---
+
+## Comparación metodológica con DataOps y cierre documental
+
+Referencia revisada: `pyspark_stack/docs/02-produccion-aws-terraform.md`, especialmente su
+contrato de acciones, mapa de etapas, Taskfile incremental y checkpoints de operación.
+Se adopta ese método sobre Batch/ECS/MLflow; no se cambia la arquitectura por la de DataOps.
+
+| Diferencia encontrada en MLOps | Corrección aplicada | Verificación documental |
+|---|---|---|
+| Taskfile completo al inicio | Base mínima y ampliaciones en `01-local.md` #4.6.1.1–#4.6.1.7 | YAML acumulado sin claves duplicadas; cada helper precede a su consumidor |
+| ECR y Batch creados antes de necesitarlos | Se incorporan en #4.4 y #4.6 | Módulo guardado antes del include; catálogo por etapa |
+| Atajos usados antes de completar sus namespaces | Atajos en #4.6.4, después del smoke | #4.5 usa `ops:status`, que ya existe |
+| `vars:` e `includes:` repetidos en fragmentos | Fragmentos internos con instrucción AGREGAR | Claves raíz únicas; QUEUE definida antes de `ops` |
+| `prod.env` requerido pero ausente | Bloques completos en #2.0 | Cuenta validada antes del bootstrap; shell comprobable sin ejecutar AWS |
+| Snapshots definidos después del primer consumidor | Helper completo en #4.1.7 | Código conservado y `bash -n` antes de usarlo |
+| Workflow dependía de un script de una Parte futura | Helper de promoción en #6.0.1 | Archivo definido antes de crear workflows |
+| Bloques Terraform sin una acción uniforme | CREAR/AGREGAR con ruta explícita | 51 destinos reconstruibles; contenido HCL preservado |
+| Se confundían formatos válidos y recursos creados | Checkpoints por módulo y validación conjunta #4.2 | Se distingue escritura, validación y apply |
+| Smoke presentado como modelo servido | Candidato real #7.0 y serving #7.6 | IDs de run/versión y predicción; health no basta |
+| CI describía una suite inexistente | `task dev:setup` + `task check` en local y CI | Context real `Deploy / lint`, sin job inventado |
+| Contar snapshots se hacía pasar por restore probado | Se retira el check tautológico | Recuperación exige evidencia del ensayo |
+| Seguridad aparecía como mejora posterior | Perfil de acceso antes del bootstrap, #1.3 | Exposición productiva condicionada antes de #4.5.2 |
+| Anexos competían con el recorrido | Anexos históricos plegados | Un único recorrido principal; no copiar anexos como continuación |
+
+### Condición para dar la guía por ejecutable en producción
+
+Las correcciones estructurales anteriores no cierran los defectos técnicos heredados. Quedan
+pendientes de reconciliar y probar dentro de los bloques operativos: TLS/auth y credenciales
+separadas; promoción documentada frente a la política actual de `src`; release por digest y
+lineage runtime; admisión/reintentos y drenaje; restore y prueba de serving por réplica.
+El anexo de revisión conserva el detalle disponible. Los informes externos ausentes no son
+una dependencia para entender estas condiciones ni una prueba de cierre.
+
+**No confundir estados:** documentación ensamblable, infraestructura aplicada, smoke pasado,
+modelo aprobado y producción aceptada son cinco comprobaciones diferentes. El avance termina
+cuando se adjunta la evidencia de cada una, no al ejecutar el último comando de Terraform.
+
+
+<a id="revision-posterior-conservada"></a>
+
+## Anexo de revisión posterior conservada
+
+Este anexo conserva la edición abreviada que reemplazó la guía completa, para no perder
+sus observaciones al recuperar el original. Es un registro de revisión pendiente de integrar
+paso a paso, **no una segunda ruta de despliegue**. Sus indicaciones de usar archivos externos
+y de no reconstruir bloques quedan supersedidas por el alcance documental indicado al inicio.
+Las afirmaciones sobre código versionado deben contrastarse con Git: hay archivos sin seguimiento.
+No se dan por resueltos los hallazgos ni por existentes los informes citados que faltan.
+
+<details>
+<summary>Consultar íntegra la revisión posterior y sus hallazgos pendientes</summary>
+
+# Guía de producción MLOps en AWS
+
+Esta guía describe el código versionado en [infra](../infra/), [tasks](../tasks/) y
+[workflows](../.github/workflows/). No reconstruyas archivos copiando fragmentos de una versión
+anterior de la guía. La auditoría original se conserva como evidencia histórica en
+[06-auditoria-guia.md](06-auditoria-guia.md); las correcciones y su verificación están en
+[08-remediacion-auditoria.md](08-remediacion-auditoria.md).
+
+El código validado localmente no equivale a un despliegue certificado. El primer release exige
+plan de la cuenta real, pruebas de permisos, restauración y serving. No se han ejecutado esos
+cambios durante esta corrección. El producto admitido es **nowcasting**, condicionado a disponer
+de las variables al inferir; el contrato científico está en
+[07-contrato-validacion-modelos.md](07-contrato-validacion-modelos.md).
+
+**Revisión documental: 2026-09-05.** Esta edición incorpora las observaciones de la
+[reauditoría de 21 hallazgos](09-auditoria-aws-2026-09-05.md). Corrige la guía; no modifica
+Terraform, scripts, workflows ni aplicaciones. El informe y sus matrices son fotografías
+anteriores a esta edición: sus rangos de líneas ya no identifican el texto actual.
+
+**El recorrido productivo sigue bloqueado por defectos de implementación identificados abajo.**
+Los comandos de aplicación, arranque y promoción se presentan como pasos condicionados al cierre
+de esos defectos y a la aceptación de la cuenta. Un requisito escrito no significa control implementado.
+
+## Antes de ejecutar comandos
+
+### Contrato de variables
+
+Usa una identidad de la cuenta prevista y región explícita. Las tareas AWS se invocan con
+`task -t Taskfile.aws.yml`; las locales siguen usando `task`. No ejecutes operaciones hasta
+reconciliar estas entradas:
+
+| Entrada | Consumidor actual | Comprobación obligatoria |
+|---|---|---|
+| `AWS_PROFILE` / credenciales de sesión | AWS CLI y SDK del operador | Cuenta/rol esperado mediante STS |
+| `PROJECT`, `REGION` | Taskfile AWS, nombre/backend y región del SDK | Deben coincidir con `project`, `region` de Terraform |
+| `project`, `region` en tfvars | Recursos y provider Terraform | No se heredan automáticamente de `PROJECT`/`REGION` |
+| `MLFLOW_TRACKING_URI` | Scripts MLflow y promoción | URI accesible y canónica del Registry previsto |
+| `PROMOTION_LOCK_TABLE` | Promoción distribuida | Misma tabla y misma URI exacta en todos los escritores |
+
+Para identidad y región, con las variables de sesión ya configuradas:
+
+```bash
+aws sts get-caller-identity --query '{Account:Account,Arn:Arn}' --output json
+aws configure list
+```
+
+El operador debe comparar la cuenta con la autorizada. El código no hace hoy esa comparación.
+Las variables `TF_VAR_*` tienen menor precedencia que los archivos tfvars: exportarlas no corrige
+un archivo contradictorio. Mantén `project` y `region` explícitos en el archivo de configuración
+revisado y comprueba también las variables de los GitHub Environments. No imprimas ese archivo.
+
+Las configuraciones reales, secretos, estado, planes y manifests generados están excluidos de Git.
+El estado y los planes contienen credenciales aunque Terraform oculte sus valores en pantalla.
+No publiques `terraform show -json` ni archivos `.tfplan`. Conserva el lock de proveedores.
+
+### Criterios de entrada
+
+1. Ejecutar `uv run --frozen task check` y verificar el smoke local por identificador de intento según
+   [01-local.md](01-local.md#410-verificación-y-cierre-local).
+2. Definir cuenta, región, responsables de operación y criterios de aceptación.
+3. Revisar cuotas Batch/EC2, conectividad, presupuesto y permisos efectivos; ninguna estimación
+   de la guía garantiza capacidad, precio ni duración de entrenamiento.
+
+## Parte 0 — Base del proyecto y primer inicio
+
+### 0.1 Herramientas
+
+Se necesitan Docker, AWS CLI v2, Terraform, Task, uv, Trivy y el cliente PostgreSQL `psql`. Las versiones de herramientas y SHA
+completos de Actions usados en CI están en [deploy.yml](../.github/workflows/deploy.yml).
+`uv sync --frozen` instala el entorno del lock. El trainer y los consumidores de sus modelos deben
+usar dependencias compatibles: un joblib no es un formato independiente de la versión de Python.
+Registra versiones, plataforma/arquitectura y CA de RDS usada en cada entorno. El lock de uv
+controla el entorno de desarrollo/CI; los Dockerfiles actuales instalan requirements con pip
+por separado y no fijan todas las transitivas mediante ese lock. No prometen rebuild idéntico.
+
+### 0.2 Archivos canónicos
+
+[Taskfile.aws.yml](../Taskfile.aws.yml) agrupa infraestructura, imágenes, Batch y operaciones sin
+reemplazar [Taskfile.yml](../Taskfile.yml). [terraform.tfvars.example](../infra/envs/prod/terraform.tfvars.example)
+es una plantilla, no una configuración de producción. No contiene credenciales operativas.
+Su contenido es **HCL**: úsalo como `infra/envs/prod/terraform.tfvars`, nunca como `.json`
+sin convertir su sintaxis. Agrega `project` y `region` concordantes con la sesión. Las políticas
+del módulo raíz se llaman **`cicd_plan_policy_json` y `cicd_apply_policy_json`**; los nombres
+sin prefijo que aún aparecen en el comentario de la plantilla no son válidos en la raíz.
+Si se usa `TFVARS_JSON` en CI, debe ser un objeto JSON real, revisado y con esos mismos nombres.
+
+Algunos comentarios del HCL aún describen el lifecycle antiguo: teardown no elimina NAT,
+no levanta automáticamente protección RDS y deploy no resuelve snapshots. Las tareas ejecutables
+actuales definen esos efectos; no sigas instrucciones antiguas de comentarios o anexos históricos.
+
+### 0.3 Validación previa
+
+```bash
+uv run --frozen task check
+uv run --frozen python -m scripts.check_guide_contracts
+task -t Taskfile.aws.yml infra:validate-offline
+task -t Taskfile.aws.yml --list-all
+```
+
+`validate-offline` no consulta el backend ni aplica recursos; la primera instalación de providers
+sí requiere acceso al registro. `terraform validate` comprueba configuración, no permisos AWS.
+Los cuatro perfiles mock actuales prueban composición; no cubren HTTPS/Cognito ni comprueban
+las réplicas de cada servicio. `check_guide_contracts` verifica rutas existentes, pero no anchors,
+parámetros, permisos ni semántica de comandos. Su resultado verde no cierra esos puntos.
+Antes de release hacen falta además build/typecheck de UI, integración API/DB, carga del modelo
+entre imágenes, pruebas de scheduler y un apply con artefactos trasladados entre runners.
+
+## Parte 1 — Lifecycle y primer stand-up
+
+### 1.1 Estados operativos
+
+| Operación | Efecto | Condición de éxito |
+|---|---|---|
+| `wake` / `rebuild` | Inicia RDS y servicios conservados | Bootstrap DB confirmado, RDS disponible y ECS estable |
+| `sleep` / `teardown` | Cierra admisión, drena Batch/ECS y detiene RDS | Sin submits inciertos ni jobs activos; RDS detenido |
+| `deploy` | Genera plan completo de release | Manifest de digests y plan revisable |
+| `release:apply` | Aplica el plan guardado | Aprobación operativa y mismo release |
+| `destroy` | Drena, toma backup y solicita plan destructivo | No aplica borrados; protecciones pueden bloquear el plan |
+
+La pausa conserva RDS, ALB, NAT, logs, secretos, ECR, S3 y estado. Sigue generando costos.
+`rebuild` ya no destruye/recrea la base semanalmente. No existe un atajo `nuke`.
+La pausa es un cambio de estado inmediato, **no un modo mantenimiento persistente**: cron `start`
+puede reactivar el stack; `keepstop` puede apagar un arranque manual fuera de horario. Antes de
+mantenimiento, el operador debe inventariar y suspender las reglas start/stop/keepstop bajo su
+procedimiento de cambios, verificarlo y registrar cuándo se repondrán. Las tareas no lo hacen.
+
+### 1.2 Primer despliegue
+
+El primer plan debe usar `database_bootstrap_complete=false`, `public_access=false` y CIDRs
+vacíos. **No aplicar el bootstrap actual como si dejara los tres servicios a cero:** MLflow sí
+usa la bandera, pero API/UI tienen `desired_count=1` por defecto y no la aplican a esa cuenta.
+Además, exigir cuatro digests solo se activa con `public_access=true`; un perfil privado puede
+arrancar sin el release completo. Esos dos contratos necesitan corrección en implementación.
+
+El orden de preparación, con checkpoints antes de cualquier aplicación, es:
+
+1. Identidad, región, configuración, backend y OIDC cuando corresponda (§2.1).
+2. Plan inicial sin manifest: inicializar backend y usar directamente `terraform plan`, pues
+   `deploy` exige `release/release.auto.tfvars.json` y no resuelve el primer arranque.
+3. Revisar que las réplicas de MLflow/API/UI sean cero, la admisión esté cerrada, las reglas
+   programadas estén controladas y no haya sustitución de datos. **El código actual no supera
+   el checkpoint de réplicas; detenerse aquí hasta corregirlo.**
+4. Tras aprobar/aplicar la base corregida, comprobar ECR y preparar las cuatro imágenes (§4.1).
+5. Ejecutar bootstrap DB y sus pruebas negativas (§2.2); preparar el segundo plan con digests.
+6. Resolver los bloqueos de paquetes/lineage, revisar/aplicar ese plan y verificar serving.
+
+Preparación del plan inicial, solo después de configurar el backend y tfvars:
+
+```bash
+task -t Taskfile.aws.yml infra:init
+terraform -chdir=infra/envs/prod plan -input=false -out=bootstrap.tfplan
+terraform -chdir=infra/envs/prod show -no-color bootstrap.tfplan
+```
+
+Este bloque no aplica recursos. Protege el plan como secreto y descártalo del flujo de aprobación
+si falla un checkpoint. No uses `-target` para eludir el defecto: dejaría dependencias fuera de revisión.
+
+En una cuenta existente importa recursos bajo control o revisa su adopción antes de aplicar;
+no recrees buckets, roles o la base con nombres coincidentes. Conserva la dirección de recursos
+Terraform y revisa especialmente reemplazos, migración de credenciales y exposición del ALB.
+
+## Parte 2 — Bootstrap de estado, identidades y base de datos
+
+### 2.1 Backend y OIDC
+
+El backend S3 declarado en [backend.tf](../infra/envs/prod/backend.tf) debe existir previamente:
+versionado, cifrado, bloqueo de acceso público y política TLS. El nombre usado por `infra:init` es
+`<PROJECT>-tfstate-<sufijo-cuenta>`; [aws-suffix.sh](../scripts/aws-suffix.sh) define el sufijo.
+Terraform usa lockfile S3. Separa permisos de estado de permisos de la aplicación.
+El repo no aporta una tarea completa de creación de este backend. El responsable de plataforma
+debe provisionarlo primero mediante su bootstrap de cuenta revisado y entregar nombre/región,
+propietario, política TLS, versionado, cifrado y permisos de bucket/key/lock. No crees un bucket
+nuevo para ocultar un backend que no puedes consultar.
+
+Con `STATE_BUCKET` fijado al nombre autorizado, verifica sin modificarlo:
+
+```bash
+aws s3api get-bucket-location --bucket "$STATE_BUCKET"
+aws s3api get-bucket-versioning --bucket "$STATE_BUCKET"
+aws s3api get-bucket-encryption --bucket "$STATE_BUCKET"
+aws s3api get-public-access-block --bucket "$STATE_BUCKET"
+aws s3api get-bucket-policy-status --bucket "$STATE_BUCKET"
+```
+
+Revisa también el documento de política para confirmar Deny de transporte inseguro; estado
+«no público» por sí solo no lo demuestra. Ensaya permisos de lectura/escritura de estado y lock
+en una key de prueba autorizada. Conserva el procedimiento de recuperación de versiones del estado.
+
+Configura el proveedor OIDC de GitHub en la cuenta si habilitas CI. No dupliques un proveedor
+existente. Inventaría su ARN, URL y audiencia `sts.amazonaws.com` antes de habilitar los módulos.
+El trust debe restringir repositorio y entorno; el entorno `production` exige revisores
+obligatorios y únicamente la rama protegida. Crear el nombre del entorno no configura su protección.
+
+### 2.2 Credenciales de aplicación
+
+[rds_secret.tf](../infra/envs/prod/rds_secret.tf) crea credencial administrativa y contraseñas
+independientes para `mlflow_app` y `forecast_app`. Los contenedores reciben únicamente su secreto
+de aplicación. El administrador se utiliza en una sesión controlada de bootstrap dentro de la VPC.
+
+[scripts/bootstrap_database_roles.py](../scripts/bootstrap_database_roles.py) crea roles sin
+superusuario/creación de roles/bases, asigna cada base a su dueño y migra propiedad de tablas.
+Antes de ejecutarlo, verifica backup restaurable y acceso administrativo.
+La sesión necesita `psql`, CA de RDS, resolución del endpoint privado, salida a Secrets Manager
+y permisos para leer únicamente los secretos previstos. RDS admite actualmente los SG de MLflow
+y API: una máquina cualquiera dentro de la VPC no tiene acceso. El responsable Cloud debe definir
+una sesión/tarea de administración auditada, su SG y rol, y cómo retirarla; no está provisionada
+como herramienta operativa por esta guía. No concedas permisos administrativos a los servicios. Configura `PGHOST`,
+`PGUSER`, `PGPASSWORD`, `PGSSLMODE=verify-full`, `PGSSLROOTCERT` y los ARN
+`MLFLOW_APP_SECRET_ARN` y `FORECAST_APP_SECRET_ARN` mediante un canal seguro.
+
+```bash
+uv run --frozen python -m scripts.bootstrap_database_roles
+```
+
+Valida que MLflow pueda migrar/escribir sus tablas y que la API pueda operar `forecasts`.
+Comprueba también que cada rol no pueda conectar/escribir en la otra base ni crear roles.
+En cada sesión de aplicación confirma `current_user`, `current_database()` y los atributos
+`rolsuper`, `rolcreatedb`, `rolcreaterole` en `pg_roles`; los tres deben ser falsos. En una
+transacción prueba crear/escribir/leer una tabla temporal de verificación en la base propia y
+haz rollback; desde el mismo rol, la conexión a la otra base debe fallar. Registra resultado y
+rol sin guardar contraseñas. Un fallo parcial del script exige revisar roles y propietarios
+antes de reejecutarlo: no hay transacción única que abarque la creación de ambas bases.
+
+Solo con esos resultados y los bloqueos de bootstrap/release resueltos configura
+`database_bootstrap_complete=true`, revisa/aplica el plan de release y usa `wake`. El scheduler rechaza `start` mientras la bandera sea falsa. La bandera registra una
+atestación del operador: no sustituye las pruebas de permisos.
+
+### 2.3 Restore explícito
+
+[scripts/rds_backup.py](../scripts/rds_backup.py) distingue base ausente de AccessDenied,
+throttling o timeout. Un error de consulta no autoriza bootstrap vacío. Sin base existente ni
+snapshot disponible, `resolve` falla salvo que el operador indique explícitamente `none` para
+una instalación nueva. Al restaurar, fija el snapshot verificado en `rds_snapshot_identifier`,
+revisa el plan y valida datos, secretos y roles antes de reabrir admisión.
+`rds_snapshot_identifier` se usa al crear; el recurso ignora cambios posteriores de ese atributo.
+Cambiarlo no restaura una instancia existente. El restore se prepara en otra instancia/entorno
+con nombre y estado independientes; nunca reutilices la key del estado productivo para el ensayo.
+El comando siguiente solo resuelve/verifica un snapshot, no restaura ni aplica:
+
+```bash
+uv run --frozen python -m scripts.rds_backup resolve "$RDS_ID" --snapshot "$SNAPSHOT_ID"
+```
+
+Una salida vacía puede significar que la base ya existe: no la interpretes como restore completado.
+La secuencia de recuperación y sus criterios están en §8.2.
+
+## Parte 3 — Módulos Terraform
+
+### 3.1 Composición y contratos
+
+[main.tf](../infra/envs/prod/main.tf), [variables.tf](../infra/envs/prod/variables.tf),
+[versions.tf](../infra/envs/prod/versions.tf) y [outputs.tf](../infra/envs/prod/outputs.tf)
+son la composición completa. Las dos capacidades opcionales `enable_cicd` y
+`enable_consumer_iam` no deben habilitarse sin identidades y políticas explícitas.
+En el plan revisa los recursos resultantes, no solo valores de variables: réplicas, imágenes,
+listener/target groups, SG, IAM, regiones y reemplazos. No existe aún un gate que garantice
+bootstrap cerrado y digests completos para toda activación privada (§1.2).
+
+### 3.2 Red
+
+[network](../infra/modules/network/) crea VPC, subredes, NAT y grupos de seguridad.
+El ALB es privado por defecto; `operator_cidrs=[]` cierra el ingreso. No se permite CIDR universal
+para operadores. MLflow/API/DB no se exponen directamente a Internet. Los Flow Logs conservan
+tráfico aceptado y rechazado en CloudWatch. Comprueba conectividad DNS, HTTPS saliente y reglas
+entre grupos con pruebas positivas y negativas desde las identidades reales.
+El ALB actual usa subredes públicas incluso cuando es interno; esas subredes salen por IGW,
+mientras NAT sirve las privadas. **El perfil interno con Cognito necesita resolver su ruta de
+salida hacia los endpoints IPv4 del IdP antes de usarse.** Tener un NAT en otra tabla de rutas
+no lo resuelve. Verifica la ruta efectiva, no solo la existencia del recurso.
+[Requisitos de conectividad ALB/IdP](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/listener-authenticate-users.html).
+
+### 3.3 Storage y supply chain
+
+[storage](../infra/modules/storage/) crea buckets versionados/cifrados con bloqueo público/TLS,
+ECR con tags inmutables, tabla de admisión y tabla de locks de promoción. PITR/versionado ayudan
+a recuperar; no reemplazan un restore probado. PITR está habilitado en admisión, no en la tabla
+de promoción; define recuperación de esta última sin restaurar locks huérfanos como escritores activos. Las tablas de locks no usan TTL: un lock vencido
+mientras su escritor sigue vivo permitiría dos escritores.
+
+No borres imágenes por antigüedad sin comprobar referencias de job definitions, task definitions,
+modelos servidos y rollback. Conserva datasets, versiones S3, artefactos y entornos del modelo durante
+su vida útil. Un digest identifica bytes, no acredita por sí solo seguridad ni reproducibilidad.
+
+### 3.4 MLflow y RDS
+
+[mlflow](../infra/modules/mlflow/) contiene ALB, ECS, descubrimiento privado, RDS y acceso S3 del
+proxy de artefactos. La exposición pública requiere certificado ACM, hostname y Cognito. HTTP
+redirige a HTTPS cuando existe certificado; sin él devuelve 403. El listener HTTPS aplica
+Cognito antes de reenviar **si se configura `cognito`**; un certificado en el perfil privado no
+lo habilita por sí solo. La precondición de exposición pública sí exige Cognito. Configura ACM y
+el user pool en la región correspondiente al ALB, cliente con secret, code grant, scopes compatibles
+(incluido `openid`) y callback `https://<hostname>/oauth2/idpresponse`. Registra el flujo de logout
+y prueba sesión vencida/AJAX, DNS y acceso sin sesión. El rol que configura la integración necesita
+`cognito-idp:DescribeUserPoolClient`.
+[Configuración oficial](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/listener-authenticate-users.html).
+Los servicios API/UI aún carecen de dependencia explícita de sus listener rules: antes de aceptar
+el perfil HTTPS hay que resolver y probar la asociación del target group al crear el servicio.
+Las rutas internas privadas de entrenamiento usan el descubrimiento de servicios y no una sesión
+interactiva Cognito. Audita quienes pueden acceder a ellas: el bloqueo de promoción coordina
+escritores cooperantes, no sustituye autorización del servidor MLflow.
+**Bloqueo de autorización pendiente:** el servidor actual no separa permisos de lectura, registro
+y cambio de alias por identidad. Batch/API llegan a HTTP interno; Cognito no impone permisos
+por operación Registry. No declarar el gate obligatorio frente a esos clientes hasta implementar
+y probar autorización efectiva o un control compensatorio formalmente aprobado. El promotor
+necesita identidad separada; ni trainer ni lector deben poder mover aliases directamente.
+Las URI DB de los servicios tampoco fijan CA/`verify-full`: verificar ese contrato por consumidor;
+la configuración estricta del bootstrap no demuestra la de los procesos de aplicación.
+
+ALB registra accesos en un bucket privado protegido contra destrucción. RDS usa backups y
+protección de borrado. Single-AZ no ofrece continuidad ante pérdida de AZ; define RTO/RPO antes
+de elegirlo. Un snapshot final no asegura pérdida cero. No cambies la contraseña administrativa
+solo para hacer coincidir un snapshot sin un procedimiento de recuperación revisado.
+
+### 3.5 Batch e idempotencia
+
+[batch](../infra/modules/batch/) fija recursos y reintentos; su rol lee datasets versionados y
+no borra artefactos. [dispatcher.py](../infra/lambdas/dispatcher.py) valida tamaño/tipos, variedad,
+modo, tuning y paralelismo antes de enviar. Resuelve `VersionId` y escoge la mayor revisión de
+la primera página de definiciones ACTIVE: no pagina ni fija la revisión aprobada por release;
+rechaza imágenes sin digest. La clave incluye payload normalizado, versión de datos y definición.
+
+Repetir una solicitud devuelve el mismo job solo si payload normalizado, versión S3 y definición
+permanecen idénticos. Cambiar uno genera otra clave. `retrain_token` permite una nueva ejecución
+deliberada; no debe usarse para sortear un submit incierto. La respuesta deduplicada no incluye
+hoy `request_key`: conserva el resultado original y la relación con `jobId`.
+
+Un resultado incierto deja `SUBMITTING` y bloquea el reenvío desde la aplicación. **Esto no garantiza
+un único envío HTTP:** el cliente Batch interno conserva retries del SDK, sin token de idempotencia
+en `SubmitJob`. Falta controlar ese transporte y probar respuesta perdida; el mock que lanza
+`TimeoutError` por encima del SDK no lo verifica. Fijar la revisión aprobada y controlar esos
+retries son correcciones de implementación pendientes.
+[Retries Boto3](https://docs.aws.amazon.com/boto3/latest/guide/retries.html),
+[SubmitJob](https://docs.aws.amazon.com/batch/latest/APIReference/API_SubmitJob.html).
+
+ Reconcilia el nombre/etiqueta
+`request_key` con Batch y registra el job hallado; si no puedes demostrar ausencia, no liberes la
+solicitud para reenviarla. Los reintentos internos de Batch conservan versión de entrada e imagen.
+
+### 3.6 Scheduler y drenaje
+
+[scheduler.py](../infra/lambdas/scheduler.py) comparte exclusión mutua con el dispatcher. Cierra
+admisión antes de apagar; un job activo o submit incierto impide detener la base. Espera servicios
+ECS sin tareas antes de parar RDS y verifica el estado detenido. `start` abre admisión solo después
+de verificar DB y ECS. Un timeout no equivale a éxito. Un lock huérfano requiere comprobar que la
+invocación terminó y recuperación manual documentada, nunca borrado automático por antigüedad.
+El arranque puede agotar los 900 s de Lambda: los máximos de espera suman 480+300+120 s antes
+de contar red. Una terminación dura puede omitir `finally`. Se requiere ajustar ese presupuesto
+o usar orquestación persistente; no aumentar solo el timeout del cliente y asumir que se corrigió.
+En una recuperación registra tabla/key/owner, request ID Lambda, última actividad y estado Batch/ECS/RDS;
+comprueba ausencia del escritor y de submits ambiguos antes de una liberación condicional por owner.
+El registro actual no contiene toda esa correlación; si no puede reconstruirse, escalar sin liberar.
+Mantén la admisión cerrada y aplica el control de cron de §1.1 durante el incidente.
+
+### 3.7 Observabilidad
+
+[monitoring](../infra/modules/monitoring/) y [lambdas](../infra/modules/lambdas/) conectan alarmas,
+EventBridge y notificaciones. Confirma la suscripción SNS y provoca un fallo controlado para verificar
+entrega. La emisión de métricas del trainer está en [cloudwatch_metrics.py](../src/utils/cloudwatch_metrics.py).
+Una alarma sin muestras no demuestra salud. Prueba pérdida de entrega y define escalamiento humano.
+La job definition no transmite `PROJECT` al trainer: con proyecto no default, su namespace puede
+quedar en `ml-training/Training` y no coincidir con la alarma. `FailedJobs` en `AWS/Batch` no tiene
+emisor en este repo; el aviso efectivo procede de EventBridge/notifier y su regla no filtra colas
+del stack. No usar esa alarma sin muestras como evidencia de funcionamiento.
+
+El cierre exige transmitir/contrastar namespace y dimensiones, acotar eventos, probar notificación
+fallida y disponer de alarmas/DLQ del scheduler, dispatcher y notifier. Define también señal de
+modelo obsoleto, locks huérfanos, RDS y latencia API con owner y acción. Esos controles no están
+completos hoy. Guarda hora del fallo controlado, recepción, destinatario y tiempo de respuesta.
+
+### 3.8 IAM y aplicación
+
+[cicd](../infra/modules/cicd/) separa roles de build, plan, apply y entrenamiento. Las políticas de
+plan/apply se proporcionan explícitamente para la cuenta; no hay fallback administrativo global.
+[consumer-iam](../infra/modules/consumer-iam/) es opcional y requiere justificar lectura externa.
+[api](../infra/modules/api/) y [ui](../infra/modules/ui/) aceptan las imágenes del manifest o
+los tags de bootstrap cuando no hay entrada; los secretos de DB de API/MLflow están separados.
+La API busca `@champion` y luego `@production` legacy, pero captura cualquier `MlflowException`,
+incluidos errores de autorización. Ese fallback no es seguro ante permisos/timeout: falta limitarlo
+a ausencia inequívoca del alias y probarlo antes de aceptar serving (§7.3).
+
+## Parte 4 — Release y smoke
+
+### 4.1 Construir una vez
+
+Este paso publica imágenes y requiere ECR existente, identidad de build y checkout limpio.
+La preparación del bootstrap está en §1.2; este bloque no resuelve esa dependencia inicial.
+
+```bash
+uv run --frozen task -t Taskfile.aws.yml ecr:build-all
+uv run --frozen task -t Taskfile.aws.yml deploy
+```
+
+[build_release.py](../scripts/build_release.py) construye/publica trainer, MLflow, API y UI; verifica
+repositorios inmutables, bloquea hallazgos HIGH/CRITICAL de Trivy y genera SBOM por imagen.
+Reintentar el mismo commit reutiliza el digest publicado. `release/manifest.json` registra los cuatro
+digests; `release.auto.tfvars.json` alimenta el plan. Ejecuta desde un checkout limpio del commit
+aprobado y conserva evidencia de los escaneos. Revisar `deploy` no ejecuta `apply`.
+
+**Lineage runtime pendiente:** `GIT_SHA` se guarda en una etiqueta OCI, no en el entorno del
+trainer; tampoco se fija `GIT_DIRTY=false` ni se copia `.git`. Con la imagen actual, ambos tags
+de MLflow quedan `unknown`, bloqueando verificación/promoción estricta. No los edites a mano para
+pasar el gate: hay que transportar metadata verificada del build y probarla dentro de la imagen.
+
+Archiva por release commit, cuatro digests, arquitectura, versiones de herramientas y bases,
+manifest, SBOM e informes de scan por digest. Hoy los scans se muestran en consola, las bases
+usan tags y no hay atestación completa de procedencia. La reutilización de un digest publicado
+no equivale a reconstrucción bit a bit. Define retención durante la vida del modelo y rollback;
+los siete días de artefactos CI actuales no garantizan esa conservación.
+
+### 4.2 Plan y aplicación
+
+El plan debe mostrar exactamente los digests del manifest y ningún reemplazo inesperado de datos,
+red o identidades. Comprueba variables de bootstrap y protección de RDS. Aplica **el plan guardado**,
+sin volver a construir imágenes. Si cambian estado/configuración/commit, genera y revisa otro plan.
+
+**Bloqueo entre jobs CI:** `archive_file` crea los ZIP de Lambda durante plan. El workflow actual
+solo transporta el plan cifrado a otro runner, no los ZIP referidos por `filename`. Crear/actualizar
+Lambdas requiere conservar esos bytes exactos, sus rutas y hashes hasta apply. No ejecutar ese
+flujo de CI como si el plan incluyera los paquetes. El contrato del provider requiere
+[persistir los archivos del plan al apply](https://raw.githubusercontent.com/hashicorp/terraform-provider-archive/v2.8.0/docs/data-sources/file.md).
+
+El bloque siguiente corresponde únicamente a un release con los bloqueos anteriores resueltos,
+plan aprobado y todos sus archivos presentes y verificados. Ejecuta cada paso por separado:
+si falla, no continúes al siguiente ni repitas submits sin reconciliar.
+
+```bash
+uv run --frozen task -t Taskfile.aws.yml release:apply
+uv run --frozen task -t Taskfile.aws.yml wake
+uv run --frozen task -t Taskfile.aws.yml batch:smoke
+```
+
+### 4.3 Verificación de smoke y serving
+
+El submit espera el `jobId` exacto y falla si Batch falla. Verifica además el identificador de intento
+`request_key` con [verify_training_run.py](../scripts/verify_training_run.py) desde una identidad con
+acceso privado a MLflow. El script exige exactamente dos runs, uno por backend, y comprueba
+signature/input example y hash/predicción de un joblib descargado. No comprueba el hash del dataset
+local contra el run ni ejecuta la predicción sobre el `model_uri` de Registry.
+
+Con el ID, variedad y dataset de ese intento explícitamente preparados:
+
+```bash
+uv run --frozen python -m scripts.verify_training_run \
+  --invocation-id "$REQUEST_KEY" --variety "$VARIETY" --data "$DATA_FILE"
+```
+
+Antes, compara SHA-256 y bucket/key/VersionId con los tags del run. Un reintento Batch puede generar
+más de dos runs para la misma invocación; el script actual rechazará ese caso. No borres runs para
+adaptarlo: falta seleccionar un par completo por job/intento y validar el artefacto realmente servido.
+El defecto de lineage de §4.1 también impide certificar hoy la imagen de Batch. **Smoke nunca registra ni habilita serving**. El reporte de entrenamiento
+no implica que la UI/API tenga un modelo aprobado. Serving se prueba después de entrenar un
+candidato apto y completar la comprobación del objeto usado al predecir. La ficha de la API puede
+consultar Registry mientras la cache conserva otro objeto: no demuestra por sí sola la versión
+servida. La identidad por predicción aún no está implementada (§7.3).
+
+## Parte 5 — Métricas y evidencia ML
+
+### 5.1 Unidad y procedencia
+
+El modelo predice `KG/JR_H`; las métricas de negocio convierten con `H-EF` a `KG/JR`.
+Registra commit, árbol limpio, hash de datos, bucket/key/VersionId, digest, seed, ventanas/folds,
+contrato de evaluación y versión de modelo. No compares mejoras sobre datos distintos como si
+fueran efecto del algoritmo. EDA es diagnóstico; no existe un gate PSI automático habilitado.
+Esta es la evidencia exigida, no una afirmación de que la imagen actual emita todos esos campos
+(véase §4.1). Agrega jobId, número de intento Batch y request_key para no confundir reintento con
+nuevo dataset. El dueño de datos debe mantener por columna fuente, hora de disponibilidad,
+latencia, correcciones retroactivas, transformación y regla de faltantes; el uso queda condicionado
+a demostrar que esas entradas existen al decidir.
+
+### 5.2 Validación científica
+
+La evaluación temporal nested usa tuning dentro de cada ventana y mide el ensemble utilizado en
+el refit. No hay holdout temporal final independiente demostrado. No afirmes una mejora porcentual
+de varianza sin experimento pareado. Consulta el [contrato completo](07-contrato-validacion-modelos.md)
+para disponibilidad temporal de features, bandas empíricas y límites de generalización.
+
+El expediente científico por variedad debe fijar antes de evaluar: período futuro independiente,
+cohortes fundo/formato/período, mínimo de muestras, baseline, métricas y umbrales aprobados por
+producto. Reporta cobertura y anchura de bandas por cohorte y cómo llegan los labels tardíos.
+Las bandas son condicionales a las entradas; no propagan el error de `H-EF` estimado.
+
+Con datos nuevos, el hash comparativo puede bloquear promoción frente al incumbent. Prepara una
+evaluación pareada de ambos procedimientos en las mismas filas/folds, sin reentrenar sobre el
+período reservado ni sobrescribir tags históricos. Archiva runs nuevos y el protocolo. No existe
+un comando de reevaluación pareada listo en este repo; automatizarlo y aprobar el protocolo es
+trabajo pendiente. Define owner, frecuencia y disparadores de drift/recalibración.
+
+## Parte 6 — CI/CD
+
+### 6.1 Flujo y dependencias
+
+[deploy.yml](../.github/workflows/deploy.yml) ejecuta checks en PR y main. Despliegue requiere
+`workflow_dispatch`, `deploy=true` y main: `test → build → plan → infra-apply`. Apply depende
+explícitamente del éxito de los tres anteriores. Un build omitido o test fallido no habilita apply.
+No hay filtros parciales de rutas que omitan cambios en API, UI, dependencias o Dockerfiles.
+La dependencia entre jobs está implementada; la suficiencia de sus pruebas no. El job de PR no
+construye UI/imágenes ni prueba integración API/DB, transporte SDK o lifecycle completo. Faltan
+perfiles HTTPS, aserciones sobre réplicas y una prueba plan/apply entre runners con los paquetes.
+Tampoco hay aceptación post-apply de salud/serving: un workflow verde no es un release aceptado.
+El transporte de ZIP sigue bloqueado según §4.2.
+
+### 6.2 Variables, secretos y revisores
+
+Configura `PROJECT`, `AWS_REGION`, `AWS_GHA_BUILD_ROLE_ARN`, `AWS_GHA_PLAN_ROLE_ARN`,
+`AWS_GHA_DEPLOY_ROLE_ARN` y `AWS_GHA_TRAIN_ROLE_ARN`. `production-plan` recibe `TFVARS_JSON`
+y una clave `PLAN_FERNET_KEY`; `production` recibe la misma clave. Los planes se cifran con
+autenticación antes de subir el artefacto y caducan en un día. Se aplica ese plan tras la aprobación.
+Limita quién puede leer estos secretos y ejecutar en esos entornos. Nunca uses valores de ejemplo
+como políticas de permisos mínimas de una cuenta real.
+`TFVARS_JSON` debe incluir `project`/`region` concordantes y políticas `cicd_*`, en JSON válido.
+El responsable de secretos debe generar una clave Fernet con su biblioteca oficial, almacenarla
+por canal seguro en ambos entornos y comprobar cifrado/descifrado de un archivo sintético.
+No imprimirla ni guardarla en Git. Registra custodio, versión y procedimiento de rotación; conserva
+la clave anterior mientras haya planes autorizados pendientes o invalídalos y vuelve a planificar.
+La retención de un día es la del artefacto CI, no un TTL validado al descifrar por el script.
+
+### 6.3 Entrenamiento y pausa
+
+[training.yml](../.github/workflows/training.yml) inicia infraestructura y espera el job exacto.
+No promueve automáticamente. [destroy.yml](../.github/workflows/destroy.yml), pese a conservar su
+nombre de archivo por compatibilidad, ejecuta únicamente pausa controlada. Activa branch protection
+para exigir el job `test` y revisión; prueba explícitamente que un PR no pueda asumir roles de release.
+Configura también restricciones de rama y revisores de los entornos reales. Coordina entrenamiento,
+release y pausa con cron: la concurrencia del workflow de training no serializa todos esos flujos.
+El polling usa 8 h incluyendo espera en cola, mientras Batch permite dos intentos de hasta 8 h;
+un timeout de CI no demuestra que el job haya terminado ni habilita un nuevo envío.
+
+## Parte 7 — Promotion gate
+
+### 7.1 Candidatos
+
+Registro crea versiones `pending`; un run smoke, ex-ante o sin calidad no es candidato servible.
+[quality_gate.py](../src/orchestration/quality_gate.py) rechaza valores ausentes, NaN/inf, booleanos,
+dominios inválidos y evidencia temporal insuficiente. La política común de
+[promotion.py](../src/orchestration/promotion.py) verifica además lineage, producto, estado del run,
+presencia de signature/input example y mejora conjunta MAPE/R² respecto al incumbent bajo el
+mismo contrato de evaluación. **La verificación de artefactos no carga ni predice el modelo** y
+no compara su hash contra el pipeline. Algunas entradas de lineage se validan por formato y otras
+solo por presencia. Antes de aceptar promoción falta verificar artefacto íntegro/cargable en el
+entorno de API, procedencia y relación entre source, run y versión. No confundir metadata presente
+con ejecución verificada ni con autenticidad de la evidencia (§3.4).
+
+### 7.2 Validar y promover
+
+Preparar primero una sesión operativa con acceso privado probado, credenciales del rol promotor,
+permisos de lectura de artefactos y GetItem/PutItem/DeleteItem limitados a la tabla de promoción.
+El cambio de alias necesita autorización efectiva en MLflow, todavía pendiente (§3.4).
+Fija `MLFLOW_TRACKING_URI` y `PROMOTION_LOCK_TABLE` al mismo Registry/tabla que los demás escritores.
+No deduzcas que la URI pública protegida con Cognito es utilizable por el SDK sin resolver su
+mecanismo de autenticación. No uses las credenciales administrativas de PostgreSQL para promover.
+
+El primer comando valida la política actual. El segundo solo corresponde a un candidato con
+los bloqueos de lineage, autorización y artefactos cerrados y aprobación de release:
+
+```bash
+uv run --frozen task -t Taskfile.aws.yml ops:validate-candidate MODEL_NAME=rnd-forest-POP VERSION=1
+uv run --frozen task -t Taskfile.aws.yml ops:promote MODEL_NAME=rnd-forest-POP VERSION=1
+```
+
+Sustituye nombre/versión por el candidato real. `--validate-only` no escribe tags, aliases ni locks.
+La promoción distribuida requiere `PROMOTION_LOCK_TABLE`; todos los escritores deben usar la misma
+tabla y cadena de URI exacta. El código solo elimina `/` finales; no normaliza aliases DNS,
+puertos equivalentes ni URI pública/privada. Usar dos nombres del mismo Registry genera locks distintos. En local, los procesos/contenedores deben compartir `PROMOTION_LOCK_DIR`.
+La promoción toma lock, revalida, comprueba que no cambió el alias y mueve solo `@champion`.
+Un error de permisos/red del Registry no se interpreta como ausencia de incumbent.
+
+### 7.3 Serving y rollback
+
+Comprueba la versión resuelta por la API, su firma y una predicción de negocio. Si el alias cambia,
+verifica también invalidación de cache; no basta con observar el Registry.
+La API actual conserva el objeto en cache hasta recarga explícita y no añade versión/run/digest
+a cada predicción ni a su persistencia. El fallback de §3.8 puede además ocultar errores de Registry.
+Esos defectos requieren cambios en API; una comprobación documental no los corrige.
+
+Existe `POST /api/health/models/reload`: desde un cliente con autenticación prevista, revisa
+`summary.failed=0` y la versión de cada variedad. La llamada debe alcanzar cada réplica; una
+petición al ALB no garantiza eso. Compara luego una entrada congelada contra el artefacto esperado.
+Hasta disponer de identidad capturada junto a cada predicción, esa comparación es una evidencia
+parcial, no prueba inequívoca del modelo usado. Conserva explícita esa limitación. Para rollback de modelo,
+conserva el candidato anterior, datos y entorno; una versión peor no pasará una política de mejora.
+Un rollback de emergencia exige un procedimiento privilegiado revisado y trazado fuera de la
+promoción ordinaria, con bloqueo de escritores y prueba de serving antes de reabrir tráfico.
+No publiques un comando de alias sin validación como atajo cotidiano.
+El procedimiento de emergencia debe identificar versión de origen/destino, motivo, responsable,
+compatibilidad de imagen/schema, exclusión de escritores y evidencia pre/post. Separar rollback
+de modelo, de imagen de aplicación y de migración DB; volver a una imagen anterior no revierte
+datos. Si la versión o la recuperación no pueden verificarse, mantener el servicio cerrado.
+
+## Parte 8 — Runbook operativo
+
+### 8.1 Operación recurrente
+
+Usa `batch:train`, `batch:eda`, `ops:status`, `ops:backup-now`, `ops:backups`, `wake` y `sleep`
+del [catálogo](../Taskfile.aws.yml). Los perfiles grandes requieren capacidad y memoria medidas.
+Spot admite interrupciones; On-Demand tampoco garantiza ausencia de fallos. Un timeout del cliente
+no demuestra que el job no exista: resuelve el ID antes de reintentar.
+`ops:status` solo muestra outputs Terraform, no salud en vivo. Las tareas Batch no pasan actualmente
+key, token, paralelismo ni timeout personalizados al script; `PARALLEL=...` en Task no los cambia.
+Para un envío deliberado, tras cerrar los bloqueos de admisión, usar las opciones reales del script:
+
+```bash
+uv run --frozen python -m scripts.submit_batch --help
+# Ejemplo condicionado a admisión verificada; TOKEN identifica una ejecución nueva deliberada.
+uv run --frozen python -m scripts.submit_batch \
+  --varieties "$VARIETIES" --tuning "$TUNING" --s3-data-key "$DATA_KEY" \
+  --parallel "$PARALLEL" --timeout "$WAIT_SECONDS" --retrain-token "$TOKEN"
+```
+
+Guarda la salida inicial con jobId/request_key. El plazo de espera debe cubrir cola e intentos,
+y la sesión del operador/runner debe poder sostenerlo; aumentarlo no modifica el timeout de Batch.
+
+### 8.2 Backup y recuperación
+
+`ops:backup-now` comprueba estado, inicia una base detenida si hace falta, espera snapshot disponible
+y valida su identidad. Un fallo detiene el procedimiento. Tomar backup puede dejar RDS encendido;
+ejecuta la pausa después si corresponde. Haz restauración en un entorno aislado, compara conteos,
+runs/aliases, artefactos y lectura de API; mide RTO y punto recuperado. Un waiter verde solo acredita
+estado de snapshot, no recuperabilidad de la aplicación. No borres copias anteriores hasta probarlo.
+
+Secuencia del ensayo, que necesita infraestructura/identidad aisladas preparadas por el owner:
+
+1. Cerrar admisión y escritores, coordinar cron y registrar hora, runs/aliases, conteos, esquema,
+   secretos por versión, manifest de imágenes y versiones S3 de artefactos/datos. RDS snapshot
+   no captura atómicamente S3/DDB: documentar el corte consistente y reconciliar escrituras.
+2. Tomar/verificar snapshot y seleccionar una instancia nueva con estado Terraform independiente
+   (§2.3). No reutilizar identificadores/secretos productivos sin un mapa de recuperación revisado.
+3. Restaurar DB y mapear credenciales/propietarios; recuperar las versiones S3 necesarias y probar
+   lectura de cada artefacto, no solo su existencia. Verificar política de recuperación de DDB.
+4. Comparar baseline: conteos, runs, aliases, hashes, signature, predicción y lectura de API.
+   Guardar diferencias y rechazarlas si no hay explicación/aprobación.
+5. Medir tiempo desde incidente simulado hasta servicio verificado (RTO) y distancia temporal
+   al último dato recuperado (RPO). No sustituirlos por tiempo del waiter.
+6. El owner aprueba resultado y limpieza del entorno aislado conforme a retención. Solo entonces
+   considerar restaurable el backup. Ensayar también pérdida de state/backend y acceso a claves.
+
+No existe una tarea que ejecute y certifique todo ese ensayo; los comandos de backup no lo reemplazan.
+Cada paso debe registrar operador, cuenta, timestamps, IDs y evidencia sin secretos.
+
+### 8.3 Incidentes
+
+| Síntoma | Verificación | Acción segura |
+|---|---|---|
+| Batch RUNNABLE | Cuota, capacidad, requisitos de memoria/vCPU, CE y cola | Corregir capacidad; conservar jobId |
+| Submit incierto | DDB `SUBMITTING`, logs y Batch por request_key | Reconciliar; no duplicar |
+| Start/stop fallido | Estado RDS/ECS, jobs activos y lock | Mantener admisión cerrada hasta verificar |
+| MLflow 403 | Host permitido, DNS, TLS y sesión/autorización | Corregir configuración, no abrir CIDR global |
+| S3 AccessDenied | Rol exacto, key y VersionId, política TLS | Dar solo permiso necesario |
+| State lock | Operación titular y backend | No forzar unlock de un escritor activo |
+| Modelo ausente | Alias, run, signature, dependencias y cache | No sustituir con un artefacto arbitrario |
+
+### 8.4 Retiro definitivo
+
+`destroy` no borra. Un retiro requiere inventario, backups restaurados, política de retención,
+revocación de productores y revisión de un plan destructivo específico. El bucket de logs protegido,
+RDS y DDB pueden impedir ese plan intencionalmente. No deshabilites protecciones automáticamente.
+Antes del retiro, comprobar suspensión de reglas programadas, workflows/productores y sesiones
+que puedan reactivar el stack. No elimines primero estado, claves ni el canal de auditoría. Verifica facturación e inventario real
+tras el retiro autorizado; un stack vacío no garantiza cuenta sin recursos.
+
+## Parte 9 — Costos y dimensionamiento
+
+### 9.1 Modelo de costos
+
+Presupuesta por región/fecha: horas ALB/NAT, tráfico NAT/Internet/AZ, IPv4, RDS compute/storage/backups,
+ECS vCPU/memoria, EC2 Batch, EBS, S3 solicitudes/versiones, ECR, logs, DDB y secretos. Guarda entradas
+y resultado del estimador. No se mantienen cifras mensuales ni descuentos Spot sin una cotización
+actual y medición de carga. La pausa conserva costos fijos; no equivale a infraestructura destruida.
+
+El responsable FinOps debe completar esta hoja por región y período, con precios fechados:
+
+| Grupo | Cantidad/unidad a medir | Evidencia |
+|---|---|---|
+| ALB/NAT/IPv4 | Horas, LCU y GB procesados | Inventario, métricas, estimador |
+| RDS/ECS/Batch/EBS | Horas por clase, vCPU/GiB, almacenamiento e intentos | Jobs, tareas, factura |
+| S3/ECR/backups | GB-mes, versiones, solicitudes, transferencia y retención | Inventario y políticas |
+| Logs/DDB/secretos | Ingesta/retención, lecturas/escrituras y secretos | Métricas y factura |
+
+Calcula total como suma de cantidades por tarifa y cargos variables; reporta también costo dividido
+por corridas aceptadas, conservando costo de fallos/reintentos. Fija moneda, fecha, fuente, owner,
+presupuesto, umbrales de aviso y destinatarios. No hay budgets/alertas de costo implementados en
+este repo: deben configurarse y probarse antes de dar ese control por aprobado.
+
+### 9.2 Capacidad y disponibilidad
+
+Mide RSS máximo, duración, reintentos y costo por variedad/perfil. El ensemble aumenta trabajo tanto
+en outer CV como refit; `PARALLEL` multiplica consumo y no debe elegirse por CPU solamente.
+El HCL de UI usa Fargate On-Demand, no Spot. Compara NAT y endpoints según tráfico real; ninguna
+alternativa es universalmente más barata. Define RTO/RPO/SLO antes de elegir Single-AZ y horarios.
+La job definition actual fija 8 vCPU y 14000 MiB: contrastar RSS total de todos los procesos,
+no solo memoria del estimador. El NAT único concentra salida en una AZ. Por variedad/perfil registra
+filas, trials, folds, K, procesos concurrentes, RSS pico, cola, duración, reintentos y costo.
+El owner debe aprobar límites de concurrencia/cuotas y una prueba de carga representativa.
+Los SLO necesitan ventana de medición, disponibilidad/latencia objetivo, fuente, horario del servicio,
+acción ante incumplimiento y responsable; no hay valores de negocio aprobados implícitos en el HCL.
+
+## Parte 10 — Criterios de release productivo
+
+### 10.1 Evidencia requerida
+
+| Área | Evidencia de aceptación |
+|---|---|
+| Código | Checks verdes y artefacto del commit aprobado |
+| Supply chain | Cuatro digests, SBOM, escaneo bloqueante y plan exacto |
+| Seguridad | Pruebas negativas IAM/DB/red; TLS/auth de cada ruta; secretos separados |
+| Recuperación | Restore aislado, conteos/artefactos consistentes, RTO/RPO medidos |
+| Operación | Drain bajo carga, duplicados/timeouts reconciliados, alertas recibidas |
+| ML | Contrato temporal, comparación homogénea, disponibilidad de features y aprobación de producto |
+| Serving | Versión esperada, firma, predicción válida, cache y rollback comprobados |
+
+Cada evidencia debe incluir release/commit, cuenta/región, fecha, persona responsable, resultado,
+ubicación del artefacto y aprobador. Mantener PENDIENTE cuando no existe: no aceptar una casilla
+marcada sin prueba. Relación de las correcciones documentales con la reauditoría:
+
+| Hallazgos | Dónde se aclara el contrato | Trabajo que esta edición no implementa |
+|---|---|---|
+| A-01–A-05 | Variables, §0–2 y §4 | Bootstrap cerrado, lineage runtime, paquetes CI, guard de destino y tooling operador |
+| A-06–A-07 | §3.2, §3.4, §3.8 | Rutas/dependencias HTTPS y autorización Registry/TLS de consumidores |
+| A-08–A-10 | §1.1, §3.5–3.6, §8.1 | Retries SDK, definición fija, parámetros, mantenimiento y recuperación de locks |
+| A-11–A-14 | §3.7–3.8, §4.3, §7.3 | Telemetría conectada, fallback seguro, identidad/cache y verificación por intento |
+| A-15–A-18 | §4, §6–8 | Restore/rollback probado, carga de artefactos, cobertura CI y evidencia de supply chain |
+| A-19–A-20 | §5, §9 | Aprobaciones de datos/producto, evaluación futura, carga y presupuesto reales |
+| A-21 | §0.2, §11–12 | Reconciliar comentarios de otros archivos y ampliar el comprobador de contratos |
+
+### 10.2 Qué no certifican las pruebas locales
+
+Terraform validate y mocks no demuestran cuotas, conectividad, permisos reales, entrega de alertas,
+recuperabilidad, costo ni desempeño futuro del modelo. Conserva esos puntos pendientes hasta
+adjuntar evidencia de la cuenta y carga previstas; no marques producción apta solo por lint verde.
+
+## Parte 11 — Fuentes y troubleshooting
+
+Las configuraciones de logging siguen los contratos de
+[AWS ALB access logs](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/enable-access-logging.html)
+y [VPC Flow Logs IAM](https://docs.aws.amazon.com/vpc/latest/userguide/flow-logs-iam-role.html).
+Para errores de providers usa la versión fijada en el lock, no fragmentos HCL de otra versión.
+La [guía local](01-local.md) cubre Docker y los [ADRs](adr/README.md) conservan decisiones históricas;
+si contradicen este lifecycle, consulta su aviso de sustitución y las salvedades de §0.2.
+Para incidentes, prepara los identificadores reales desde outputs y el manifest; estos diagnósticos
+son de lectura y no garantizan reparación:
+
+```bash
+aws batch describe-jobs --jobs "$JOB_ID"
+aws ecs describe-services --cluster "$ECS_CLUSTER" --services mlflow api ui
+aws rds describe-db-instances --db-instance-identifier "$RDS_ID"
+aws logs tail "/aws/lambda/${PROJECT}-scheduler" --since 1h
+```
+
+Revisa `failures` además de `services`, desired/running/pending y deployments; en RDS, estado y
+endpoint; en Batch, attempts, statusReason, imagen y timestamps. Los logs pueden contener datos
+operativos: conservar evidencia bajo acceso controlado. Para SUBMITTING/locks, seguir §3.5–3.6;
+no hay una herramienta de reconciliación completa en este flujo. Ante permisos/timeout, registrar
+request ID, identidad y recurso y escalar a Cloud; ante modelo/lineage a MLOps; ante restore a DBA.
+Cada incidente debe tener propietario, siguiente acción, plazo y condición verificable de cierre.
+
+## Parte 12 — Mapa de archivos y glosario
+
+`run` identifica ejecución MLflow; `VersionId` identifica entrada S3; digest identifica imagen;
+`request_key` identifica admisión; `model version` identifica candidato y alias identifica el puntero
+servido. `jobId` identifica el job Batch y el número de intento distingue sus reintentos;
+release/commit vinculan código e imágenes. Una invocación lógica puede tener varios runs MLflow.
+No son intercambiables. El estado Terraform identifica recursos, no versiones de modelos.
+
+La implementación se reparte entre [infra](../infra/), [tasks](../tasks/),
+[scripts](../scripts/), [orchestration](../src/orchestration/) y [API](../api/app/).
+| Contrato | Fuente operativa | Evidencia esperada |
+|---|---|---|
+| Destino y plan | Taskfile AWS, `tasks/infra.yml`, raíz Terraform | STS, tfvars revisados, plan y archivos referidos |
+| Release | `scripts/build_release.py`, workflow deploy | Manifest, digests, SBOM, scans y paquetes Lambda |
+| Admisión | `dispatcher.py`, `admission.py`, `scripts/submit_batch.py` | request_key, VersionId, definición y jobId/intentos |
+| Lifecycle | `scheduler.py`, `scripts/invoke_scheduler.py` | Control de cron, DB/ECS y admisión observados |
+| Modelo | `promotion.py`, `scripts/verify_training_run.py` | Runs, hashes, evaluación y artefacto servido |
+| Serving | `api/app/services/mlflow_service.py` | Recarga por réplica y predicción; identidad completa pendiente |
+| Recuperación | `scripts/rds_backup.py`, §8.2 | Snapshot, baseline, restore verificado y RTO/RPO |
+
+Las referencias reemplazan bloques duplicados. Esta edición corrige únicamente la guía:
+las discrepancias del código quedan identificadas y no deben darse por remediadas por este texto.
+
+</details>
+
+
+## Anexo — Código retirado del proyecto, conservado en la guía
+
+<details>
+<summary>Referencia histórica: archivos retirados; no es un recorrido ejecutable</summary>
+
+El 2026-09-05 se retiró la implementación de producción creada fuera del alcance documental.
+Los siguientes bloques preservan su contenido completo; no requieren archivos presentes en el
+repositorio. Son material de revisión para integrar en las secciones incrementales anteriores.
+**REFERENCIA — no ejecutar ni copiar como un segundo recorrido:** estos archivos aún contienen
+los defectos identificados en el anexo de revisión. Su conservación no cierra esos hallazgos.
+Los estados, cachés y binarios de Terraform no forman parte del contenido documental.
+
+### Archivo conservado: `.github/workflows/deploy.yml`
+
+````yaml
+name: Validate and release
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy:
+        type: boolean
+        default: false
+        description: Build, plan and request approval to deploy
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '3.13'}
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+      - uses: arduino/setup-task@b91d5d2c96a56797b48ac1e0e89220bf64044611
+        with: {version: '3.39.2', repo-token: '${{ secrets.GITHUB_TOKEN }}'}
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        with: {terraform_version: '1.10.5'}
+      - run: uv sync --frozen
+      - run: uv run --frozen task check
+      - run: uv run --frozen python -m scripts.check_guide_contracts
+      - run: uv run --frozen task -t Taskfile.aws.yml infra:validate-offline
+  build-and-push:
+    needs: [test]
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions: {contents: read, id-token: write}
+    env:
+      PROJECT: ${{ vars.PROJECT }}
+      AWS_DEFAULT_REGION: ${{ vars.AWS_REGION }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567
+        with: {version: 'v0.58.2'}
+      - uses: aws-actions/configure-aws-credentials@ff717079ee2060e4bcee96c4779b553acc87447c
+        with:
+          role-to-assume: ${{ vars.AWS_GHA_BUILD_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - run: uv run --frozen python -m scripts.build_release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: {name: release, path: release/, retention-days: 7, if-no-files-found: error}
+  plan:
+    needs: [test, build-and-push]
+    runs-on: ubuntu-latest
+    environment: production-plan
+    permissions: {contents: read, id-token: write}
+    env:
+      PROJECT: ${{ vars.PROJECT }}
+      REGION: ${{ vars.AWS_REGION }}
+      PLAN_FERNET_KEY: ${{ secrets.PLAN_FERNET_KEY }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+      - uses: arduino/setup-task@b91d5d2c96a56797b48ac1e0e89220bf64044611
+        with: {version: '3.39.2', repo-token: '${{ secrets.GITHUB_TOKEN }}'}
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        with: {terraform_version: '1.10.5'}
+      - uses: aws-actions/configure-aws-credentials@ff717079ee2060e4bcee96c4779b553acc87447c
+        with:
+          role-to-assume: ${{ vars.AWS_GHA_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with: {name: release, path: release/}
+      - name: Environment configuration (never printed)
+        env: {TFVARS_JSON: '${{ secrets.TFVARS_JSON }}'}
+        run: |
+          test -n "$TFVARS_JSON"
+          printf '%s' "$TFVARS_JSON" > infra/envs/prod/environment.auto.tfvars.json
+      - run: uv run --frozen task -t Taskfile.aws.yml infra:plan-release
+      - run: uv run --frozen python -m scripts.sealed_plan seal infra/envs/prod/release.tfplan release.tfplan.sealed
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: {name: sealed-plan, path: release.tfplan.sealed, retention-days: 1, if-no-files-found: error}
+  infra-apply:
+    needs: [test, build-and-push, plan]
+    if: needs.test.result == 'success' && needs.build-and-push.result == 'success' && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions: {contents: read, id-token: write}
+    env:
+      PROJECT: ${{ vars.PROJECT }}
+      REGION: ${{ vars.AWS_REGION }}
+      PLAN_FERNET_KEY: ${{ secrets.PLAN_FERNET_KEY }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+      - uses: arduino/setup-task@b91d5d2c96a56797b48ac1e0e89220bf64044611
+        with: {version: '3.39.2', repo-token: '${{ secrets.GITHUB_TOKEN }}'}
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        with: {terraform_version: '1.10.5'}
+      - uses: aws-actions/configure-aws-credentials@ff717079ee2060e4bcee96c4779b553acc87447c
+        with:
+          role-to-assume: ${{ vars.AWS_GHA_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with: {name: sealed-plan}
+      - run: uv run --frozen task -t Taskfile.aws.yml infra:init
+      - run: uv run --frozen python -m scripts.sealed_plan open release.tfplan.sealed infra/envs/prod/release.tfplan
+      - run: uv run --frozen task -t Taskfile.aws.yml infra:apply-release
+````
+
+### Archivo conservado: `.github/workflows/destroy.yml`
+
+````yaml
+name: Controlled pause
+on:
+  workflow_dispatch: {}
+permissions: {contents: read}
+jobs:
+  pause:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions: {contents: read, id-token: write}
+    env: {PROJECT: '${{ vars.PROJECT }}'}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+      - uses: aws-actions/configure-aws-credentials@ff717079ee2060e4bcee96c4779b553acc87447c
+        with:
+          role-to-assume: ${{ vars.AWS_GHA_TRAIN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - run: uv run --frozen python -m scripts.invoke_scheduler stop
+````
+
+### Archivo conservado: `.github/workflows/training.yml`
+
+````yaml
+name: Training
+on:
+  workflow_dispatch:
+    inputs:
+      varieties: {type: string, default: POP, required: true}
+      tuning: {type: choice, options: [smoke, dev, prod, prod_xl], default: smoke}
+permissions: {contents: read}
+concurrency:
+  group: training-production
+  cancel-in-progress: false
+jobs:
+  train:
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    runs-on: ubuntu-latest
+    permissions: {contents: read, id-token: write}
+    env:
+      PROJECT: ${{ vars.PROJECT }}
+      VARIETIES: ${{ inputs.varieties }}
+      TUNING: ${{ inputs.tuning }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+      - uses: aws-actions/configure-aws-credentials@ff717079ee2060e4bcee96c4779b553acc87447c
+        with:
+          role-to-assume: ${{ vars.AWS_GHA_TRAIN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - run: uv run --frozen python -m scripts.invoke_scheduler start
+      - run: uv run --frozen python -m scripts.submit_batch --varieties "$VARIETIES" --tuning "$TUNING"
+      # No unconditional stop: an uncertain submit or active job must first be reconciled.
+````
+
+### Archivo conservado: `Taskfile.aws.yml`
+
+````yaml
+version: '3'
+dotenv: ['.env']
+vars:
+  PROJECT: '{{.PROJECT | default "ml-training"}}'
+  REGION: '{{.REGION | default "us-east-1"}}'
+  TF_DIR: infra/envs/prod
+  RDS_ID: '{{.PROJECT}}-mlflow'
+env:
+  PROJECT: "{{.PROJECT}}"
+  AWS_DEFAULT_REGION: "{{.REGION}}"
+includes:
+  infra:
+    taskfile: tasks/infra.yml
+  ecr:
+    taskfile: tasks/ecr.yml
+  batch:
+    taskfile: tasks/batch.yml
+  ops:
+    taskfile: tasks/ops.yml
+tasks:
+  prod:help:
+    cmds: ['task -t Taskfile.aws.yml --list']
+  deploy:
+    desc: 'Preparar plan completo de release; revisar antes de release:apply'
+    cmds: [{task: infra:plan-release}]
+  release:check:
+    cmds: ['task -t Taskfile.yml check', {task: infra:validate-offline}, {task: infra:plan-release}]
+  release:apply:
+    cmds: [{task: infra:apply-release}]
+  wake:
+    cmds: [{task: ops:up}]
+  sleep:
+    cmds: [{task: ops:down}]
+  teardown:
+    desc: 'Pausa segura con drain: conserva red, RDS, logs y storage'
+    cmds: [{task: ops:down}]
+  rebuild:
+    desc: 'Reanudar servicios conservados; recuperación desde snapshot se planifica aparte'
+    cmds: [{task: ops:up}]
+  destroy:
+    desc: 'Preparar plan destructivo tras drain y backup; no aplica borrados'
+    cmds: [{task: ops:down}, {task: ops:backup-now}, {task: infra:destroy-plan}]
+````
+
+### Archivo conservado: `infra/envs/prod/.terraform.lock.hcl`
+
+````hcl
+# This file is maintained automatically by "terraform init".
+# Manual edits may be lost in future updates.
+
+provider "registry.terraform.io/hashicorp/archive" {
+  version     = "2.8.0"
+  constraints = "~> 2.4"
+  hashes = [
+    "h1:jdmKm+xl6ZcQrijxapnZ94RVuz/G4vk7hsIa1N0VT5Q=",
+    "zh:0d14713fdc259fb377d0b899ad3c650a34194bd52194c863303ef22a65a580e2",
+    "zh:369b56040c7a8085d04e7e8ffac1e2b321a3170e502f788819bc34b868ec016f",
+    "zh:4d1a3b983ed6af5a52bfe12794674ae55cbadfa6021b37106ade68b433ad216a",
+    "zh:5c547549e26e083573c78a966ca68ce6d7df6bb8f3948f66a575f07da46b74ea",
+    "zh:6de093e62a975eb19a5e3017ce38e6e3cb639c17b79648d2000e0a8348f0e997",
+    "zh:7267936c2cdbc448efeb594d73e6b56a53d6a7ae14fe88cdd2a4133adc3302f0",
+    "zh:7482f023050ed426b4b45116e1761643bc33b1fd4ce4a6fab207ae2571f35940",
+    "zh:76bbd93b234e5a2927d98b511d86565700f549b570871a194c35f944b96cefb7",
+    "zh:78d5eefdd9e494defcb3c68d282b8f96630502cac21d1ea161f53cfe9bb483b3",
+    "zh:c6afc4bc1f002bac9c173007dd4da05fde788cd14c2916089f958c33fedb0dfa",
+    "zh:d3ba40bd806a3a08e9237dece679193c99afb2085de6b45d7f5d1f673cfcd368",
+    "zh:e1ad7ded53ecd6f0e5b473a3b44eae2b2e885653a56050ab583d387332be02e4",
+    "zh:e93e78575ce82be6084cc153c24ba8f385dc8d6880888ee66e918460c870953d",
+  ]
+}
+
+provider "registry.terraform.io/hashicorp/aws" {
+  version     = "6.63.0"
+  constraints = "~> 6.0"
+  hashes = [
+    "h1:9cre7jh1lSs/9igpgAcENMUAUlYW3HCtkav3up4oit0=",
+    "zh:005d56736afd17d963998c405cee6f434dbc23a415109f9435ff1542879ae611",
+    "zh:026ef126321a86ad7080b5d858e2527f96f5289678cbcd8856296e229c43339d",
+    "zh:06e0b58b2d1eddb5137fc86bee7ad2d07953c0bc3f57cccfc5ae0d2456068a3a",
+    "zh:07221735d61ababed84734e5ffcfc5bd59d01f29f029166ba5f2175895dceed1",
+    "zh:1a72db00583112bdb8c19b213a78a3f5de754fffc08f07e061f4e326289fab7d",
+    "zh:32968e74a53b03e97a084dc7050c22ef661fb5b3ea8a44f5a63e47bc45ad0e7c",
+    "zh:4b357dfe4b820e3e4acd2881cff8288b2186491e63416751f0d12692ba478ceb",
+    "zh:81e30884d7de686265e7d87bb92527e802878c65a378470ede2a1e9f4e40ccc9",
+    "zh:82e137297f6a5a08b9ce2138f7aabea245ad99495d9d9eff502f752d6ca90dbd",
+    "zh:8eb83b67099f0ea9df238a979dff933ff50ce06a2e3ff05a48556a10f10dd204",
+    "zh:9b12af85486a96aedd8d7984b0ff811a4b42e3d88dad1a3fb4c0b580d04fa425",
+    "zh:d0ba30886cbe41850fee689f51ef9088578f323cfd21817bb409951d43c465eb",
+    "zh:dd48e7089784454bc03d713e9057f5ca0ea1613bd402125054a51894957b7925",
+    "zh:f250fa81e54cf60fcb0e9c0fc4ac043f1ecc2ac24967f628b3609364fcab3d04",
+    "zh:f38fc09fc25a8d2cf89a4d4cd6a5ef7cb1aad72798dbdcad58b8876b6a551a54",
+    "zh:f7c7380fdf126e1901f2084588dbfd724c76cb131ccfa795a541219111103c06",
+  ]
+}
+
+provider "registry.terraform.io/hashicorp/random" {
+  version     = "3.9.0"
+  constraints = "~> 3.6"
+  hashes = [
+    "h1:UlBuNVuCGJ39tTv2c5gz2NRZnQbXfbIWbTzWcth5o74=",
+    "zh:161ad0bd9a75768c82f53fb6e7172a9d8be2d4889b012645a34795031aaf1bf1",
+    "zh:19dc9a5b17729725ccfc4f45b0500af0ee5bc6b6b160c7adb8f2bf617d2c80ea",
+    "zh:269eda8fe42daa7974d5a34d166c3ba9defe80cde86c01e4dadcfdf2e1f05e5f",
+    "zh:373f7c65566f8f2cc7f45d698654feb9d988996957e1266a69ca00c52d6d16d0",
+    "zh:5599d16804c41c83009ec621b6d6b6f74e102f5827678a4750f8809055546b61",
+    "zh:583be0440469a22bff70dcfa56593b01566860b29607437264adb51060cf46fc",
+    "zh:5f211d8ec3f2e1f414870d9584bfe26e6995560ef81c748f8447a48164767398",
+    "zh:78d5eefdd9e494defcb3c68d282b8f96630502cac21d1ea161f53cfe9bb483b3",
+    "zh:7b547fd16216761ef86efc3ed516ac5ac0c5c42b7c7eb24a08cef2d93f69ed5e",
+    "zh:7e7c0679daf2a382151d05068c8c3f0dae6b7b7dccf818827b73dd08638df2ef",
+    "zh:8089dec888a8038b9b4fb23b3df7e1057293dbc5b60b42cc47ff690d69d4b61b",
+    "zh:c51f15a031edfd6f23ce8ced3446ca7f8d8d647e2499890d7d5d10d5016d7257",
+    "zh:c94784f005708890dc6895afd53636ec00ec1e430b15d41e5aebfb1d4b39bd04",
+  ]
+}
+````
+
+### Archivo conservado: `infra/envs/prod/backend.tf`
+
+````hcl
+terraform {
+  backend "s3" {
+    encrypt = true
+  }
+}
+````
+
+### Archivo conservado: `infra/envs/prod/main.tf`
+
+````hcl
+data "aws_iam_openid_connect_provider" "github" {
+  count = (var.enable_cicd || var.enable_consumer_iam) ? 1 : 0
+  url   = "https://token.actions.githubusercontent.com"
+}
+
+module "network" {
+  source         = "../../modules/network"
+  project        = var.project
+  vpc_cidr       = var.vpc_cidr
+  enable_nat     = var.enable_nat
+  operator_cidrs = var.operator_cidrs
+}
+
+module "storage" {
+  source  = "../../modules/storage"
+  project = var.project
+}
+
+module "mlflow" {
+  public_access               = var.public_access
+  operator_cidrs              = var.operator_cidrs
+  certificate_arn             = var.certificate_arn
+  public_hostname             = var.public_hostname
+  cognito                     = var.cognito
+  mlflow_app_secret_arn       = aws_secretsmanager_secret.app["mlflow"].arn
+  database_bootstrap_complete = var.database_bootstrap_complete
+  source                      = "../../modules/mlflow"
+
+  project              = var.project
+  vpc_id               = module.network.vpc_id
+  public_subnet_ids    = module.network.public_subnet_ids
+  private_subnet_ids   = module.network.private_subnet_ids
+  sg_alb_id            = module.network.sg_alb_id
+  sg_mlflow_id         = module.network.sg_mlflow_id
+  sg_rds_id            = module.network.sg_rds_id
+  rds_instance_class   = var.rds_instance_class
+  mlflow_image         = lookup(var.release_images, "mlflow", "${module.storage.ecr_mlflow_url}:${var.mlflow_image_tag}")
+  artifacts_bucket     = module.storage.artifacts_bucket
+  artifacts_bucket_arn = module.storage.artifacts_bucket_arn
+  log_retention_days   = var.log_retention_days
+
+  # Credencial: nace en infra/envs/prod/rds_secret.tf (raiz), NO en el modulo.
+  rds_password            = random_password.rds.result
+  rds_password_secret_arn = aws_secretsmanager_secret.rds.arn
+
+  # Ciclo de vida: los tres defaults son protectivos; teardown/destroy los
+  # sobreescriben por -var (#8.5). Sin cablearlos, esos -var son no-op.
+  rds_snapshot_identifier       = var.rds_snapshot_identifier
+  rds_deletion_protection       = var.rds_deletion_protection
+  rds_skip_final_snapshot       = var.rds_skip_final_snapshot
+  rds_final_snapshot_identifier = var.rds_final_snapshot_identifier
+}
+
+module "batch" {
+  source = "../../modules/batch"
+
+  project              = var.project
+  private_subnet_ids   = module.network.private_subnet_ids
+  sg_batch_id          = module.network.sg_batch_id
+  ecr_trainer_url      = module.storage.ecr_trainer_url
+  trainer_image_tag    = var.trainer_image_tag
+  trainer_image        = lookup(var.release_images, "trainer", "${module.storage.ecr_trainer_url}:${var.trainer_image_tag}")
+  spot_max_vcpus       = var.spot_max_vcpus
+  ondemand_max_vcpus   = var.ondemand_max_vcpus
+  instance_type        = var.batch_instance_type
+  tracking_uri         = module.mlflow.internal_tracking_uri
+  artifacts_bucket     = module.storage.artifacts_bucket
+  artifacts_bucket_arn = module.storage.artifacts_bucket_arn
+  data_bucket_arn      = module.storage.data_bucket_arn
+  log_retention_days   = var.log_retention_days
+}
+
+module "monitoring" {
+  source = "../../modules/monitoring"
+
+  project              = var.project
+  alert_email          = var.alert_email
+  batch_job_queue_name = module.batch.job_queue_spot
+  alb_arn_suffix       = module.mlflow.alb_arn_suffix
+  varieties            = var.varieties_allowed
+  mape_alarm_threshold = var.mape_alarm_threshold
+}
+
+module "lambdas" {
+  admission_table_name = module.storage.admission_table_name
+  admission_table_arn  = module.storage.admission_table_arn
+  source               = "../../modules/lambdas"
+
+  project                 = var.project
+  job_queue_spot_arn      = module.batch.job_queue_spot_arn
+  job_queue_ondemand_arn  = module.batch.job_queue_ondemand_arn
+  job_queue_spot_name     = module.batch.job_queue_spot
+  job_queue_ondemand_name = module.batch.job_queue_ondemand
+  job_definition_name     = module.batch.job_definition_name
+  data_bucket             = module.storage.data_bucket
+  varieties_allowed       = var.varieties_allowed
+  sns_topic_arn           = module.monitoring.sns_topic_arn
+  batch_log_group_name    = module.batch.log_group_name
+  log_retention_days      = var.log_retention_days
+  lambdas_src_dir         = "${path.module}/../../lambdas"
+}
+
+module "scheduler" {
+  database_bootstrap_complete = var.database_bootstrap_complete
+  admission_table_name        = module.storage.admission_table_name
+  admission_table_arn         = module.storage.admission_table_arn
+  source                      = "../../modules/scheduler"
+
+  project                 = var.project
+  ecs_cluster_name        = module.mlflow.cluster_name
+  ecs_service_name_mlflow = module.mlflow.service_name
+  ecs_service_name_api    = module.api.service_name
+  ecs_service_name_ui     = module.ui.service_name
+  rds_instance_id         = module.mlflow.rds_instance_id
+  job_queue_spot_name     = module.batch.job_queue_spot
+  job_queue_ondemand_name = module.batch.job_queue_ondemand
+  work_start_hour_local   = var.work_start_hour_local
+  work_end_hour_local     = var.work_end_hour_local
+  workdays_cron           = var.workdays_cron
+  log_retention_days      = var.log_retention_days
+  lambdas_src_dir         = "${path.module}/../../lambdas"
+}
+
+module "cicd" {
+  apply_policy_json = var.cicd_apply_policy_json
+  plan_policy_json  = var.cicd_plan_policy_json
+  source            = "../../modules/cicd"
+  count             = var.enable_cicd ? 1 : 0
+
+  project           = var.project
+  github_org        = var.github_org
+  github_repo       = var.github_repo
+  oidc_provider_arn = data.aws_iam_openid_connect_provider.github[0].arn
+}
+
+module "consumer_iam" {
+  source = "../../modules/consumer-iam"
+  count  = var.enable_consumer_iam ? 1 : 0
+
+  project              = var.project
+  artifacts_bucket_arn = module.storage.artifacts_bucket_arn
+  consumer_oidc_arn    = data.aws_iam_openid_connect_provider.github[0].arn
+  consumer_org         = var.consumer_org
+  consumer_repo        = var.consumer_repo
+}
+
+module "api" {
+  certificate_arn             = var.certificate_arn
+  cognito                     = var.cognito
+  database_bootstrap_complete = var.database_bootstrap_complete
+  source                      = "../../modules/api"
+
+  project                        = var.project
+  vpc_id                         = module.network.vpc_id
+  private_subnet_ids             = module.network.private_subnet_ids
+  sg_api_id                      = module.network.sg_api_id
+  ecs_cluster_id                 = module.mlflow.cluster_id
+  alb_listener_arn               = module.mlflow.alb_listener_arn
+  service_discovery_namespace_id = module.mlflow.service_discovery_namespace_id
+  api_image                      = lookup(var.release_images, "api", "${module.storage.ecr_api_url}:${var.api_image_tag}")
+  mlflow_tracking_uri            = "http://mlflow.${var.project}.local:5000"
+  model_registry_prefix          = var.model_registry_prefix
+  mlflow_preload_models          = var.api_preload_models
+  rds_address                    = module.mlflow.rds_address
+  # Del recurso de la RAIZ, no de un output de module.mlflow: ese output se
+  # removio cuando el secret se movio a rds_secret.tf (#3.5.2.a, ADR-009).
+  rds_password_secret_arn = aws_secretsmanager_secret.app["forecast"].arn
+  artifacts_bucket        = module.storage.artifacts_bucket
+  artifacts_bucket_arn    = module.storage.artifacts_bucket_arn
+  cors_origins            = module.mlflow.tracking_uri
+  cpu                     = var.api_cpu
+  memory                  = var.api_memory
+  log_retention_days      = var.log_retention_days
+}
+
+module "ui" {
+  certificate_arn             = var.certificate_arn
+  cognito                     = var.cognito
+  database_bootstrap_complete = var.database_bootstrap_complete
+  source                      = "../../modules/ui"
+
+  project            = var.project
+  vpc_id             = module.network.vpc_id
+  private_subnet_ids = module.network.private_subnet_ids
+  sg_ui_id           = module.network.sg_ui_id
+  ecs_cluster_id     = module.mlflow.cluster_id
+  alb_listener_arn   = module.mlflow.alb_listener_arn
+  ui_image           = lookup(var.release_images, "ui", "${module.storage.ecr_ui_url}:${var.ui_image_tag}")
+  api_internal_url   = module.api.internal_url
+  cpu                = var.ui_cpu
+  memory             = var.ui_memory
+  log_retention_days = var.log_retention_days
+}
+
+resource "terraform_data" "release_contract" {
+  lifecycle {
+    precondition {
+      condition     = !var.enable_cicd || (var.cicd_apply_policy_json != null && var.cicd_plan_policy_json != null)
+      error_message = "CI requiere políticas plan/apply explícitas y revisadas; no se otorga acceso administrador."
+    }
+    precondition {
+      condition     = !var.public_access || alltrue([for key in ["trainer", "mlflow", "api", "ui"] : contains(keys(var.release_images), key)])
+      error_message = "Exposición pública requiere las cuatro imágenes por digest."
+    }
+  }
+}
+````
+
+### Archivo conservado: `infra/envs/prod/outputs.tf`
+
+````hcl
+output "alb_dns" {
+  description = "DNS publico del ALB (MLflow + API + UI)."
+  value       = module.mlflow.alb_dns
+}
+
+output "tracking_uri" {
+  description = "URL completa para MLFLOW_TRACKING_URI."
+  value       = module.mlflow.tracking_uri
+}
+
+output "ecr_trainer_url" {
+  description = "URL del repo ECR del trainer (para docker push)."
+  value       = module.storage.ecr_trainer_url
+}
+
+output "ecr_mlflow_url" {
+  description = "URL del repo ECR del MLflow custom."
+  value       = module.storage.ecr_mlflow_url
+}
+
+output "ecr_api_url" {
+  description = "URL del repo ECR de la API (FastAPI)."
+  value       = module.storage.ecr_api_url
+}
+
+output "ecr_ui_url" {
+  description = "URL del repo ECR de la UI (React + nginx)."
+  value       = module.storage.ecr_ui_url
+}
+
+output "ui_url" {
+  description = "URL publica de la UI (React) detras del ALB."
+  value       = "${module.mlflow.tracking_uri}${module.ui.app_path}"
+}
+
+output "api_docs_url" {
+  description = "URL publica del Swagger de la API."
+  value       = "${module.mlflow.tracking_uri}/docs"
+}
+
+output "data_bucket" {
+  value = module.storage.data_bucket
+}
+
+output "artifacts_bucket" {
+  value = module.storage.artifacts_bucket
+}
+
+output "job_queue_spot" {
+  value = module.batch.job_queue_spot
+}
+
+output "job_queue_ondemand" {
+  value = module.batch.job_queue_ondemand
+}
+
+output "job_definition_name" {
+  value = module.batch.job_definition_name
+}
+
+output "dispatcher_function_name" {
+  value = module.lambdas.dispatcher_function_name
+}
+
+output "sns_topic_arn" {
+  value = module.monitoring.sns_topic_arn
+}
+
+output "gha_deploy_role_arn" {
+  description = "Role que asume GitHub Actions para `terraform apply`. null si enable_cicd=false."
+  value       = var.enable_cicd ? module.cicd[0].gha_deploy_role_arn : null
+}
+
+output "gha_train_role_arn" {
+  description = "Role que asume GitHub Actions para invocar Lambda dispatcher. null si enable_cicd=false."
+  value       = var.enable_cicd ? module.cicd[0].gha_train_role_arn : null
+}
+
+output "consumer_role_arn" {
+  description = "Role que asume el repo consumer (ml_serving) via OIDC para descargar artifacts."
+  value       = var.enable_consumer_iam ? module.consumer_iam[0].consumer_role_arn : null
+}
+
+output "gha_build_role_arn" {
+  value = var.enable_cicd ? module.cicd[0].build_role_arn : null
+}
+output "gha_plan_role_arn" {
+  value = var.enable_cicd ? module.cicd[0].plan_role_arn : null
+}
+output "mlflow_app_secret_arn" {
+  value = aws_secretsmanager_secret.app["mlflow"].arn
+}
+output "forecast_app_secret_arn" {
+  value = aws_secretsmanager_secret.app["forecast"].arn
+}
+output "promotion_lock_table" {
+  value = module.storage.promotion_table_name
+}
+````
+
+### Archivo conservado: `infra/envs/prod/rds_secret.tf`
+
+````hcl
+# infra/envs/prod/rds_secret.tf
+# Vive en la RAIZ para SOBREVIVIR a `task ops:teardown`, que destruye
+# module.mlflow (el RDS incluido). Si la password se destruyera con el modulo,
+# el rebuild generaria una nueva y no coincidiria con la del snapshot
+# restaurado -> el rebuild fallaria hasta rotar la credencial. Ver #8.5.
+resource "random_password" "rds" {
+  length  = 32
+  special = false # algunos chars rompen connection strings -> evitar
+}
+
+resource "aws_secretsmanager_secret" "rds" {
+  name = "${var.project}-rds-password"
+}
+
+resource "aws_secretsmanager_secret_version" "rds" {
+  secret_id     = aws_secretsmanager_secret.rds.id
+  secret_string = random_password.rds.result
+}
+
+resource "random_password" "app" {
+  for_each = toset(["mlflow", "forecast"])
+  length   = 32
+  special  = false
+}
+resource "aws_secretsmanager_secret" "app" {
+  for_each = toset(["mlflow", "forecast"])
+  name     = "${var.project}-${each.key}-app-password"
+}
+resource "aws_secretsmanager_secret_version" "app" {
+  for_each      = toset(["mlflow", "forecast"])
+  secret_id     = aws_secretsmanager_secret.app[each.key].id
+  secret_string = random_password.app[each.key].result
+}
+````
+
+### Archivo conservado: `infra/envs/prod/terraform.tfvars.example`
+
+````text
+# Copiar a environment.auto.tfvars.json o terraform.tfvars; configurar valores propios.
+alert_email = "operations@example.com"
+public_access = false
+operator_cidrs = []
+database_bootstrap_complete = false
+enable_cicd = false
+enable_consumer_iam = false
+# Las imágenes del release se generan en release/release.auto.tfvars.json.
+# Para acceso público: certificate_arn, public_hostname, cognito y CIDRs explícitos.
+# Para CI: github_org, github_repo, plan_policy_json y apply_policy_json propios.
+````
+
+### Archivo conservado: `infra/envs/prod/tests/profiles.tftest.hcl`
+
+````hcl
+mock_provider "aws" {
+  mock_data "aws_caller_identity" {
+    defaults = { account_id = "123456789012", arn = "arn:aws:iam::123456789012:root" }
+  }
+  mock_data "aws_availability_zones" {
+    defaults = { names = ["us-east-1a", "us-east-1b"] }
+  }
+  mock_data "aws_region" {
+    defaults = { region = "us-east-1", name = "us-east-1", id = "us-east-1" }
+  }
+  mock_data "aws_iam_openid_connect_provider" {
+    defaults = { arn = "arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com" }
+  }
+  mock_resource "aws_iam_role" {
+    defaults = { arn = "arn:aws:iam::123456789012:role/mock" }
+  }
+  mock_resource "aws_iam_instance_profile" {
+    defaults = { arn = "arn:aws:iam::123456789012:instance-profile/mock" }
+  }
+  mock_resource "aws_sns_topic" {
+    defaults = { arn = "arn:aws:sns:us-east-1:123456789012:mock" }
+  }
+  mock_resource "aws_lb" {
+    defaults = { arn = "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/mock/1234567890123456" }
+  }
+}
+variables {
+  alert_email            = "test@example.com"
+  github_org             = "example"
+  github_repo            = "training"
+  consumer_org           = "example"
+  consumer_repo          = "consumer"
+  cicd_apply_policy_json = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Deny\",\"Action\":\"*\",\"Resource\":\"*\"}]}"
+  cicd_plan_policy_json  = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Deny\",\"Action\":\"*\",\"Resource\":\"*\"}]}"
+}
+run "private_default" {
+  command = plan
+  assert {
+    condition     = var.public_access == false && length(var.operator_cidrs) == 0 && var.database_bootstrap_complete == false
+    error_message = "Default must remain closed and services await DB bootstrap."
+  }
+}
+run "ci_only" {
+  command = plan
+  variables { enable_cicd = true }
+}
+run "consumer_only" {
+  command = plan
+  variables { enable_consumer_iam = true }
+}
+run "ci_and_consumer" {
+  command = plan
+  variables {
+    enable_cicd         = true
+    enable_consumer_iam = true
+  }
+}
+````
+
+### Archivo conservado: `infra/envs/prod/variables.tf`
+
+````hcl
+variable "project" {
+  description = "Slug del proyecto (prefijo de todos los recursos)."
+  type        = string
+  default     = "ml-training"
+}
+
+variable "region" {
+  description = "Region AWS para todo el deployment."
+  type        = string
+  default     = "us-east-1"
+}
+
+variable "vpc_cidr" {
+  description = "CIDR de la VPC. /16 da espacio para 65k IPs."
+  type        = string
+  default     = "10.20.0.0/16"
+}
+
+variable "alert_email" {
+  description = "Email que recibe notificaciones SNS (job FAILED, MAPE high)."
+  type        = string
+}
+
+variable "enable_cicd" {
+  description = "Activa CI/CD (OIDC + module.cicd). Default false: el stand-up completo corre sin bootstrap-oidc.sh ni github_org/repo. Poner true tras #2.5 + re-apply."
+  type        = bool
+  default     = false
+}
+
+variable "github_org" {
+  description = "Organizacion / usuario GitHub que aloja el repo (para OIDC trust). Solo requerido con enable_cicd=true."
+  type        = string
+  default     = ""
+}
+
+variable "github_repo" {
+  description = "Nombre del repo (sin la org). Para trust policy OIDC. Solo requerido con enable_cicd=true."
+  type        = string
+  default     = ""
+}
+
+variable "enable_nat" {
+  description = "Gate del NAT gateway + EIP + ruta privada default (modulo network). Default true. `task teardown` lo pone en false para LIBERAR el NAT (~$33/mes idle) preservando VPC/subnets/SGs; rebuild/deploy lo recrean."
+  type        = bool
+  default     = true
+}
+
+variable "rds_deletion_protection" {
+  description = "deletion_protection del RDS MLflow. Default true (protectivo). teardown/destroy lo levantan via AWS CLI antes del destroy."
+  type        = bool
+  default     = true
+}
+
+variable "rds_skip_final_snapshot" {
+  description = "skip_final_snapshot del RDS MLflow. Default false (protectivo: un destroy a mano igual deja copia). teardown/destroy lo pasan en TRUE porque ya tomaron un backup verificado ANTES del destroy (ensure_backup, #8.5) y el final_snapshot seria un duplicado de ~8 min."
+  type        = bool
+  default     = false
+}
+
+variable "rds_final_snapshot_identifier" {
+  description = "Identificador del snapshot final del RDS (solo si rds_skip_final_snapshot=false). Red de seguridad para destroys manuales; las tareas del repo no lo usan (respaldan antes). Vacio = <project>-mlflow-final."
+  type        = string
+  default     = ""
+}
+
+variable "rds_snapshot_identifier" {
+  description = "Backup desde el que RESTAURAR el RDS al crearlo. Vacio (default) = instancia nueva y vacia. Lo inyectan `task deploy` y `task ops:rebuild` via resolve_restore_snapshot(); ver tasks/lib/snapshot.sh y #8.5."
+  type        = string
+  default     = ""
+}
+
+variable "varieties_allowed" {
+  description = "Allow-list defensivo para el Lambda dispatcher (rechaza submits con variety no listada). NO define las variedades del modelo: la verdad esta en las hojas del Excel (data/BD_HISTORICO_ACUMULADO.xlsx) y se descubre dinamicamente con src/step_01_load/data_loader.py::list_varieties(). Esta lista solo previene typos en `aws lambda invoke`."
+  type        = list(string)
+  default     = ["POP", "JUPITER", "VENTURA", "SEKOYA", "ALLISON", "STELLA"]
+}
+
+variable "spot_max_vcpus" {
+  description = "Maximo de vCPUs simultaneas en la queue Spot."
+  type        = number
+  default     = 16
+}
+
+variable "ondemand_max_vcpus" {
+  description = "Maximo de vCPUs simultaneas en la queue On-Demand (solo prod_xl)."
+  type        = number
+  default     = 16
+}
+
+variable "batch_instance_type" {
+  description = "Tipo de instancia EC2 que arranca Batch."
+  type        = string
+  default     = "c6i.2xlarge"
+}
+
+variable "rds_instance_class" {
+  description = "Clase RDS. Hostea DOS bases: MLflow backend + `forecasts` de la API (Capa 4.5). db.t4g.small da holgura de RAM/conexiones para el stack completo; db.t4g.micro alcanza a muy bajo trafico."
+  type        = string
+  default     = "db.t4g.small"
+}
+
+variable "mlflow_image_tag" {
+  description = "Tag de la imagen MLflow en ECR (build manual una vez)."
+  type        = string
+  default     = "v3.12.0"
+}
+
+variable "trainer_image_tag" {
+  description = "Tag de la imagen del trainer. CI/CD lo sobreescribe por commit SHA."
+  type        = string
+  default     = "latest"
+}
+
+variable "mape_alarm_threshold" {
+  description = "Umbral de MAPE (%) para disparar alarma CloudWatch."
+  type        = number
+  default     = 25
+}
+
+variable "log_retention_days" {
+  description = "Dias que CloudWatch retiene logs."
+  type        = number
+  default     = 14
+}
+
+variable "work_start_hour_local" {
+  description = "Hora local de arranque del scheduler (PET, UTC-5)."
+  type        = number
+  default     = 8
+}
+
+variable "work_end_hour_local" {
+  description = "Hora local de apagado del scheduler."
+  type        = number
+  default     = 16
+}
+
+variable "workdays_cron" {
+  description = "Dias con ventana encendida (ciclo miercoles+jueves)."
+  type        = string
+  default     = "WED,THU"
+}
+
+variable "enable_consumer_iam" {
+  description = "Activa el consumidor externo legacy; API/UI de este repo no lo necesitan."
+  type        = bool
+  default     = false
+}
+
+variable "consumer_org" {
+  description = "OPCIONAL/LEGACY (Patch 13.5): org de GitHub de un repo serving EXTERNO que asume el rol cross-repo via OIDC. La API+UI in-repo (Capa 4.5) NO usan esto."
+  type        = string
+  default     = ""
+}
+
+variable "consumer_repo" {
+  description = "Nombre del repo consumer (ej. ml_serving). Junto con consumer_org arma el subject del trust policy."
+  type        = string
+  default     = ""
+  validation {
+    condition     = !var.enable_consumer_iam || (trimspace(var.consumer_org) != "" && trimspace(var.consumer_repo) != "")
+    error_message = "El consumidor externo requiere consumer_org y consumer_repo."
+  }
+}
+
+variable "api_image_tag" {
+  description = "Tag de la imagen de la API en ECR. CI/CD lo sobreescribe por commit SHA."
+  type        = string
+  default     = "latest"
+}
+
+variable "ui_image_tag" {
+  description = "Tag de la imagen de la UI en ECR. CI/CD lo sobreescribe por commit SHA."
+  type        = string
+  default     = "latest"
+}
+
+variable "model_registry_prefix" {
+  description = "Prefijo del registered model en MLflow. Debe coincidir con MODEL_REGISTRY_PREFIX del trainer (src/config.py)."
+  type        = string
+  default     = "rnd-forest-"
+}
+
+variable "api_preload_models" {
+  description = "Precargar TODOS los modelos al boot de la API. false = lazy (recomendado en prod: arranque rapido y menos RAM)."
+  type        = bool
+  default     = false
+}
+
+variable "api_cpu" {
+  type    = number
+  default = 1024
+}
+variable "api_memory" {
+  type    = number
+  default = 2048
+}
+variable "ui_cpu" {
+  type    = number
+  default = 512
+}
+variable "ui_memory" {
+  type    = number
+  default = 1024
+}
+
+variable "public_access" {
+  type    = bool
+  default = false
+}
+variable "operator_cidrs" {
+  type    = list(string)
+  default = []
+  validation {
+    condition     = alltrue([for cidr in var.operator_cidrs : can(cidrnetmask(cidr)) && cidr != "0.0.0.0/0"])
+    error_message = "Usar CIDR IPv4 de operadores, nunca 0.0.0.0/0."
+  }
+}
+variable "certificate_arn" {
+  type    = string
+  default = ""
+}
+variable "public_hostname" {
+  type    = string
+  default = ""
+}
+variable "cognito" {
+  type    = object({ user_pool_arn = string, user_pool_client_id = string, user_pool_domain = string })
+  default = null
+}
+
+variable "database_bootstrap_complete" {
+  type    = bool
+  default = false
+}
+variable "release_images" {
+  type    = map(string)
+  default = {}
+  validation {
+    condition     = alltrue([for image in values(var.release_images) : can(regex("@sha256:[0-9a-f]{64}$", image))])
+    error_message = "release_images debe contener URIs por digest."
+  }
+}
+variable "cicd_apply_policy_json" {
+  type        = string
+  default     = null
+  description = "Política aprobada específica de cuenta/ARN. No existe fallback administrador."
+}
+variable "cicd_plan_policy_json" {
+  type        = string
+  default     = null
+  description = "Lecturas de recursos/state y locks limitados; sin permisos apply."
+}
+````
+
+### Archivo conservado: `infra/envs/prod/versions.tf`
+
+````hcl
+terraform {
+  required_version = ">= 1.10.0, < 2.0.0" # ≥1.10 obligatorio: el backend usa use_lockfile=true (ignorado en silencio en 1.6–1.9)
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.0"
+    }
+    archive = {
+      source  = "hashicorp/archive"
+      version = "~> 2.4"
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.6"
+    }
+  }
+}
+
+provider "aws" {
+  region = var.region
+
+  default_tags {
+    tags = {
+      Project   = var.project
+      ManagedBy = "Terraform"
+      Env       = "prod"
+    }
+  }
+}
+````
+
+### Archivo conservado: `infra/lambdas/admission.py`
+
+````python
+"""Shared admission lock for dispatcher and scheduler; no unsafe lease expiry."""
+import os
+import uuid
+from contextlib import contextmanager
+
+import boto3
+
+
+def table():
+    return boto3.resource("dynamodb").Table(os.environ["ADMISSION_TABLE"])
+
+
+@contextmanager
+def locked():
+    db = table()
+    owner = uuid.uuid4().hex
+    db.put_item(Item={"request_key": "__lock", "owner": owner},
+                ConditionExpression="attribute_not_exists(request_key)")
+    try:
+        yield db
+    finally:
+        db.delete_item(Key={"request_key": "__lock"}, ConditionExpression="#o = :o",
+                       ExpressionAttributeNames={"#o": "owner"},
+                       ExpressionAttributeValues={":o": owner})
+
+
+def unresolved(db):
+    args = {"ConsistentRead": True}
+    while True:
+        page = db.scan(**args)
+        if any(item.get("state") == "SUBMITTING" for item in page.get("Items", [])):
+            return True
+        if not page.get("LastEvaluatedKey"):
+            return False
+        args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+````
+
+### Archivo conservado: `infra/lambdas/dispatcher.py`
+
+````python
+"""Validated, version-pinned, idempotent Batch admission."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+
+import boto3
+from admission import locked
+
+
+def normalize_payload(event, allowed):
+    if not isinstance(event, dict):
+        raise ValueError("event debe ser un objeto")
+    payload = event.get("detail", event)
+    if not isinstance(payload, dict):
+        raise ValueError("detail debe ser un objeto")
+    if len(json.dumps(payload).encode()) > 8192:
+        raise ValueError("payload demasiado grande")
+    raw = payload.get("varieties")
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("varieties debe ser texto no vacío")
+    varieties = sorted(allowed if raw.strip().lower() == "all" else
+                       {v.strip().upper() for v in raw.split(",") if v.strip()})
+    if not varieties or not set(varieties) <= allowed:
+        raise ValueError("varieties vacío o fuera de allowlist")
+    tuning = payload.get("tuning", "prod")
+    mode = payload.get("mode", "train")
+    if not isinstance(tuning, str) or tuning not in {"smoke", "dev", "prod", "prod_xl"}:
+        raise ValueError("tuning inválido")
+    if not isinstance(mode, str) or mode not in {"train", "eda"}:
+        raise ValueError("mode inválido")
+    key = payload.get("s3_data_key", "BD_HISTORICO_ACUMULADO.xlsx")
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._/\-]{1,1000}\.xlsx", key):
+        raise ValueError("s3_data_key inválido")
+    parallel = payload.get("parallel", 1)
+    if type(parallel) is not int or not 1 <= parallel <= 32:
+        raise ValueError("parallel debe ser entero entre 1 y 32")
+    token = payload.get("retrain_token", "")
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{0,64}", token):
+        raise ValueError("retrain_token inválido")
+    return dict(varieties=varieties, tuning=tuning, mode=mode, key=key,
+                parallel=parallel, retrain_token=token)
+
+
+def handler(event, _context):
+    try:
+        payload = normalize_payload(event, set(os.environ["VARIETIES_ALLOWED"].split(",")))
+    except ValueError as exc:
+        return {"statusCode": 400, "body": str(exc)}
+    s3, batch = boto3.client("s3"), boto3.client("batch")
+    bucket = os.environ["DATA_BUCKET"]
+    version = s3.head_object(Bucket=bucket, Key=payload["key"]).get("VersionId")
+    if not version or version == "null":
+        raise RuntimeError("Dataset debe estar versionado antes de submit")
+    definitions = batch.describe_job_definitions(
+        jobDefinitionName=os.environ["JOB_DEFINITION"], status="ACTIVE")["jobDefinitions"]
+    definition = max(definitions, key=lambda item: item["revision"])
+    image = definition["containerProperties"]["image"]
+    if not re.search(r"@sha256:[0-9a-f]{64}$", image):
+        raise RuntimeError("La job definition requiere imagen por digest")
+    request_key = hashlib.sha256(json.dumps(
+        {**payload, "bucket": bucket, "version": version,
+         "definition": definition["jobDefinitionArn"]}, sort_keys=True).encode()).hexdigest()
+    with locked() as db:
+        control = db.get_item(Key={"request_key": "__control"}, ConsistentRead=True).get("Item", {})
+        if not control.get("enabled", False):
+            return {"statusCode": 409, "body": "Admisión cerrada; ejecutar start verificado"}
+        existing = db.get_item(Key={"request_key": request_key}, ConsistentRead=True).get("Item")
+        if existing:
+            if existing.get("jobId"):
+                return {"statusCode": 200, "body": {"jobId": existing["jobId"], "deduplicated": True}}
+            return {"statusCode": 409, "body": "Submit incierto; reconciliar antes de reintentar"}
+        db.put_item(Item={"request_key": request_key, "state": "SUBMITTING"},
+                    ConditionExpression="attribute_not_exists(request_key)")
+        command = ["--varieties", ",".join(payload["varieties"])]
+        command += (["--eda"] if payload["mode"] == "eda" else
+                    ["--tuning", payload["tuning"], "--parallel-varieties", str(payload["parallel"])])
+        result = batch.submit_job(
+            jobName=f"{os.environ['PROJECT']}-{request_key[:32]}",
+            jobQueue=os.environ["JOB_QUEUE_ONDEMAND" if payload["tuning"] == "prod_xl" else "JOB_QUEUE_SPOT"],
+            jobDefinition=definition["jobDefinitionArn"],
+            containerOverrides={"command": command, "environment": [
+                {"name": "S3_DATA_BUCKET", "value": bucket},
+                {"name": "S3_DATA_KEY", "value": payload["key"]},
+                {"name": "S3_DATA_VERSION_ID", "value": version},
+                {"name": "IMAGE_DIGEST", "value": image.split("@", 1)[1]},
+                {"name": "TRAINING_INVOCATION_ID", "value": request_key},
+            ]}, tags={"request_key": request_key})
+        db.put_item(Item={"request_key": request_key, "state": "SUBMITTED", "jobId": result["jobId"]})
+        return {"statusCode": 200, "body": {"jobId": result["jobId"], "request_key": request_key}}
+````
+
+### Archivo conservado: `infra/lambdas/notifier.py`
+
+````python
+"""Lambda notifier: traduce un evento de Batch FAILED a un email SNS legible."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+
+import boto3
+
+log = logging.getLogger()
+log.setLevel(logging.INFO)
+
+sns = boto3.client("sns")
+
+SNS_TOPIC_ARN = os.environ["SNS_TOPIC_ARN"]
+AWS_REGION = os.environ["AWS_REGION"]
+BATCH_LOG_GROUP = os.environ["BATCH_LOG_GROUP"]
+
+def _cw_url_encode(s: str) -> str:
+    """CloudWatch UI hace doble URL-decode del log group/stream name.
+
+    "/" se vuelve "$252F" (% URL-encoded a %25, luego %25 + 2F = $252F).
+    """
+    return s.replace("/", "$252F")
+
+def handler(event, _context):
+    log.info("event: %s", json.dumps(event)[:1500])
+
+    detail = event.get("detail", {})
+    job_id = detail.get("jobId")
+    if not job_id:
+        return {"statusCode": 400, "body": "no jobId in event"}
+
+    job_name   = detail.get("jobName", "?")
+    queue_arn  = detail.get("jobQueue", "?")
+    reason     = detail.get("statusReason", "?")
+    container  = detail.get("container", {})
+    exit_code  = container.get("exitCode", "?")
+    log_stream = container.get("logStreamName")
+
+    log_url = "(no log stream)"
+    if log_stream:
+        log_url = (
+            f"https://{AWS_REGION}.console.aws.amazon.com/cloudwatch/home"
+            f"?region={AWS_REGION}#logsV2:log-groups/log-group/"
+            f"{_cw_url_encode(BATCH_LOG_GROUP)}/log-events/"
+            f"{_cw_url_encode(log_stream)}"
+        )
+
+    subject = f"[ml-training] Job FAILED: {job_name}"
+    body = "\n".join([
+        f"Job ID:    {job_id}",
+        f"Job name:  {job_name}",
+        f"Queue:     {queue_arn.rsplit('/', 1)[-1]}",
+        f"Exit code: {exit_code}",
+        f"Reason:    {reason}",
+        f"Logs:      {log_url}",
+    ])
+
+    sns.publish(TopicArn=SNS_TOPIC_ARN, Subject=subject[:100], Message=body)
+    log.info("notified jobId=%s", job_id)
+    return {"statusCode": 200, "body": "notified"}
+````
+
+### Archivo conservado: `infra/lambdas/scheduler.py`
+
+````python
+"""Lambda scheduler: start/stop RDS + Fargate.
+
+Acciones:
+- start:    arranca RDS + ECS services secuencialmente (RDS -> MLflow -> API/UI)
+- stop:     baja ECS services a 0 + para RDS. Antes chequea Batch jobs RUNNING.
+- keepstop: cada 6h. Si RDS quedo RUNNING fuera de ventana, lo re-para.
+            Ventana parametrizada via WORKDAYS_CRON + WORK_START_LOCAL +
+            WORK_END_LOCAL + TZ_OFFSET_HOURS (se evalua en hora local, no UTC).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+
+import boto3
+from admission import locked, unresolved
+
+log = logging.getLogger()
+log.setLevel(logging.INFO)
+
+ecs   = boto3.client("ecs")
+rds   = boto3.client("rds")
+batch = boto3.client("batch")
+
+ECS_CLUSTER        = os.environ["ECS_CLUSTER"]
+ECS_SVC_MLFLOW     = os.environ["ECS_SVC_MLFLOW"]
+ECS_SVC_API        = os.environ.get("ECS_SVC_API", "api")
+ECS_SVC_UI         = os.environ.get("ECS_SVC_UI", "ui")
+RDS_INSTANCE       = os.environ["RDS_INSTANCE"]
+JOB_QUEUE_SPOT     = os.environ["JOB_QUEUE_SPOT"]
+JOB_QUEUE_ONDEMAND = os.environ["JOB_QUEUE_ONDEMAND"]
+
+_WEEKDAY_MAP = {"MON": 0, "TUE": 1, "WED": 2, "THU": 3, "FRI": 4, "SAT": 5, "SUN": 6}
+
+def _parse_workdays(cron_token: str) -> set[int]:
+    """Parsea 'MON,WED,FRI' o 'MON-FRI' a un set de tm_wday (0=lunes)."""
+    cron_token = cron_token.strip().upper()
+    if "-" in cron_token:
+        a, b = cron_token.split("-", 1)
+        ia, ib = _WEEKDAY_MAP[a.strip()], _WEEKDAY_MAP[b.strip()]
+        return set(range(ia, ib + 1))
+    return {_WEEKDAY_MAP[tok.strip()] for tok in cron_token.split(",") if tok.strip()}
+
+def _running_jobs() -> list[str]:
+    """Todos los jobs activos; un error de AWS impide continuar el apagado."""
+    ids: list[str] = []
+    paginator = batch.get_paginator("list_jobs")
+    for queue in (JOB_QUEUE_SPOT, JOB_QUEUE_ONDEMAND):
+        for status in ("SUBMITTED", "PENDING", "RUNNABLE", "STARTING", "RUNNING"):
+            for resp in paginator.paginate(jobQueue=queue, jobStatus=status):
+                ids.extend(j["jobId"] for j in resp.get("jobSummaryList", []))
+    return ids
+
+def _set_desired(service: str, count: int) -> bool:
+    """Solicitar un cambio y reportar servicios ausentes explícitamente."""
+    try:
+        ecs.update_service(cluster=ECS_CLUSTER, service=service, desiredCount=count)
+        log.info("ecs %s -> desiredCount=%d", service, count)
+        return True
+    except (ecs.exceptions.ServiceNotFoundException,
+            ecs.exceptions.ServiceNotActiveException):
+        log.warning("ecs %s no existe o esta INACTIVE (stack hibernado?) -> skip", service)
+        raise RuntimeError(f"Servicio {service} ausente o inactivo") from None
+
+def _start():
+    """Wake secuencial: RDS -> MLflow -> API/UI (Patch 13.3).
+
+    Por que serializar y no lanzar todo en paralelo:
+    1. El container MLflow intenta conectar a RDS al arrancar. Si RDS
+       no esta available, falla healthcheck startPeriod -> ECS lo
+       reinicia. Costoso en tiempo.
+    2. La API hace lazy-load de los modelos desde MLflow: si arranca
+       antes, la UI muestra el stack vacio. Mejor secuencial.
+    """
+    log.info("=== START (secuencial: RDS -> MLflow -> API/UI) ===")
+
+    db = rds.describe_db_instances(DBInstanceIdentifier=RDS_INSTANCE)["DBInstances"][0]
+    if db["DBInstanceStatus"] == "stopped":
+        rds.start_db_instance(DBInstanceIdentifier=RDS_INSTANCE)
+        log.info("rds start_db_instance ack")
+
+    state = db["DBInstanceStatus"]
+    for i in range(48):
+        db = rds.describe_db_instances(DBInstanceIdentifier=RDS_INSTANCE)["DBInstances"][0]
+        state = db["DBInstanceStatus"]
+        log.info("rds[%d]=%s", i, state)
+        if state == "available":
+            break
+        time.sleep(10)
+    else:
+        raise RuntimeError(f"RDS no available tras 8 min (estado={state})")
+
+    log.info("rds OK -> arrancando MLflow")
+
+    if _set_desired(ECS_SVC_MLFLOW, 1):
+        for i in range(30):
+            svc = ecs.describe_services(cluster=ECS_CLUSTER, services=[ECS_SVC_MLFLOW])["services"][0]
+            running = svc.get("runningCount", 0)
+            log.info("mlflow[%d]: running=%d desired=%d", i, running, svc.get("desiredCount", 0))
+            if running >= 1:
+                break
+            time.sleep(10)
+        else:
+            raise RuntimeError("MLflow no está running tras 5 min")
+
+    for svc in (ECS_SVC_API, ECS_SVC_UI):
+        _set_desired(svc, 1)
+    log.info("=== START OK ===")
+
+def _stop():
+    log.info("=== STOP ===")
+    running = _running_jobs()
+    if running:
+        log.warning(
+            "Batch jobs activos (%d): %s. Postponiendo stop hasta proximo cron.",
+            len(running), running[:5]
+        )
+        raise RuntimeError("Drain pendiente: hay jobs Batch activos")
+
+    services = [ECS_SVC_MLFLOW, ECS_SVC_API, ECS_SVC_UI]
+    for svc in services:
+        _set_desired(svc, 0)
+    ecs.get_waiter("services_stable").wait(
+        cluster=ECS_CLUSTER, services=services,
+        WaiterConfig={"Delay": 10, "MaxAttempts": 30})
+    observed = ecs.describe_services(cluster=ECS_CLUSTER, services=services)
+    if observed.get("failures") or len(observed.get("services", [])) != len(services):
+        raise RuntimeError("No se pudo verificar el drain de ECS")
+    if any(s.get("runningCount", 0) or s.get("pendingCount", 0) or s.get("desiredCount", 0)
+           for s in observed["services"]):
+        raise RuntimeError("ECS aún tiene tareas; no apagar RDS")
+    db = rds.describe_db_instances(DBInstanceIdentifier=RDS_INSTANCE)["DBInstances"][0]
+    state = db["DBInstanceStatus"]
+    if state == "available":
+        rds.stop_db_instance(DBInstanceIdentifier=RDS_INSTANCE)
+    elif state not in {"stopping", "stopped"}:
+        raise RuntimeError(f"RDS no puede apagarse desde {state}")
+    for _ in range(30):
+        current = rds.describe_db_instances(DBInstanceIdentifier=RDS_INSTANCE)["DBInstances"][0]
+        if current["DBInstanceStatus"] == "stopped":
+            return
+        time.sleep(15)
+    raise RuntimeError("Timeout esperando RDS stopped; admisión permanece cerrada")
+
+def _handle(event, _context):
+    action = (event or {}).get("action", "stop")
+    if action == "start":
+        _start()
+    elif action == "stop":
+        _stop()
+    else:
+        raise ValueError(f"action desconocida: {action}")
+    return {"statusCode": 200, "body": action}
+
+
+def handler(event, context):
+    action = (event or {}).get("action", "stop")
+    # keepstop delegates to the same drain protocol; no independent DB stop.
+    if action == "keepstop":
+        now = time.gmtime(time.time() + int(os.environ.get("TZ_OFFSET_HOURS", "-5")) * 3600)
+        if (now.tm_wday in _parse_workdays(os.environ.get("WORKDAYS_CRON", "WED,THU"))
+                and int(os.environ.get("WORK_START_LOCAL", "8")) <= now.tm_hour
+                < int(os.environ.get("WORK_END_LOCAL", "16"))):
+            return {"statusCode": 200, "body": "in-window"}
+        action = "stop"
+    if action not in {"start", "stop"}:
+        raise ValueError("Acción inválida")
+    if action == "start" and os.environ.get("DATABASE_BOOTSTRAP_COMPLETE") != "true":
+        raise RuntimeError("Inicializar y verificar roles de base de datos antes de start")
+    with locked() as db:
+        db.put_item(Item={"request_key": "__control", "enabled": False})
+        if action == "stop" and unresolved(db):
+            raise RuntimeError("Submit incierto; no apagar hasta reconciliar")
+        result = _handle({"action": action}, context)
+        if action == "start":
+            ecs.get_waiter("services_stable").wait(
+                cluster=ECS_CLUSTER, services=[ECS_SVC_MLFLOW, ECS_SVC_API, ECS_SVC_UI],
+                WaiterConfig={"Delay": 10, "MaxAttempts": 12})
+            db.put_item(Item={"request_key": "__control", "enabled": True})
+        return result
+````
+
+### Archivo conservado: `infra/modules/_shared/assume-batch-service.json`
+
+````json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "sts:AssumeRole",
+      "Principal": {
+        "Service": "batch.amazonaws.com"
+      }
+    }
+  ]
+}
+````
+
+### Archivo conservado: `infra/modules/_shared/assume-ec2.json`
+
+````json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "sts:AssumeRole",
+      "Principal": {
+        "Service": "ec2.amazonaws.com"
+      }
+    }
+  ]
+}
+````
+
+### Archivo conservado: `infra/modules/_shared/assume-ecs-tasks.json`
+
+````json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "sts:AssumeRole",
+      "Principal": {
+        "Service": "ecs-tasks.amazonaws.com"
+      }
+    }
+  ]
+}
+````
+
+### Archivo conservado: `infra/modules/_shared/assume-github-oidc.json.tftpl`
+
+````text
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Principal": {
+        "Federated": "${provider_arn}"
+      },
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+          "token.actions.githubusercontent.com:sub": [
+            "repo:${org}/${repo}:ref:refs/heads/main",
+            "repo:${org}/${repo}:environment:production"
+          ]
+        }
+      }
+    }
+  ]
+}
+````
+
+### Archivo conservado: `infra/modules/_shared/assume-lambda.json`
+
+````json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "sts:AssumeRole",
+      "Principal": {
+        "Service": "lambda.amazonaws.com"
+      }
+    }
+  ]
+}
+````
+
+### Archivo conservado: `infra/modules/api/main.tf`
+
+````hcl
+data "aws_region" "current" {}
+
+resource "aws_cloudwatch_log_group" "api" {
+  skip_destroy      = true
+  name              = "/ecs/${var.project}/api"
+  retention_in_days = var.log_retention_days
+}
+
+resource "aws_iam_role" "api_exec" {
+  name               = "${var.project}-api-exec"
+  assume_role_policy = file("${path.module}/../_shared/assume-ecs-tasks.json")
+}
+
+resource "aws_iam_role_policy_attachment" "api_exec" {
+  role       = aws_iam_role.api_exec.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+resource "aws_iam_role_policy" "api_exec_secret" {
+  role = aws_iam_role.api_exec.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["secretsmanager:GetSecretValue"]
+      Resource = var.rds_password_secret_arn
+    }]
+  })
+}
+
+resource "aws_iam_role" "api_task" {
+  name               = "${var.project}-api-task"
+  assume_role_policy = file("${path.module}/../_shared/assume-ecs-tasks.json")
+}
+
+resource "aws_service_discovery_service" "api" {
+  name = "api"
+  dns_config {
+    namespace_id = var.service_discovery_namespace_id
+    dns_records {
+      ttl  = 10
+      type = "A"
+    }
+    routing_policy = "MULTIVALUE"
+  }
+}
+
+resource "aws_lb_target_group" "api" {
+  name        = "${var.project}-tg-api"
+  port        = 8000
+  protocol    = "HTTP"
+  target_type = "ip"
+  vpc_id      = var.vpc_id
+
+  health_check {
+    path                = "/api/health"
+    interval            = 30
+    timeout             = 5
+    healthy_threshold   = 2
+    unhealthy_threshold = 5
+    matcher             = "200"
+  }
+  deregistration_delay = 30
+}
+
+resource "aws_lb_listener_rule" "api_functional" {
+  listener_arn = var.alb_listener_arn
+  priority     = 88
+
+  dynamic "action" {
+    for_each = var.cognito == null ? [] : [var.cognito]
+    content {
+      type  = "authenticate-cognito"
+      order = 1
+      authenticate_cognito {
+        user_pool_arn              = action.value.user_pool_arn
+        user_pool_client_id        = action.value.user_pool_client_id
+        user_pool_domain           = action.value.user_pool_domain
+        on_unauthenticated_request = "authenticate"
+      }
+    }
+  }
+  action {
+    order            = 2
+    type             = var.certificate_arn != "" ? "forward" : "fixed-response"
+    target_group_arn = var.certificate_arn != "" ? aws_lb_target_group.api.arn : null
+    dynamic "fixed_response" {
+      for_each = var.certificate_arn == "" ? [1] : []
+      content {
+        content_type = "text/plain"
+        status_code  = "403"
+      }
+    }
+  }
+  condition {
+    path_pattern {
+      values = ["/api/health*", "/api/forecasts*", "/api/varieties*", "/api/history*"]
+    }
+  }
+}
+
+resource "aws_lb_listener_rule" "api_docs" {
+  listener_arn = var.alb_listener_arn
+  priority     = 89
+
+  dynamic "action" {
+    for_each = var.cognito == null ? [] : [var.cognito]
+    content {
+      type  = "authenticate-cognito"
+      order = 1
+      authenticate_cognito {
+        user_pool_arn              = action.value.user_pool_arn
+        user_pool_client_id        = action.value.user_pool_client_id
+        user_pool_domain           = action.value.user_pool_domain
+        on_unauthenticated_request = "authenticate"
+      }
+    }
+  }
+  action {
+    order            = 2
+    type             = var.certificate_arn != "" ? "forward" : "fixed-response"
+    target_group_arn = var.certificate_arn != "" ? aws_lb_target_group.api.arn : null
+    dynamic "fixed_response" {
+      for_each = var.certificate_arn == "" ? [1] : []
+      content {
+        content_type = "text/plain"
+        status_code  = "403"
+      }
+    }
+  }
+  condition {
+    path_pattern {
+      values = ["/docs", "/openapi.json", "/redoc"]
+    }
+  }
+}
+
+resource "aws_ecs_task_definition" "api" {
+  family                   = "${var.project}-api"
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = tostring(var.cpu)
+  memory                   = tostring(var.memory)
+  execution_role_arn       = aws_iam_role.api_exec.arn
+  task_role_arn            = aws_iam_role.api_task.arn
+
+  container_definitions = jsonencode([
+    {
+      name         = "api"
+      image        = var.api_image
+      essential    = true
+      portMappings = [{ containerPort = 8000, protocol = "tcp" }]
+      command = [
+        "sh", "-c",
+        "export DATABASE_URL=postgresql://forecast_app:$RDS_PASSWORD@${var.rds_address}:5432/forecasts; exec uvicorn app.main:app --host 0.0.0.0 --port 8000"
+      ]
+      secrets = [{
+        name      = "RDS_PASSWORD"
+        valueFrom = var.rds_password_secret_arn
+      }]
+      environment = [
+        { name = "MLFLOW_TRACKING_URI", value = var.mlflow_tracking_uri },
+        { name = "EXPERIMENT_PREFIX", value = var.model_registry_prefix },
+        { name = "MLFLOW_PRELOAD_MODELS", value = tostring(var.mlflow_preload_models) },
+        { name = "CORS_ORIGINS", value = var.cors_origins },
+        { name = "AWS_DEFAULT_REGION", value = data.aws_region.current.region
+        }
+      ]
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          awslogs-group         = aws_cloudwatch_log_group.api.name
+          awslogs-region        = data.aws_region.current.region
+          awslogs-stream-prefix = "api"
+        }
+      }
+      healthCheck = {
+        command     = ["CMD-SHELL", "curl -fsS http://localhost:8000/api/health || exit 1"]
+        interval    = 30
+        timeout     = 5
+        retries     = 3
+        startPeriod = 40
+      }
+    }
+  ])
+}
+
+resource "aws_ecs_service" "api" {
+  name            = "api"
+  cluster         = var.ecs_cluster_id
+  task_definition = aws_ecs_task_definition.api.arn
+  desired_count   = var.desired_count
+  launch_type     = "FARGATE"
+  propagate_tags  = "SERVICE"
+
+  # Primer boot: crea la DB `forecasts` y puede cargar modelos.
+  health_check_grace_period_seconds = 120
+
+  network_configuration {
+    subnets          = var.private_subnet_ids
+    security_groups  = [var.sg_api_id]
+    assign_public_ip = false
+  }
+  dynamic "load_balancer" {
+    for_each = var.certificate_arn != "" ? [1] : []
+    content {
+      target_group_arn = aws_lb_target_group.api.arn
+      container_name   = "api"
+      container_port   = 8000
+    }
+  }
+  service_registries {
+    registry_arn = aws_service_discovery_service.api.arn
+  }
+  lifecycle {
+    ignore_changes = [desired_count]
+  }
+}
+````
+
+### Archivo conservado: `infra/modules/api/outputs.tf`
+
+````hcl
+output "service_name" {
+  description = "Nombre del servicio ECS (para el scheduler on/off)."
+  value       = aws_ecs_service.api.name
+}
+output "target_group_arn" {
+  value = aws_lb_target_group.api.arn
+}
+output "internal_url" {
+  description = "URL interna (service discovery) que usa la UI."
+  value       = "http://api.${var.project}.local:8000"
+}
+````
+
+### Archivo conservado: `infra/modules/api/variables.tf`
+
+````hcl
+variable "project" {
+  type = string
+}
+variable "vpc_id" {
+  type = string
+}
+variable "private_subnet_ids" {
+  type = list(string)
+}
+variable "sg_api_id" {
+  type = string
+}
+variable "ecs_cluster_id" {
+  type = string
+}
+variable "alb_listener_arn" {
+  type = string
+}
+variable "service_discovery_namespace_id" {
+  type = string
+}
+variable "api_image" {
+  description = "URI completa de la imagen ECR de la API (repo:tag)."
+  type        = string
+}
+
+variable "mlflow_tracking_uri" {
+  description = "URI interna del MLflow (service discovery): http://mlflow.<project>.local:5000."
+  type        = string
+}
+variable "model_registry_prefix" {
+  description = "Prefijo del registered model. Debe coincidir con el trainer."
+  type        = string
+  default     = "rnd-forest-"
+}
+variable "mlflow_preload_models" {
+  description = "Precargar modelos al boot (true) o lazy (false). Lazy acota RAM."
+  type        = bool
+  default     = false
+}
+
+variable "rds_address" {
+  type = string
+}
+variable "rds_password_secret_arn" {
+  type = string
+}
+variable "artifacts_bucket" {
+  type = string
+}
+variable "artifacts_bucket_arn" {
+  type = string
+}
+variable "cors_origins" {
+  description = "Origenes CORS permitidos (coma-separados)."
+  type        = string
+  # La UI React nunca cruza de origen (pide /api/* a su propio host: el ALB en
+  # prod, nginx en local), asi que esto solo cubre clientes directos: el
+  # contenedor local :3000 y el dev server de Vite :5173.
+  default = "http://localhost:3000,http://localhost:5173"
+}
+
+variable "cpu" {
+  type    = number
+  default = 1024
+}
+variable "memory" {
+  type    = number
+  default = 2048
+}
+variable "desired_count" {
+  description = "Replicas. El scheduler lo maneja (0 fuera de horario)."
+  type        = number
+  default     = 1
+}
+
+variable "log_retention_days" {
+  type = number
+}
+variable "certificate_arn" {
+  type    = string
+  default = ""
+}
+variable "cognito" {
+  type    = object({ user_pool_arn = string, user_pool_client_id = string, user_pool_domain = string })
+  default = null
+}
+variable "database_bootstrap_complete" {
+  type    = bool
+  default = false
+}
+````
+
+### Archivo conservado: `infra/modules/batch/iam.tf`
+
+````hcl
+resource "aws_iam_role" "batch_instance" {
+  name               = "${var.project}-batch-instance"
+  assume_role_policy = file("${path.module}/../_shared/assume-ec2.json")
+}
+
+resource "aws_iam_role_policy_attachment" "batch_instance" {
+  role       = aws_iam_role.batch_instance.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonEC2ContainerServiceforEC2Role"
+}
+
+resource "aws_iam_instance_profile" "batch" {
+  name = "${var.project}-batch-instance"
+  role = aws_iam_role.batch_instance.name
+}
+
+resource "aws_iam_role" "job" {
+  name               = "${var.project}-job-role"
+  assume_role_policy = file("${path.module}/../_shared/assume-ecs-tasks.json")
+}
+
+resource "aws_iam_role_policy" "job_s3" {
+  role = aws_iam_role.job.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["s3:GetObject", "s3:GetObjectVersion"]
+        Resource = [var.data_bucket_arn, "${var.data_bucket_arn}/*"]
+      },
+    ]
+  })
+}
+
+resource "aws_iam_role_policy" "job_cloudwatch" {
+  role = aws_iam_role.job.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["cloudwatch:PutMetricData"]
+      Resource = "*"
+    }]
+  })
+}
+
+resource "aws_iam_role" "exec" {
+  name               = "${var.project}-job-exec"
+  assume_role_policy = file("${path.module}/../_shared/assume-ecs-tasks.json")
+}
+
+resource "aws_iam_role_policy_attachment" "exec" {
+  role       = aws_iam_role.exec.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+resource "aws_iam_role" "batch_service" {
+  name               = "${var.project}-batch-service"
+  assume_role_policy = file("${path.module}/../_shared/assume-batch-service.json")
+}
+
+resource "aws_iam_role_policy_attachment" "batch_service" {
+  role       = aws_iam_role.batch_service.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSBatchServiceRole"
+}
+````
+
+### Archivo conservado: `infra/modules/batch/main.tf`
+
+````hcl
+data "aws_region" "current" {}
+
+resource "aws_cloudwatch_log_group" "batch" {
+  skip_destroy      = true
+  name              = "/aws/batch/${var.project}"
+  retention_in_days = var.log_retention_days
+}
+
+resource "aws_batch_compute_environment" "spot" {
+  # name_prefix, NO name: varios atributos del CE son ForceNew (service_role,
+  # subnets, instance_role). Con `name` fijo + create_before_destroy, el reemplazo
+  # intenta crear el nuevo CE con un nombre que el viejo todavia ocupa y AWS lo
+  # rechaza. Con prefijo, AWS sufija y el swap es limpio.
+  name_prefix  = "${var.project}-ce-spot-"
+  service_role = aws_iam_role.batch_service.arn
+  type         = "MANAGED"
+  state        = "ENABLED"
+
+  compute_resources {
+    type                = "SPOT"
+    bid_percentage      = var.spot_bid_percentage
+    allocation_strategy = "SPOT_CAPACITY_OPTIMIZED"
+    min_vcpus           = 0
+    max_vcpus           = var.spot_max_vcpus
+    desired_vcpus       = 0
+    instance_type       = [var.instance_type]
+    subnets             = var.private_subnet_ids
+    security_group_ids  = [var.sg_batch_id]
+    instance_role       = aws_iam_instance_profile.batch.arn
+    tags = { Name = "${var.project}-batch-spot"
+    }
+  }
+  lifecycle {
+    create_before_destroy = true
+    ignore_changes        = [compute_resources[0].desired_vcpus]
+  }
+}
+
+resource "aws_batch_compute_environment" "ondemand" {
+  name_prefix  = "${var.project}-ce-ondemand-" # ver nota en el bloque "spot"
+  service_role = aws_iam_role.batch_service.arn
+  type         = "MANAGED"
+  state        = "ENABLED"
+
+  compute_resources {
+    type                = "EC2"
+    allocation_strategy = "BEST_FIT_PROGRESSIVE"
+    min_vcpus           = 0
+    max_vcpus           = var.ondemand_max_vcpus
+    desired_vcpus       = 0
+    instance_type       = [var.instance_type]
+    subnets             = var.private_subnet_ids
+    security_group_ids  = [var.sg_batch_id]
+    instance_role       = aws_iam_instance_profile.batch.arn
+    tags = { Name = "${var.project}-batch-od"
+    }
+  }
+  lifecycle {
+    create_before_destroy = true
+    ignore_changes        = [compute_resources[0].desired_vcpus]
+  }
+}
+
+resource "aws_batch_job_queue" "spot" {
+  name     = "${var.project}-job-queue-spot"
+  state    = "ENABLED"
+  priority = 1
+
+  compute_environment_order {
+    order               = 1
+    compute_environment = aws_batch_compute_environment.spot.arn
+  }
+}
+
+resource "aws_batch_job_queue" "ondemand" {
+  name     = "${var.project}-job-queue-ondemand"
+  state    = "ENABLED"
+  priority = 1
+
+  compute_environment_order {
+    order               = 1
+    compute_environment = aws_batch_compute_environment.ondemand.arn
+  }
+}
+
+resource "aws_batch_job_definition" "trainer" {
+  name = "${var.project}-trainer"
+  type = "container"
+
+  retry_strategy {
+    attempts = 2
+    evaluate_on_exit {
+      action           = "RETRY"
+      on_status_reason = "Host EC2*"
+    }
+    evaluate_on_exit {
+      action    = "EXIT"
+      on_reason = "*"
+    }
+  }
+  timeout {
+    attempt_duration_seconds = var.job_attempt_seconds
+  }
+  container_properties = jsonencode({
+    image            = var.trainer_image
+    vcpus            = 8
+    memory           = 14000
+    jobRoleArn       = aws_iam_role.job.arn
+    executionRoleArn = aws_iam_role.exec.arn
+    command          = ["--varieties", "POP", "--tuning", "smoke"]
+    environment = [
+      { name = "MLFLOW_TRACKING_URI", value = var.tracking_uri },
+      { name = "PRODUCT_MODE", value = "nowcasting" },
+      { name = "S3_ARTIFACTS_BUCKET", value = var.artifacts_bucket },
+      { name = "AWS_DEFAULT_REGION", value = data.aws_region.current.region },
+      { name = "PYTHONUNBUFFERED", value = "1"
+      }
+    ]
+    logConfiguration = {
+      logDriver = "awslogs"
+      options = {
+        awslogs-group         = aws_cloudwatch_log_group.batch.name
+        awslogs-region        = data.aws_region.current.region
+        awslogs-stream-prefix = "trainer"
+      }
+    }
+  })
+
+  propagate_tags = true
+  tags = {
+    Project = var.project
+  }
+}
+````
+
+### Archivo conservado: `infra/modules/batch/outputs.tf`
+
+````hcl
+output "job_queue_spot" {
+  value = aws_batch_job_queue.spot.name
+}
+output "job_queue_spot_arn" {
+  value = aws_batch_job_queue.spot.arn
+}
+output "job_queue_ondemand" {
+  value = aws_batch_job_queue.ondemand.name
+}
+output "job_queue_ondemand_arn" {
+  value = aws_batch_job_queue.ondemand.arn
+}
+output "job_definition_name" {
+  value = aws_batch_job_definition.trainer.name
+}
+output "log_group_name" {
+  value = aws_cloudwatch_log_group.batch.name
+}
+````
+
+### Archivo conservado: `infra/modules/batch/variables.tf`
+
+````hcl
+variable "project" {
+  type = string
+}
+variable "private_subnet_ids" {
+  type = list(string)
+}
+variable "sg_batch_id" {
+  type = string
+}
+variable "ecr_trainer_url" {
+  type = string
+}
+variable "trainer_image_tag" {
+  type = string
+}
+variable "spot_max_vcpus" {
+  type = number
+}
+variable "ondemand_max_vcpus" {
+  type = number
+}
+variable "spot_bid_percentage" {
+  type    = number
+  default = 70
+}
+variable "instance_type" {
+  type = string
+}
+variable "tracking_uri" {
+  type = string
+}
+variable "artifacts_bucket" {
+  type = string
+}
+variable "artifacts_bucket_arn" {
+  type = string
+}
+variable "data_bucket_arn" {
+  type = string
+}
+variable "job_attempt_seconds" {
+  type    = number
+  default = 28800
+}
+
+variable "log_retention_days" {
+  type = number
+}
+variable "trainer_image" {
+  type = string
+}
+````
+
+### Archivo conservado: `infra/modules/cicd/main.tf`
+
+````hcl
+data "aws_caller_identity" "current" {}
+data "aws_region" "current" {}
+
+locals {
+  apply_trust = jsonencode({ Version = "2012-10-17", Statement = [{
+    Effect = "Allow", Principal = { Federated = var.oidc_provider_arn },
+    Action = "sts:AssumeRoleWithWebIdentity", Condition = { StringEquals = {
+      "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com",
+      "token.actions.githubusercontent.com:sub" = "repo:${var.github_org}/${var.github_repo}:environment:production"
+      }
+    }
+  }] })
+  plan_trust = jsonencode({ Version = "2012-10-17", Statement = [{
+    Effect = "Allow", Principal = { Federated = var.oidc_provider_arn },
+    Action = "sts:AssumeRoleWithWebIdentity", Condition = { StringEquals = {
+      "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com",
+      "token.actions.githubusercontent.com:sub" = "repo:${var.github_org}/${var.github_repo}:environment:production-plan"
+      }
+    }
+  }] })
+  gha_oidc_trust = templatefile("${path.module}/../_shared/assume-github-oidc.json.tftpl", {
+    provider_arn = var.oidc_provider_arn
+    org          = var.github_org
+    repo         = var.github_repo
+  })
+}
+
+resource "aws_iam_role" "deploy" {
+  name               = "${var.project}-gha-deploy"
+  assume_role_policy = local.apply_trust
+}
+
+resource "aws_iam_role_policy" "deploy" {
+  role   = aws_iam_role.deploy.id
+  policy = var.apply_policy_json
+}
+
+resource "aws_iam_role" "build" {
+  name               = "${var.project}-gha-build"
+  assume_role_policy = local.gha_oidc_trust
+}
+resource "aws_iam_role_policy" "build" {
+  role = aws_iam_role.build.id
+  policy = jsonencode({ Version = "2012-10-17", Statement = [
+    { Effect = "Allow", Action = ["ecr:GetAuthorizationToken"], Resource = "*" },
+    { Effect   = "Allow", Action = ["ecr:BatchCheckLayerAvailability", "ecr:GetDownloadUrlForLayer", "ecr:BatchGetImage", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload", "ecr:PutImage", "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:DescribeImageScanFindings"],
+      Resource = [for suffix in ["", "-mlflow", "-api", "-ui"] : "arn:aws:ecr:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:repository/${var.project}${suffix}"]
+    }
+  ] })
+}
+resource "aws_iam_role" "plan" {
+  name               = "${var.project}-gha-plan"
+  assume_role_policy = local.plan_trust
+}
+resource "aws_iam_role_policy" "plan" {
+  role   = aws_iam_role.plan.id
+  policy = var.plan_policy_json
+}
+
+resource "aws_iam_role" "train" {
+  name               = "${var.project}-gha-train"
+  assume_role_policy = local.gha_oidc_trust
+}
+
+resource "aws_iam_role_policy" "train" {
+  role = aws_iam_role.train.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = ["lambda:InvokeFunction"]
+        Resource = [
+          "arn:aws:lambda:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:function:${var.project}-dispatcher",
+          "arn:aws:lambda:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:function:${var.project}-scheduler"
+        ]
+      },
+      {
+        # DescribeJobDefinitions: lo necesita el preflight assert_jobdef_image (#4.1.7).
+        Effect   = "Allow"
+        Action   = ["batch:DescribeJobs", "batch:ListJobs", "batch:DescribeJobDefinitions"]
+        Resource = "*"
+      },
+      {
+        # La otra mitad del preflight: la tag existe en ECR.
+        Effect   = "Allow"
+        Action   = ["ecr:DescribeImages"]
+        Resource = "arn:aws:ecr:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:repository/${var.project}"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["rds:DescribeDBInstances"]
+        Resource = "*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["ecs:DescribeServices"]
+        Resource = "*"
+      },
+      {
+        # `aws logs tail` usa FilterLogEvents; sin ella el tail sale vacio en CI.
+        Effect   = "Allow"
+        Action   = ["logs:FilterLogEvents", "logs:GetLogEvents", "logs:DescribeLogStreams"]
+        Resource = "arn:aws:logs:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/batch/${var.project}*"
+      }
+    ]
+  })
+}
+````
+
+### Archivo conservado: `infra/modules/cicd/outputs.tf`
+
+````hcl
+output "gha_deploy_role_arn" {
+  value = aws_iam_role.deploy.arn
+}
+output "gha_train_role_arn" {
+  value = aws_iam_role.train.arn
+}
+output "build_role_arn" {
+  value = aws_iam_role.build.arn
+}
+output "plan_role_arn" {
+  value = aws_iam_role.plan.arn
+}
+````
+
+### Archivo conservado: `infra/modules/cicd/variables.tf`
+
+````hcl
+variable "project" {
+  type = string
+}
+variable "github_org" {
+  type = string
+}
+variable "github_repo" {
+  type = string
+}
+variable "oidc_provider_arn" {
+  type = string
+}
+variable "apply_policy_json" {
+  type = string
+}
+variable "plan_policy_json" {
+  type = string
+}
+````
+
+### Archivo conservado: `infra/modules/consumer-iam/main.tf`
+
+````hcl
+resource "aws_iam_role" "consumer" {
+  name = "${var.project}-consumer"
+  assume_role_policy = templatefile("${path.module}/../_shared/assume-github-oidc.json.tftpl", {
+    provider_arn = var.consumer_oidc_arn
+    org          = var.consumer_org
+    repo         = var.consumer_repo
+  })
+}
+
+resource "aws_iam_role_policy" "consumer" {
+  role = aws_iam_role.consumer.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["s3:GetObject", "s3:ListBucket"]
+        Resource = [var.artifacts_bucket_arn, "${var.artifacts_bucket_arn}/*"]
+      }
+    ]
+  })
+}
+````
+
+### Archivo conservado: `infra/modules/consumer-iam/outputs.tf`
+
+````hcl
+output "consumer_role_arn" {
+  value = aws_iam_role.consumer.arn
+}
+````
+
+### Archivo conservado: `infra/modules/consumer-iam/variables.tf`
+
+````hcl
+variable "project" {
+  type = string
+}
+variable "artifacts_bucket_arn" {
+  type = string
+}
+variable "consumer_oidc_arn" {
+  type = string
+}
+variable "consumer_org" {
+  type = string
+}
+variable "consumer_repo" {
+  type = string
+}
+````
+
+### Archivo conservado: `infra/modules/lambdas/dispatcher.tf`
+
+````hcl
+data "aws_caller_identity" "current" {}
+data "aws_region" "current" {}
+
+data "archive_file" "dispatcher" {
+  type        = "zip"
+  source_dir  = var.lambdas_src_dir
+  output_path = "${path.module}/dispatcher.zip"
+}
+
+resource "aws_iam_role" "dispatcher" {
+  name               = "${var.project}-dispatcher"
+  assume_role_policy = file("${path.module}/../_shared/assume-lambda.json")
+}
+
+resource "aws_iam_role_policy" "dispatcher" {
+  role = aws_iam_role.dispatcher.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      { Effect = "Allow", Action = ["s3:GetObject", "s3:GetObjectVersion"], Resource = "arn:aws:s3:::${var.data_bucket}/*" },
+      { Effect = "Allow", Action = ["batch:DescribeJobDefinitions"], Resource = "*" },
+      { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:Scan"], Resource = var.admission_table_arn },
+      {
+        # Sin DescribeJobs: el dispatcher solo encola; el polling lo hace quien invoca.
+        Effect = "Allow"
+        Action = ["batch:SubmitJob", "batch:TagResource"]
+        Resource = [
+          var.job_queue_spot_arn,
+          var.job_queue_ondemand_arn,
+          "arn:aws:batch:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:job-definition/${var.job_definition_name}",
+          "arn:aws:batch:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:job-definition/${var.job_definition_name}:*"
+        ]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"]
+        Resource = "*"
+      }
+    ]
+  })
+}
+
+resource "aws_cloudwatch_log_group" "dispatcher" {
+  skip_destroy      = true
+  name              = "/aws/lambda/${var.project}-dispatcher"
+  retention_in_days = var.log_retention_days
+}
+
+resource "aws_lambda_function" "dispatcher" {
+  function_name    = "${var.project}-dispatcher"
+  role             = aws_iam_role.dispatcher.arn
+  runtime          = "python3.12"
+  handler          = "dispatcher.handler"
+  filename         = data.archive_file.dispatcher.output_path
+  source_code_hash = data.archive_file.dispatcher.output_base64sha256
+  timeout          = 60
+  memory_size      = 256
+
+  environment {
+    variables = {
+      ADMISSION_TABLE    = var.admission_table_name
+      PROJECT            = var.project
+      JOB_QUEUE_SPOT     = var.job_queue_spot_name
+      JOB_QUEUE_ONDEMAND = var.job_queue_ondemand_name
+      JOB_DEFINITION     = var.job_definition_name
+      DATA_BUCKET        = var.data_bucket
+      VARIETIES_ALLOWED  = join(",", var.varieties_allowed)
+    }
+  }
+  depends_on = [aws_cloudwatch_log_group.dispatcher]
+}
+````
+
+### Archivo conservado: `infra/modules/lambdas/notifier.tf`
+
+````hcl
+data "archive_file" "notifier" {
+  type        = "zip"
+  source_file = "${var.lambdas_src_dir}/notifier.py"
+  output_path = "${path.module}/notifier.zip"
+}
+
+resource "aws_iam_role" "notifier" {
+  name               = "${var.project}-notifier"
+  assume_role_policy = file("${path.module}/../_shared/assume-lambda.json")
+}
+
+resource "aws_iam_role_policy" "notifier" {
+  role = aws_iam_role.notifier.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["sns:Publish"]
+        Resource = var.sns_topic_arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"]
+        Resource = "*"
+      }
+    ]
+  })
+}
+
+resource "aws_cloudwatch_log_group" "notifier" {
+  skip_destroy      = true
+  name              = "/aws/lambda/${var.project}-notifier"
+  retention_in_days = var.log_retention_days
+}
+
+resource "aws_lambda_function" "notifier" {
+  function_name    = "${var.project}-notifier"
+  role             = aws_iam_role.notifier.arn
+  runtime          = "python3.12"
+  handler          = "notifier.handler"
+  filename         = data.archive_file.notifier.output_path
+  source_code_hash = data.archive_file.notifier.output_base64sha256
+  timeout          = 30
+  memory_size      = 128
+
+  environment {
+    variables = {
+      SNS_TOPIC_ARN   = var.sns_topic_arn
+      BATCH_LOG_GROUP = var.batch_log_group_name
+    }
+  }
+  depends_on = [aws_cloudwatch_log_group.notifier]
+}
+
+resource "aws_cloudwatch_event_rule" "batch_failed" {
+  name        = "${var.project}-batch-failed"
+  description = "Captura Batch jobs en estado FAILED"
+  event_pattern = jsonencode({
+    source        = ["aws.batch"]
+    "detail-type" = ["Batch Job State Change"]
+    detail = {
+      status = ["FAILED"]
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "notifier" {
+  rule      = aws_cloudwatch_event_rule.batch_failed.name
+  target_id = "notifier"
+  arn       = aws_lambda_function.notifier.arn
+}
+
+resource "aws_lambda_permission" "notifier_eventbridge" {
+  statement_id  = "AllowEventBridgeInvoke"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.notifier.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.batch_failed.arn
+}
+````
+
+### Archivo conservado: `infra/modules/lambdas/outputs.tf`
+
+````hcl
+output "dispatcher_function_name" {
+  value = aws_lambda_function.dispatcher.function_name
+}
+````
+
+### Archivo conservado: `infra/modules/lambdas/variables.tf`
+
+````hcl
+variable "project" {
+  type = string
+}
+variable "job_queue_spot_arn" {
+  type = string
+}
+variable "job_queue_ondemand_arn" {
+  type = string
+}
+variable "job_queue_spot_name" {
+  type = string
+}
+variable "job_queue_ondemand_name" {
+  type = string
+}
+variable "job_definition_name" {
+  type = string
+}
+variable "data_bucket" {
+  type = string
+}
+variable "varieties_allowed" {
+  type = list(string)
+}
+variable "sns_topic_arn" {
+  type = string
+}
+variable "batch_log_group_name" {
+  type = string
+}
+variable "log_retention_days" {
+  type = number
+}
+variable "lambdas_src_dir" {
+  type = string
+}
+variable "admission_table_name" {
+  type = string
+}
+variable "admission_table_arn" {
+  type = string
+}
+````
+
+### Archivo conservado: `infra/modules/mlflow/access_logs.tf`
+
+````hcl
+data "aws_caller_identity" "logging" {}
+resource "aws_s3_bucket" "access_logs" {
+  bucket = "${var.project}-alb-logs-${data.aws_caller_identity.logging.account_id}"
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+resource "aws_s3_bucket_public_access_block" "access_logs" {
+  bucket                  = aws_s3_bucket.access_logs.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+resource "aws_s3_bucket_server_side_encryption_configuration" "access_logs" {
+  bucket = aws_s3_bucket.access_logs.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+resource "aws_s3_bucket_policy" "access_logs" {
+  bucket = aws_s3_bucket.access_logs.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "logdelivery.elasticloadbalancing.amazonaws.com" }
+      Action    = "s3:PutObject"
+      Resource  = "${aws_s3_bucket.access_logs.arn}/alb/AWSLogs/${data.aws_caller_identity.logging.account_id}/*"
+      }, {
+      Effect    = "Deny"
+      Principal = "*"
+      Action    = "s3:*"
+      Resource  = [aws_s3_bucket.access_logs.arn, "${aws_s3_bucket.access_logs.arn}/*"]
+      Condition = { Bool = { "aws:SecureTransport" = "false" } }
+    }]
+  })
+}
+````
+
+### Archivo conservado: `infra/modules/mlflow/alb.tf`
+
+````hcl
+resource "aws_lb" "main" {
+  name               = "${var.project}-alb"
+  internal           = !var.public_access
+  load_balancer_type = "application"
+  security_groups    = [var.sg_alb_id]
+  subnets            = var.public_subnet_ids
+  idle_timeout       = 60
+  access_logs {
+    bucket  = aws_s3_bucket.access_logs.id
+    prefix  = "alb"
+    enabled = true
+  }
+  depends_on = [aws_s3_bucket_policy.access_logs]
+  lifecycle {
+    precondition {
+      condition     = !var.public_access || (var.certificate_arn != "" && var.cognito != null && var.public_hostname != "")
+      error_message = "Exposición pública requiere certificado ACM, hostname y Cognito."
+    }
+    precondition {
+      condition     = var.cognito == null || var.certificate_arn != ""
+      error_message = "Cognito requiere listener HTTPS."
+    }
+  }
+}
+
+resource "aws_lb_target_group" "mlflow" {
+  name        = "${var.project}-tg-mlflow"
+  port        = 5000
+  protocol    = "HTTP"
+  target_type = "ip"
+  vpc_id      = var.vpc_id
+
+  health_check {
+    enabled             = true
+    path                = "/health"
+    port                = "5000"
+    matcher             = "200"
+    interval            = 30
+    timeout             = 10
+    healthy_threshold   = 2
+    unhealthy_threshold = 5
+  }
+  deregistration_delay = 30
+}
+
+resource "aws_lb_listener" "http" {
+  load_balancer_arn = aws_lb.main.arn
+  port              = "80"
+  protocol          = "HTTP"
+
+  default_action {
+    type = var.certificate_arn != "" ? "redirect" : "fixed-response"
+    dynamic "redirect" {
+      for_each = var.certificate_arn != "" ? [1] : []
+      content {
+        port        = "443"
+        protocol    = "HTTPS"
+        status_code = "HTTP_301"
+      }
+    }
+    dynamic "fixed_response" {
+      for_each = var.certificate_arn == "" ? [1] : []
+      content {
+        content_type = "text/plain"
+        status_code  = "403"
+        message_body = "Configure HTTPS and authentication before access"
+      }
+    }
+  }
+}
+
+resource "aws_lb_listener" "https" {
+  count             = var.certificate_arn != "" ? 1 : 0
+  load_balancer_arn = aws_lb.main.arn
+  port              = 443
+  protocol          = "HTTPS"
+  certificate_arn   = var.certificate_arn
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+
+  dynamic "default_action" {
+    for_each = var.cognito == null ? [] : [var.cognito]
+    content {
+      type  = "authenticate-cognito"
+      order = 1
+      authenticate_cognito {
+        user_pool_arn              = default_action.value.user_pool_arn
+        user_pool_client_id        = default_action.value.user_pool_client_id
+        user_pool_domain           = default_action.value.user_pool_domain
+        on_unauthenticated_request = "authenticate"
+      }
+    }
+  }
+  default_action {
+    type             = "forward"
+    order            = 2
+    target_group_arn = aws_lb_target_group.mlflow.arn
+  }
+}
+````
+
+### Archivo conservado: `infra/modules/mlflow/ecs.tf`
+
+````hcl
+resource "aws_ecs_cluster" "main" {
+  name = "${var.project}-cluster"
+  setting {
+    name  = "containerInsights"
+    value = "disabled" # ahorra ~$2/mes; activar si necesitas tracing detallado
+  }
+}
+
+resource "aws_service_discovery_private_dns_namespace" "main" {
+  name        = "${var.project}.local"
+  description = "Service discovery interno"
+  vpc         = var.vpc_id
+}
+
+resource "aws_service_discovery_service" "mlflow" {
+  name = "mlflow"
+
+  dns_config {
+    namespace_id = aws_service_discovery_private_dns_namespace.main.id
+    dns_records {
+      ttl  = 10
+      type = "A"
+    }
+    routing_policy = "MULTIVALUE"
+  }
+}
+
+resource "aws_cloudwatch_log_group" "mlflow" {
+  skip_destroy      = true
+  name              = "/ecs/${var.project}/mlflow"
+  retention_in_days = var.log_retention_days
+}
+
+resource "aws_ecs_task_definition" "mlflow" {
+  family                   = "${var.project}-mlflow"
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = "1024" # 1 vCPU
+  memory                   = "3072" # 3 GB
+  execution_role_arn       = aws_iam_role.mlflow_exec.arn
+  task_role_arn            = aws_iam_role.mlflow_task.arn
+
+  container_definitions = jsonencode([
+    {
+      name         = "mlflow"
+      image        = var.mlflow_image
+      essential    = true
+      portMappings = [{ containerPort = 5000, protocol = "tcp" }]
+      command = [
+        "sh", "-c",
+        join(" ", [
+          "mlflow server",
+          "--host 0.0.0.0 --port 5000",
+          # localhost = healthcheck del container; 10.* = healthcheck del ALB (Host = IP de la task).
+          "--allowed-hosts ${var.public_hostname != "" ? "${var.public_hostname}," : ""}${aws_lb.main.dns_name},${aws_lb.main.dns_name}:*,mlflow.${var.project}.local,mlflow.${var.project}.local:*,localhost,localhost:*,127.0.0.1,127.0.0.1:*,10.*",
+          "--cors-allowed-origins ${var.public_hostname != "" ? "https://${var.public_hostname}" : "http://${aws_lb.main.dns_name}"}",
+          "--backend-store-uri postgresql://mlflow_app:$RDS_PASSWORD@${aws_db_instance.mlflow.address}:5432/mlflow",
+          "--artifacts-destination s3://${var.artifacts_bucket}/artifacts",
+          "--serve-artifacts"
+        ])
+      ]
+      secrets = [{
+        name      = "RDS_PASSWORD"
+        valueFrom = var.mlflow_app_secret_arn
+      }]
+      environment = [
+        { name = "AWS_DEFAULT_REGION", value = data.aws_region.current.region
+        }
+      ]
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          awslogs-group         = aws_cloudwatch_log_group.mlflow.name
+          awslogs-region        = data.aws_region.current.region
+          awslogs-stream-prefix = "mlflow"
+        }
+      }
+      healthCheck = {
+        command     = ["CMD-SHELL", "python -c 'import urllib.request,sys; sys.exit(0 if urllib.request.urlopen(\"http://localhost:5000/health\",timeout=3).status==200 else 1)'"]
+        interval    = 30
+        timeout     = 5
+        retries     = 5
+        startPeriod = 60
+      }
+    }
+  ])
+}
+
+resource "aws_ecs_service" "mlflow" {
+  name            = "mlflow"
+  cluster         = aws_ecs_cluster.main.id
+  task_definition = aws_ecs_task_definition.mlflow.arn
+  desired_count   = var.database_bootstrap_complete ? 1 : 0
+  launch_type     = "FARGATE"
+  propagate_tags  = "SERVICE"
+
+  # El ALB no chequea hasta que MLflow conecto con el RDS (frio tras un rebuild).
+  health_check_grace_period_seconds = 120
+
+  network_configuration {
+    subnets          = var.private_subnet_ids
+    security_groups  = [var.sg_mlflow_id]
+    assign_public_ip = false
+  }
+  dynamic "load_balancer" {
+    for_each = var.certificate_arn != "" ? [1] : []
+    content {
+      target_group_arn = aws_lb_target_group.mlflow.arn
+      container_name   = "mlflow"
+      container_port   = 5000
+    }
+  }
+  service_registries {
+    registry_arn = aws_service_discovery_service.mlflow.arn
+  }
+  lifecycle {
+    ignore_changes = [desired_count]
+  }
+  depends_on = [aws_lb_listener.http, aws_lb_listener.https]
+}
+````
+
+### Archivo conservado: `infra/modules/mlflow/iam.tf`
+
+````hcl
+resource "aws_iam_role" "mlflow_exec" {
+  name               = "${var.project}-mlflow-exec"
+  assume_role_policy = file("${path.module}/../_shared/assume-ecs-tasks.json")
+}
+
+resource "aws_iam_role_policy_attachment" "mlflow_exec" {
+  role       = aws_iam_role.mlflow_exec.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+resource "aws_iam_role_policy" "mlflow_exec_secret" {
+  role = aws_iam_role.mlflow_exec.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["secretsmanager:GetSecretValue"]
+      Resource = var.mlflow_app_secret_arn
+    }]
+  })
+}
+
+resource "aws_iam_role" "mlflow_task" {
+  name               = "${var.project}-mlflow-task"
+  assume_role_policy = file("${path.module}/../_shared/assume-ecs-tasks.json")
+}
+
+resource "aws_iam_role_policy" "mlflow_task_s3" {
+  role = aws_iam_role.mlflow_task.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = [
+        "s3:GetObject", "s3:PutObject", "s3:DeleteObject",
+        "s3:ListBucket"
+      ]
+      Resource = [
+        var.artifacts_bucket_arn,
+        "${var.artifacts_bucket_arn}/*"
+      ]
+    }]
+  })
+}
+````
+
+### Archivo conservado: `infra/modules/mlflow/outputs.tf`
+
+````hcl
+output "tracking_uri" {
+  value = var.public_hostname != "" ? "https://${var.public_hostname}" : "http://${aws_lb.main.dns_name}"
+}
+output "internal_tracking_uri" {
+  value = "http://mlflow.${var.project}.local:5000"
+}
+output "alb_dns" {
+  value = aws_lb.main.dns_name
+}
+output "alb_arn_suffix" {
+  value = aws_lb.main.arn_suffix
+} # para CloudWatch dimensions
+output "alb_listener_arn" {
+  value = var.certificate_arn != "" ? aws_lb_listener.https[0].arn : aws_lb_listener.http.arn
+}
+output "cluster_id" {
+  value = aws_ecs_cluster.main.id
+}
+output "cluster_name" {
+  value = aws_ecs_cluster.main.name
+}
+output "service_name" {
+  value = aws_ecs_service.mlflow.name
+}
+output "rds_instance_id" {
+  value = aws_db_instance.mlflow.id
+}
+output "service_discovery_namespace_id" {
+  description = "ID del namespace privado <project>.local para registrar la API."
+  value       = aws_service_discovery_private_dns_namespace.main.id
+}
+output "rds_address" {
+  description = "Host del RDS (la API monta su DATABASE_URL hacia la base forecasts)."
+  value       = aws_db_instance.mlflow.address
+}
+````
+
+### Archivo conservado: `infra/modules/mlflow/rds.tf`
+
+````hcl
+data "aws_region" "current" {}
+
+resource "aws_db_subnet_group" "mlflow" {
+  name       = "${var.project}-rds-subnets"
+  subnet_ids = var.private_subnet_ids
+}
+
+resource "aws_db_instance" "mlflow" {
+  identifier             = "${var.project}-mlflow"
+  engine                 = "postgres"
+  engine_version         = "15"
+  instance_class         = var.rds_instance_class
+  allocated_storage      = var.rds_allocated_storage_gb
+  storage_type           = "gp3"
+  storage_encrypted      = true
+  db_name                = "mlflow"
+  username               = "mlflow"
+  password               = var.rds_password
+  db_subnet_group_name   = aws_db_subnet_group.mlflow.name
+  vpc_security_group_ids = [var.sg_rds_id]
+  publicly_accessible    = false
+  apply_immediately      = true
+
+  deletion_protection       = var.rds_deletion_protection
+  skip_final_snapshot       = var.rds_skip_final_snapshot
+  final_snapshot_identifier = var.rds_skip_final_snapshot ? null : (var.rds_final_snapshot_identifier != "" ? var.rds_final_snapshot_identifier : "${var.project}-mlflow-final")
+
+  snapshot_identifier = var.rds_snapshot_identifier != "" ? var.rds_snapshot_identifier : null
+
+  backup_retention_period = 7
+  backup_window           = "06:00-07:00"
+  maintenance_window      = "Mon:07:00-Mon:08:00"
+
+  tags = { Name = "${var.project}-mlflow"
+  }
+  lifecycle {
+    ignore_changes = [snapshot_identifier]
+  }
+}
+````
+
+### Archivo conservado: `infra/modules/mlflow/variables.tf`
+
+````hcl
+variable "project" {
+  type = string
+}
+variable "vpc_id" {
+  type = string
+}
+variable "public_subnet_ids" {
+  type = list(string)
+}
+variable "private_subnet_ids" {
+  type = list(string)
+}
+variable "sg_alb_id" {
+  type = string
+}
+variable "sg_mlflow_id" {
+  type = string
+}
+variable "sg_rds_id" {
+  type = string
+}
+variable "rds_instance_class" {
+  type = string
+}
+variable "rds_allocated_storage_gb" {
+  type    = number
+  default = 20
+}
+variable "mlflow_image" {
+  type = string
+}
+variable "artifacts_bucket" {
+  type = string
+}
+variable "artifacts_bucket_arn" {
+  type = string
+}
+variable "log_retention_days" {
+  type = number
+}
+# --- Credencial + ciclo de vida del RDS -------------------------------------
+# La credencial NO se genera aca: nace en `infra/envs/prod/rds_secret.tf` (raiz)
+# para sobrevivir a `task teardown`, que destruye este modulo entero. Ver #3.5.2.a
+# y ADR-009. El modulo solo la RECIBE.
+
+variable "rds_password" {
+  description = "Password master del RDS. Viene de random_password.rds en la raiz."
+  type        = string
+  sensitive   = true
+}
+
+variable "rds_password_secret_arn" {
+  description = "ARN del secret de Secrets Manager con la password. Lo consumen el exec role (iam.tf) y el container (ecs.tf)."
+  type        = string
+}
+
+variable "rds_snapshot_identifier" {
+  description = "Backup desde el que RESTAURAR al crear la instancia. Vacio = instancia nueva y vacia. Lo inyectan `task deploy` y `task ops:rebuild` via resolve_restore_snapshot() (#8.5)."
+  type        = string
+  default     = ""
+}
+
+variable "rds_deletion_protection" {
+  description = "deletion_protection del RDS. Default true (protectivo). teardown/destroy lo levantan por AWS CLI antes del destroy."
+  type        = bool
+  default     = true
+}
+
+variable "rds_skip_final_snapshot" {
+  description = "skip_final_snapshot del RDS. Default false (protectivo). teardown/destroy lo pasan TRUE porque ya tomaron un backup verificado ANTES (#8.5)."
+  type        = bool
+  default     = false
+}
+
+variable "rds_final_snapshot_identifier" {
+  description = "Identificador del snapshot final (solo si rds_skip_final_snapshot=false). Vacio = <project>-mlflow-final."
+  type        = string
+  default     = ""
+}
+
+variable "public_access" {
+  type    = bool
+  default = false
+}
+variable "operator_cidrs" {
+  type    = list(string)
+  default = []
+  validation {
+    condition     = alltrue([for cidr in var.operator_cidrs : can(cidrnetmask(cidr)) && cidr != "0.0.0.0/0"])
+    error_message = "Usar CIDR IPv4 de operadores, nunca 0.0.0.0/0."
+  }
+}
+variable "certificate_arn" {
+  type    = string
+  default = ""
+}
+variable "public_hostname" {
+  type    = string
+  default = ""
+}
+variable "cognito" {
+  type    = object({ user_pool_arn = string, user_pool_client_id = string, user_pool_domain = string })
+  default = null
+}
+
+variable "mlflow_app_secret_arn" {
+  type = string
+}
+variable "database_bootstrap_complete" {
+  type    = bool
+  default = false
+}
+````
+
+### Archivo conservado: `infra/modules/monitoring/main.tf`
+
+````hcl
+resource "aws_sns_topic" "alerts" {
+  name = "${var.project}-alerts"
+}
+
+resource "aws_sns_topic_subscription" "email" {
+  topic_arn = aws_sns_topic.alerts.arn
+  protocol  = "email"
+  endpoint  = var.alert_email
+}
+
+# Red de seguridad, NO el canal principal: AWS Batch no publica metricas de job
+# nativamente, asi que esta alarma solo vive si vos emitis FailedJobs. Lo que
+# realmente avisa de un job caido es la EventBridge rule -> notifier de #3.9.3.
+resource "aws_cloudwatch_metric_alarm" "batch_failed" {
+  alarm_name          = "${var.project}-batch-job-failed"
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  evaluation_periods  = 1
+  metric_name         = "FailedJobs"
+  namespace           = "AWS/Batch"
+  period              = 300
+  statistic           = "Sum"
+  threshold           = 1
+  alarm_description   = "Al menos un Batch job fallo (no por Spot interrupt)"
+  treat_missing_data  = "notBreaching"
+  dimensions = {
+    JobQueue = var.batch_job_queue_name
+  }
+  alarm_actions = [aws_sns_topic.alerts.arn]
+  ok_actions    = [aws_sns_topic.alerts.arn]
+}
+
+resource "aws_cloudwatch_metric_alarm" "mape_high" {
+  for_each = toset(var.varieties)
+
+  alarm_name          = "${var.project}-mape-${lower(each.value)}"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "MAPE"
+  namespace           = "${var.project}/Training"
+  period              = 3600
+  statistic           = "Maximum"
+  threshold           = var.mape_alarm_threshold
+  alarm_description   = "MAPE de ${each.value} supero ${var.mape_alarm_threshold}%"
+  treat_missing_data  = "notBreaching"
+  dimensions = {
+    variety = each.value
+  }
+  alarm_actions = [aws_sns_topic.alerts.arn]
+}
+
+resource "aws_cloudwatch_metric_alarm" "alb_5xx" {
+  alarm_name          = "${var.project}-alb-5xx"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 2
+  metric_name         = "HTTPCode_Target_5XX_Count"
+  namespace           = "AWS/ApplicationELB"
+  period              = 300
+  statistic           = "Sum"
+  threshold           = 10
+  treat_missing_data  = "notBreaching"
+  dimensions = {
+    LoadBalancer = var.alb_arn_suffix
+  }
+  alarm_actions = [aws_sns_topic.alerts.arn]
+}
+````
+
+### Archivo conservado: `infra/modules/monitoring/outputs.tf`
+
+````hcl
+output "sns_topic_arn" {
+  value = aws_sns_topic.alerts.arn
+}
+````
+
+### Archivo conservado: `infra/modules/monitoring/variables.tf`
+
+````hcl
+variable "project" {
+  type = string
+}
+variable "alert_email" {
+  type = string
+}
+variable "batch_job_queue_name" {
+  type = string
+}
+variable "alb_arn_suffix" {
+  type        = string
+  description = "Suffix del ALB ARN (formato 'app/<name>/<id>'). Usado por CloudWatch metrics."
+}
+variable "varieties" {
+  type = list(string)
+}
+variable "mape_alarm_threshold" {
+  type = number
+}
+````
+
+### Archivo conservado: `infra/modules/network/flow_logs.tf`
+
+````hcl
+data "aws_caller_identity" "logging" {}
+data "aws_region" "logging" {}
+resource "aws_cloudwatch_log_group" "flow" {
+  name              = "/vpc/${var.project}/flow"
+  retention_in_days = 90
+  skip_destroy      = true
+}
+resource "aws_iam_role" "flow" {
+  name = "${var.project}-flow-logs"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "vpc-flow-logs.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+      Condition = {
+        StringEquals = { "aws:SourceAccount" = data.aws_caller_identity.logging.account_id }
+        ArnLike      = { "aws:SourceArn" = "arn:aws:ec2:${data.aws_region.logging.region}:${data.aws_caller_identity.logging.account_id}:vpc-flow-log/*" }
+      }
+    }]
+  })
+}
+resource "aws_iam_role_policy" "flow" {
+  role = aws_iam_role.flow.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["logs:CreateLogStream", "logs:PutLogEvents", "logs:DescribeLogStreams"]
+      Resource = "${aws_cloudwatch_log_group.flow.arn}:*"
+      }, {
+      Effect   = "Allow"
+      Action   = ["logs:DescribeLogGroups"]
+      Resource = "*"
+    }]
+  })
+}
+resource "aws_flow_log" "main" {
+  iam_role_arn    = aws_iam_role.flow.arn
+  log_destination = aws_cloudwatch_log_group.flow.arn
+  traffic_type    = "ALL"
+  vpc_id          = aws_vpc.main.id
+  depends_on      = [aws_iam_role_policy.flow]
+}
+````
+
+### Archivo conservado: `infra/modules/network/main.tf`
+
+````hcl
+data "aws_availability_zones" "available" {
+  state = "available"
+}
+locals {
+  azs = slice(data.aws_availability_zones.available.names, 0, 2)
+}
+
+resource "aws_vpc" "main" {
+  cidr_block           = var.vpc_cidr
+  enable_dns_support   = true
+  enable_dns_hostnames = true
+  tags = { Name = "${var.project}-vpc"
+  }
+}
+
+resource "aws_subnet" "public" {
+  count                   = 2
+  vpc_id                  = aws_vpc.main.id
+  cidr_block              = cidrsubnet(var.vpc_cidr, 8, count.index)
+  availability_zone       = local.azs[count.index]
+  map_public_ip_on_launch = true
+  tags = { Name = "${var.project}-public-${count.index}"
+  }
+}
+
+resource "aws_subnet" "private" {
+  count             = 2
+  vpc_id            = aws_vpc.main.id
+  cidr_block        = cidrsubnet(var.vpc_cidr, 8, count.index + 10)
+  availability_zone = local.azs[count.index]
+  tags = { Name = "${var.project}-private-${count.index}"
+  }
+}
+
+resource "aws_internet_gateway" "igw" {
+  vpc_id = aws_vpc.main.id
+  tags = { Name = "${var.project}-igw"
+  }
+}
+
+resource "aws_eip" "nat" {
+  count  = var.enable_nat ? 1 : 0
+  domain = "vpc"
+  tags = { Name = "${var.project}-nat-eip"
+  }
+}
+
+resource "aws_nat_gateway" "main" {
+  count         = var.enable_nat ? 1 : 0
+  allocation_id = aws_eip.nat[0].id
+  subnet_id     = aws_subnet.public[0].id
+  tags = { Name = "${var.project}-nat"
+  }
+  depends_on = [aws_internet_gateway.igw]
+}
+
+resource "aws_route_table" "public" {
+  vpc_id = aws_vpc.main.id
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.igw.id
+  }
+  tags = { Name = "${var.project}-rt-public"
+  }
+}
+
+resource "aws_route_table_association" "public" {
+  count          = 2
+  subnet_id      = aws_subnet.public[count.index].id
+  route_table_id = aws_route_table.public.id
+}
+
+resource "aws_route_table" "private" {
+  vpc_id = aws_vpc.main.id
+  dynamic "route" {
+    for_each = var.enable_nat ? [1] : []
+    content {
+      cidr_block     = "0.0.0.0/0"
+      nat_gateway_id = aws_nat_gateway.main[0].id
+    }
+  }
+  tags = { Name = "${var.project}-rt-private"
+  }
+}
+
+resource "aws_route_table_association" "private" {
+  count          = 2
+  subnet_id      = aws_subnet.private[count.index].id
+  route_table_id = aws_route_table.private.id
+}
+````
+
+### Archivo conservado: `infra/modules/network/outputs.tf`
+
+````hcl
+output "vpc_id" {
+  value = aws_vpc.main.id
+}
+output "public_subnet_ids" {
+  value = aws_subnet.public[*].id
+}
+output "private_subnet_ids" {
+  value = aws_subnet.private[*].id
+}
+output "sg_alb_id" {
+  value = aws_security_group.alb.id
+}
+output "sg_mlflow_id" {
+  value = aws_security_group.mlflow.id
+}
+output "sg_batch_id" {
+  value = aws_security_group.batch.id
+}
+output "sg_rds_id" {
+  value = aws_security_group.rds.id
+}
+output "sg_api_id" {
+  value = aws_security_group.api.id
+}
+output "sg_ui_id" {
+  value = aws_security_group.ui.id
+}
+````
+
+### Archivo conservado: `infra/modules/network/security_groups.tf`
+
+````hcl
+resource "aws_security_group" "alb" {
+  name        = "${var.project}-sg-alb"
+  description = "ALB: acceso restringido por CIDR de operador"
+  vpc_id      = aws_vpc.main.id
+
+  ingress {
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = var.operator_cidrs
+  }
+  ingress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = var.operator_cidrs
+  }
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+resource "aws_security_group" "mlflow" {
+  name   = "${var.project}-sg-mlflow"
+  vpc_id = aws_vpc.main.id
+
+  ingress {
+    description     = "MLflow server desde ALB"
+    from_port       = 5000
+    to_port         = 5000
+    protocol        = "tcp"
+    security_groups = [aws_security_group.alb.id]
+  }
+  ingress {
+    description     = "MLflow desde la API (service discovery interno)"
+    from_port       = 5000
+    to_port         = 5000
+    protocol        = "tcp"
+    security_groups = [aws_security_group.api.id]
+  }
+  ingress {
+    description     = "MLflow desde AWS Batch (service discovery interno)"
+    from_port       = 5000
+    to_port         = 5000
+    protocol        = "tcp"
+    security_groups = [aws_security_group.batch.id]
+  }
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+resource "aws_security_group" "batch" {
+  name   = "${var.project}-sg-batch"
+  vpc_id = aws_vpc.main.id
+
+  egress {
+    description = "Egress libre (S3, ECR, MLflow ALB, CloudWatch Logs)"
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+resource "aws_security_group" "rds" {
+  name   = "${var.project}-sg-rds"
+  vpc_id = aws_vpc.main.id
+
+  ingress {
+    description     = "Postgres desde MLflow Fargate"
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [aws_security_group.mlflow.id]
+  }
+  ingress {
+    description     = "Postgres desde la API (base forecasts en el mismo RDS)"
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [aws_security_group.api.id]
+  }
+}
+
+resource "aws_security_group" "api" {
+  name        = "${var.project}-sg-api"
+  description = "API FastAPI: 8000 desde ALB y desde la UI"
+  vpc_id      = aws_vpc.main.id
+
+  ingress {
+    description     = "API desde ALB (/api/* y /docs)"
+    from_port       = 8000
+    to_port         = 8000
+    protocol        = "tcp"
+    security_groups = [aws_security_group.alb.id]
+  }
+  ingress {
+    description     = "API desde la UI (llamada interna server-side)"
+    from_port       = 8000
+    to_port         = 8000
+    protocol        = "tcp"
+    security_groups = [aws_security_group.ui.id]
+  }
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+resource "aws_security_group" "ui" {
+  name        = "${var.project}-sg-ui"
+  description = "UI React (nginx): 80 desde ALB"
+  vpc_id      = aws_vpc.main.id
+
+  ingress {
+    description     = "UI desde ALB (/app/*)"
+    from_port       = 80
+    to_port         = 80
+    protocol        = "tcp"
+    security_groups = [aws_security_group.alb.id]
+  }
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+````
+
+### Archivo conservado: `infra/modules/network/variables.tf`
+
+````hcl
+variable "project" {
+  type = string
+}
+variable "vpc_cidr" {
+  type = string
+}
+variable "enable_nat" {
+  description = "Gate del NAT gateway + EIP + ruta privada default. false LIBERA el NAT (~$33/mes idle) preservando VPC/subnets/SGs. Lo pone en false `task teardown` (#8.5)."
+  type        = bool
+  default     = true
+}
+
+variable "operator_cidrs" {
+  type    = list(string)
+  default = []
+}
+````
+
+### Archivo conservado: `infra/modules/scheduler/main.tf`
+
+````hcl
+locals {
+  start_hour_utc = (var.work_start_hour_local - var.tz_offset_hours + 24) % 24
+  stop_hour_utc  = (var.work_end_hour_local - var.tz_offset_hours + 24) % 24
+
+  stop_wraps_day = (var.work_end_hour_local - var.tz_offset_hours) >= 24
+
+  next_day = {
+    MON = "TUE", TUE = "WED", WED = "THU", THU = "FRI",
+    FRI = "SAT", SAT = "SUN", SUN = "MON"
+  }
+  stop_days = local.stop_wraps_day ? join(",", [
+    for d in split(",", var.workdays_cron) : local.next_day[trimspace(upper(d))]
+  ]) : var.workdays_cron
+}
+
+data "archive_file" "scheduler" {
+  type        = "zip"
+  source_dir  = var.lambdas_src_dir
+  output_path = "${path.module}/scheduler.zip"
+}
+
+resource "aws_iam_role" "scheduler" {
+  name               = "${var.project}-scheduler"
+  assume_role_policy = file("${path.module}/../_shared/assume-lambda.json")
+}
+
+resource "aws_iam_role_policy" "scheduler" {
+  role = aws_iam_role.scheduler.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:Scan"], Resource = var.admission_table_arn },
+      {
+        Effect   = "Allow"
+        Action   = ["ecs:UpdateService", "ecs:DescribeServices"]
+        Resource = "*"
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "rds:StartDBInstance", "rds:StopDBInstance", "rds:DescribeDBInstances"
+        ]
+        Resource = "*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["batch:ListJobs", "batch:DescribeJobs"]
+        Resource = "*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"]
+        Resource = "*"
+      }
+    ]
+  })
+}
+
+resource "aws_cloudwatch_log_group" "scheduler" {
+  skip_destroy      = true
+  name              = "/aws/lambda/${var.project}-scheduler"
+  retention_in_days = var.log_retention_days
+}
+
+resource "aws_lambda_function" "scheduler" {
+  function_name    = "${var.project}-scheduler"
+  role             = aws_iam_role.scheduler.arn
+  runtime          = "python3.12"
+  handler          = "scheduler.handler"
+  filename         = data.archive_file.scheduler.output_path
+  source_code_hash = data.archive_file.scheduler.output_base64sha256
+  timeout          = 900
+  memory_size      = 256
+
+  environment {
+    variables = {
+      ADMISSION_TABLE             = var.admission_table_name
+      DATABASE_BOOTSTRAP_COMPLETE = tostring(var.database_bootstrap_complete)
+      PROJECT                     = var.project
+      ECS_CLUSTER                 = var.ecs_cluster_name
+      ECS_SVC_MLFLOW              = var.ecs_service_name_mlflow
+      ECS_SVC_API                 = var.ecs_service_name_api
+      ECS_SVC_UI                  = var.ecs_service_name_ui
+      RDS_INSTANCE                = var.rds_instance_id
+      JOB_QUEUE_SPOT              = var.job_queue_spot_name
+      JOB_QUEUE_ONDEMAND          = var.job_queue_ondemand_name
+      WORKDAYS_CRON               = var.workdays_cron
+      WORK_START_LOCAL            = tostring(var.work_start_hour_local)
+      WORK_END_LOCAL              = tostring(var.work_end_hour_local)
+      TZ_OFFSET_HOURS             = tostring(var.tz_offset_hours)
+    }
+  }
+  depends_on = [aws_cloudwatch_log_group.scheduler]
+}
+
+resource "aws_cloudwatch_event_rule" "start" {
+  name                = "${var.project}-start"
+  description         = "${var.workdays_cron} ${var.work_start_hour_local}:00 PET start RDS+Fargate"
+  schedule_expression = "cron(0 ${local.start_hour_utc} ? * ${var.workdays_cron} *)"
+}
+
+resource "aws_cloudwatch_event_target" "start" {
+  rule      = aws_cloudwatch_event_rule.start.name
+  target_id = "scheduler-start"
+  arn       = aws_lambda_function.scheduler.arn
+  input     = jsonencode({ action = "start" })
+}
+
+resource "aws_cloudwatch_event_rule" "stop" {
+  name                = "${var.project}-stop"
+  description         = "${var.workdays_cron} ${var.work_end_hour_local}:00 PET stop RDS+Fargate"
+  schedule_expression = "cron(0 ${local.stop_hour_utc} ? * ${local.stop_days} *)"
+}
+
+resource "aws_cloudwatch_event_target" "stop" {
+  rule      = aws_cloudwatch_event_rule.stop.name
+  target_id = "scheduler-stop"
+  arn       = aws_lambda_function.scheduler.arn
+  input     = jsonencode({ action = "stop" })
+}
+
+resource "aws_cloudwatch_event_rule" "rds_keepstop" {
+  name                = "${var.project}-rds-keepstop"
+  description         = "Cada 6h: re-stop RDS si quedo RUNNING fuera de ventana"
+  schedule_expression = "rate(6 hours)"
+}
+
+resource "aws_cloudwatch_event_target" "rds_keepstop" {
+  rule      = aws_cloudwatch_event_rule.rds_keepstop.name
+  target_id = "scheduler-keepstop"
+  arn       = aws_lambda_function.scheduler.arn
+  input     = jsonencode({ action = "keepstop" })
+}
+
+resource "aws_lambda_permission" "start" {
+  statement_id  = "AllowStart"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.scheduler.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.start.arn
+}
+
+resource "aws_lambda_permission" "stop" {
+  statement_id  = "AllowStop"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.scheduler.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.stop.arn
+}
+
+resource "aws_lambda_permission" "keepstop" {
+  statement_id  = "AllowKeepstop"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.scheduler.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.rds_keepstop.arn
+}
+````
+
+### Archivo conservado: `infra/modules/scheduler/outputs.tf`
+
+````hcl
+
+````
+
+### Archivo conservado: `infra/modules/scheduler/variables.tf`
+
+````hcl
+variable "project" {
+  type = string
+}
+variable "ecs_cluster_name" {
+  type = string
+}
+variable "ecs_service_name_mlflow" {
+  type = string
+}
+variable "ecs_service_name_api" {
+  type = string
+}
+variable "ecs_service_name_ui" {
+  type = string
+}
+variable "rds_instance_id" {
+  type = string
+}
+variable "job_queue_spot_name" {
+  type = string
+}
+variable "job_queue_ondemand_name" {
+  type = string
+}
+variable "work_start_hour_local" {
+  type = number
+}
+variable "work_end_hour_local" {
+  type = number
+}
+variable "tz_offset_hours" {
+  type    = number
+  default = -5
+}
+variable "workdays_cron" {
+  type    = string
+  default = "WED,THU" # ciclo miercoles+jueves (antes: "MON,WED,FRI")
+}
+variable "log_retention_days" {
+  type = number
+}
+variable "lambdas_src_dir" {
+  type = string
+}
+variable "admission_table_name" {
+  type = string
+}
+variable "admission_table_arn" {
+  type = string
+}
+variable "database_bootstrap_complete" {
+  type    = bool
+  default = false
+}
+````
+
+### Archivo conservado: `infra/modules/storage/main.tf`
+
+````hcl
+data "aws_caller_identity" "current" {}
+
+locals {
+  account_suffix = substr(data.aws_caller_identity.current.account_id, 5, 7)
+}
+
+resource "aws_s3_bucket" "data" {
+  bucket = "${var.project}-data-${local.account_suffix}"
+}
+
+resource "aws_s3_bucket_versioning" "data" {
+  bucket = aws_s3_bucket.data.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "data" {
+  bucket = aws_s3_bucket.data.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+    bucket_key_enabled = true
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "data" {
+  bucket                  = aws_s3_bucket.data.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_policy" "data_tls_only" {
+  bucket = aws_s3_bucket.data.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "DenyInsecureTransport"
+      Effect    = "Deny"
+      Principal = "*"
+      Action    = "s3:*"
+      Resource  = [aws_s3_bucket.data.arn, "${aws_s3_bucket.data.arn}/*"]
+      Condition = { Bool = { "aws:SecureTransport" = "false"
+        }
+      }
+    }]
+  })
+}
+
+resource "aws_s3_bucket" "artifacts" {
+  bucket = "${var.project}-artifacts-${local.account_suffix}"
+}
+
+resource "aws_s3_bucket_versioning" "artifacts" {
+  bucket = aws_s3_bucket.artifacts.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "artifacts" {
+  bucket = aws_s3_bucket.artifacts.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+    bucket_key_enabled = true
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "artifacts" {
+  bucket                  = aws_s3_bucket.artifacts.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_policy" "artifacts_tls_only" {
+  bucket = aws_s3_bucket.artifacts.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "DenyInsecureTransport"
+      Effect    = "Deny"
+      Principal = "*"
+      Action    = "s3:*"
+      Resource = [
+        aws_s3_bucket.artifacts.arn,
+        "${aws_s3_bucket.artifacts.arn}/*"
+      ]
+      Condition = { Bool = { "aws:SecureTransport" = "false"
+        }
+      }
+    }]
+  })
+}
+
+resource "aws_s3_bucket_lifecycle_configuration" "artifacts" {
+  bucket = aws_s3_bucket.artifacts.id
+
+  rule {
+    id     = "abort-incomplete-uploads"
+    status = "Enabled"
+    filter {}
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 7
+    }
+  }
+}
+
+resource "aws_ecr_repository" "trainer" {
+  name                 = var.project
+  image_tag_mutability = "IMMUTABLE" # tags de release inmutables
+  force_delete         = false
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+  encryption_configuration {
+    encryption_type = "AES256"
+  }
+}
+
+resource "aws_ecr_repository" "mlflow" {
+  name                 = "${var.project}-mlflow"
+  image_tag_mutability = "IMMUTABLE" # v3.12.0 nunca cambia
+  force_delete         = false
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+  encryption_configuration {
+    encryption_type = "AES256"
+  }
+}
+
+resource "aws_ecr_repository" "api" {
+  name                 = "${var.project}-api"
+  image_tag_mutability = "IMMUTABLE" # CI/CD reusa "latest" + sha por commit
+  force_delete         = false
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+  encryption_configuration {
+    encryption_type = "AES256"
+  }
+}
+
+resource "aws_ecr_repository" "ui" {
+  name                 = "${var.project}-ui"
+  image_tag_mutability = "IMMUTABLE"
+  force_delete         = false
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+  encryption_configuration {
+    encryption_type = "AES256"
+  }
+}
+
+resource "aws_dynamodb_table" "admission" {
+  name         = "${var.project}-admission"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "request_key"
+  attribute {
+    name = "request_key"
+    type = "S"
+  }
+  point_in_time_recovery {
+    enabled = true
+  }
+  deletion_protection_enabled = true
+}
+resource "aws_dynamodb_table" "promotion" {
+  name         = "${var.project}-promotion-locks"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "lock_key"
+  attribute {
+    name = "lock_key"
+    type = "S"
+  }
+  deletion_protection_enabled = true
+}
+````
+
+### Archivo conservado: `infra/modules/storage/outputs.tf`
+
+````hcl
+output "data_bucket" {
+  value = aws_s3_bucket.data.bucket
+}
+output "data_bucket_arn" {
+  value = aws_s3_bucket.data.arn
+}
+output "artifacts_bucket" {
+  value = aws_s3_bucket.artifacts.bucket
+}
+output "artifacts_bucket_arn" {
+  value = aws_s3_bucket.artifacts.arn
+}
+output "ecr_trainer_url" {
+  value = aws_ecr_repository.trainer.repository_url
+}
+output "ecr_mlflow_url" {
+  value = aws_ecr_repository.mlflow.repository_url
+}
+output "ecr_api_url" {
+  value = aws_ecr_repository.api.repository_url
+}
+output "ecr_ui_url" {
+  value = aws_ecr_repository.ui.repository_url
+}
+output "admission_table_name" {
+  value = aws_dynamodb_table.admission.name
+}
+output "admission_table_arn" {
+  value = aws_dynamodb_table.admission.arn
+}
+output "promotion_table_name" {
+  value = aws_dynamodb_table.promotion.name
+}
+output "promotion_table_arn" {
+  value = aws_dynamodb_table.promotion.arn
+}
+````
+
+### Archivo conservado: `infra/modules/storage/variables.tf`
+
+````hcl
+variable "project" {
+  type = string
+}
+````
+
+### Archivo conservado: `infra/modules/ui/main.tf`
+
+````hcl
+data "aws_region" "current" {}
+
+resource "aws_cloudwatch_log_group" "ui" {
+  skip_destroy      = true
+  name              = "/ecs/${var.project}/ui"
+  retention_in_days = var.log_retention_days
+}
+
+resource "aws_iam_role" "ui_exec" {
+  name               = "${var.project}-ui-exec"
+  assume_role_policy = file("${path.module}/../_shared/assume-ecs-tasks.json")
+}
+
+resource "aws_iam_role_policy_attachment" "ui_exec" {
+  role       = aws_iam_role.ui_exec.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+resource "aws_lb_target_group" "ui" {
+  name        = "${var.project}-tg-ui"
+  port        = 80
+  protocol    = "HTTP"
+  target_type = "ip"
+  vpc_id      = var.vpc_id
+
+  health_check {
+    # Fuera del base-path: no depende del prefijo horneado en el bundle.
+    path                = "/healthz"
+    interval            = 30
+    timeout             = 5
+    healthy_threshold   = 2
+    unhealthy_threshold = 5
+    matcher             = "200"
+  }
+  deregistration_delay = 30
+}
+
+resource "aws_lb_listener_rule" "ui" {
+  listener_arn = var.alb_listener_arn
+  priority     = 70
+
+  dynamic "action" {
+    for_each = var.cognito == null ? [] : [var.cognito]
+    content {
+      type  = "authenticate-cognito"
+      order = 1
+      authenticate_cognito {
+        user_pool_arn              = action.value.user_pool_arn
+        user_pool_client_id        = action.value.user_pool_client_id
+        user_pool_domain           = action.value.user_pool_domain
+        on_unauthenticated_request = "authenticate"
+      }
+    }
+  }
+  action {
+    order            = 2
+    type             = var.certificate_arn != "" ? "forward" : "fixed-response"
+    target_group_arn = var.certificate_arn != "" ? aws_lb_target_group.ui.arn : null
+    dynamic "fixed_response" {
+      for_each = var.certificate_arn == "" ? [1] : []
+      content {
+        content_type = "text/plain"
+        status_code  = "403"
+      }
+    }
+  }
+  condition {
+    path_pattern {
+      values = ["/${var.base_url_path}", "/${var.base_url_path}/*"]
+    }
+  }
+}
+
+resource "aws_ecs_task_definition" "ui" {
+  family                   = "${var.project}-ui"
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = tostring(var.cpu)
+  memory                   = tostring(var.memory)
+  execution_role_arn       = aws_iam_role.ui_exec.arn
+
+  container_definitions = jsonencode([
+    {
+      name         = "ui"
+      image        = var.ui_image
+      essential    = true
+      portMappings = [{ containerPort = 80, protocol = "tcp" }]
+      environment = [
+        { name = "API_URL", value = var.api_internal_url },
+        # Prefijo que sirve nginx. Debe coincidir con el UI_BASE_PATH del build.
+        { name = "UI_BASE_PATH", value = "/${var.base_url_path}/" },
+        { name = "LOG_LEVEL", value = "info"
+        }
+      ]
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          awslogs-group         = aws_cloudwatch_log_group.ui.name
+          awslogs-region        = data.aws_region.current.region
+          awslogs-stream-prefix = "ui"
+        }
+      }
+      healthCheck = {
+        command     = ["CMD-SHELL", "curl -fsS http://localhost/healthz || exit 1"]
+        interval    = 30
+        timeout     = 5
+        retries     = 3
+        startPeriod = 30
+      }
+    }
+  ])
+}
+
+resource "aws_ecs_service" "ui" {
+  name            = "ui"
+  cluster         = var.ecs_cluster_id
+  task_definition = aws_ecs_task_definition.ui.arn
+  desired_count   = var.desired_count
+  launch_type     = "FARGATE"
+  propagate_tags  = "SERVICE"
+
+  network_configuration {
+    subnets          = var.private_subnet_ids
+    security_groups  = [var.sg_ui_id]
+    assign_public_ip = false
+  }
+  dynamic "load_balancer" {
+    for_each = var.certificate_arn != "" ? [1] : []
+    content {
+      target_group_arn = aws_lb_target_group.ui.arn
+      container_name   = "ui"
+      container_port   = 80
+    }
+  }
+  lifecycle {
+    ignore_changes = [desired_count]
+  }
+}
+````
+
+### Archivo conservado: `infra/modules/ui/outputs.tf`
+
+````hcl
+output "service_name" {
+  description = "Nombre del servicio ECS (para el scheduler on/off)."
+  value       = aws_ecs_service.ui.name
+}
+output "target_group_arn" {
+  value = aws_lb_target_group.ui.arn
+}
+output "app_path" {
+  description = "Sub-path publico del ALB donde vive la UI."
+  value       = "/${var.base_url_path}/"
+}
+````
+
+### Archivo conservado: `infra/modules/ui/variables.tf`
+
+````hcl
+variable "project" {
+  type = string
+}
+variable "vpc_id" {
+  type = string
+}
+variable "private_subnet_ids" {
+  type = list(string)
+}
+variable "sg_ui_id" {
+  type = string
+}
+variable "ecs_cluster_id" {
+  type = string
+}
+variable "alb_listener_arn" {
+  type = string
+}
+variable "ui_image" {
+  description = "URI completa de la imagen ECR de la UI (repo:tag)."
+  type        = string
+}
+
+variable "api_internal_url" {
+  description = "URL interna de la API (service discovery) que consume la UI."
+  type        = string
+}
+
+variable "base_url_path" {
+  description = <<-EOT
+    Sub-path del ALB donde vive la UI (sin barras). Tiene que coincidir con el
+    build-arg UI_BASE_PATH con el que se construyo la imagen (#4.4): el prefijo
+    va horneado en el bundle de Vite, no se puede cambiar solo por env.
+  EOT
+  type        = string
+  default     = "app"
+}
+
+variable "cpu" {
+  type    = number
+  default = 512
+}
+variable "memory" {
+  type    = number
+  default = 1024
+}
+variable "desired_count" {
+  type    = number
+  default = 1
+}
+
+variable "log_retention_days" {
+  type = number
+}
+variable "certificate_arn" {
+  type    = string
+  default = ""
+}
+variable "cognito" {
+  type    = object({ user_pool_arn = string, user_pool_client_id = string, user_pool_domain = string })
+  default = null
+}
+variable "database_bootstrap_complete" {
+  type    = bool
+  default = false
+}
+````
+
+### Archivo conservado: `scripts/bootstrap_database_roles.py`
+
+````python
+"""Bootstrap application DB owners using an admin session, never application startup.
+
+Run inside the private network with PGHOST/PGUSER/PGPASSWORD/PGSSLMODE=verify-full
+and the RDS CA configured. App passwords are read from separate Secrets Manager ARNs.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+
+import boto3
+
+
+def bootstrap():
+    client = boto3.client("secretsmanager")
+    for database, role, env in [("mlflow", "mlflow_app", "MLFLOW_APP_SECRET_ARN"),
+                                 ("forecasts", "forecast_app", "FORECAST_APP_SECRET_ARN")]:
+        password = client.get_secret_value(SecretId=os.environ[env])["SecretString"]
+        if not password or "\x00" in password:
+            raise ValueError("Contraseña de aplicación inválida")
+        literal = "'" + password.replace("'", "''") + "'"
+        # Fixed identifiers; passwords only travel over stdin, never argv/logs.
+        sql = rf"""
+SELECT 'CREATE ROLE {role} LOGIN' WHERE NOT EXISTS
+ (SELECT 1 FROM pg_roles WHERE rolname = '{role}') \gexec
+ALTER ROLE {role} WITH LOGIN PASSWORD {literal} NOSUPERUSER NOCREATEDB NOCREATEROLE;
+SELECT 'CREATE DATABASE {database} OWNER {role}' WHERE NOT EXISTS
+ (SELECT 1 FROM pg_database WHERE datname = '{database}') \gexec
+ALTER DATABASE {database} OWNER TO {role};
+REVOKE ALL ON DATABASE {database} FROM PUBLIC;
+GRANT CONNECT ON DATABASE {database} TO {role};
+"""
+        subprocess.run(["psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", "postgres"],
+                       input=sql, text=True, check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        # Migrate existing MLflow/application tables owned by the former admin.
+        migration = rf"""
+GRANT USAGE, CREATE ON SCHEMA public TO {role};
+SELECT format('ALTER TABLE %I.%I OWNER TO {role}', schemaname, tablename)
+ FROM pg_tables WHERE schemaname = 'public' \gexec
+SELECT format('ALTER SEQUENCE %I.%I OWNER TO {role}', sequence_schema, sequence_name)
+ FROM information_schema.sequences WHERE sequence_schema = 'public' \gexec
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+"""
+        subprocess.run(["psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", database],
+                       input=migration, text=True, check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+    print("Bootstrap DB completado; verificar permisos negativos antes de iniciar servicios")
+
+
+if __name__ == "__main__":
+    bootstrap()
+````
+
+### Archivo conservado: `scripts/build_release.py`
+
+````python
+"""Build once, scan, publish, and record four immutable release image digests."""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import subprocess
+from pathlib import Path
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, text=True, **kwargs)
+
+
+def main():
+    import boto3
+
+    project = os.environ["PROJECT"]
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    if subprocess.check_output(["git", "status", "--porcelain"], text=True).strip():
+        raise RuntimeError("Build de release requiere checkout limpio del commit aprobado")
+    ecr = boto3.client("ecr")
+    auth = ecr.get_authorization_token()["authorizationData"][0]
+    username, password = base64.b64decode(auth["authorizationToken"]).decode().split(":", 1)
+    registry = auth["proxyEndpoint"].removeprefix("https://")
+    run("docker", "login", "--username", username, "--password-stdin", registry, input=password)
+    out = Path("release")
+    out.mkdir(exist_ok=True)
+    images = {}
+    for name, dockerfile, context in [("trainer", "Dockerfile", "."),
+                                      ("mlflow", "docker/mlflow/Dockerfile", "."),
+                                      ("api", "api/Dockerfile", "."),
+                                      ("ui", "ui-react/Dockerfile", "ui-react")]:
+        repository = project if name == "trainer" else f"{project}-{name}"
+        repo = ecr.describe_repositories(repositoryNames=[repository])["repositories"][0]
+        if repo["imageTagMutability"] != "IMMUTABLE":
+            raise RuntimeError(f"Repositorio {repository} debe ser IMMUTABLE")
+        tag = f"sha-{sha}"
+        image = f"{registry}/{repository}:{tag}"
+        # A retry reuses the published immutable image; it never rebuilds that tag.
+        try:
+            detail = ecr.describe_images(repositoryName=repository,
+                                         imageIds=[{"imageTag": tag}])["imageDetails"][0]
+            image = f"{registry}/{repository}@{detail['imageDigest']}"
+            run("docker", "pull", image)
+        except ecr.exceptions.ImageNotFoundException:
+            args = ["docker", "build", "--build-arg", f"GIT_SHA={sha}",
+                    "--build-arg", f"VERSION={tag}", "-t", image, "-f", dockerfile]
+            if name == "ui":
+                args += ["--build-arg", "UI_BASE_PATH=/app/"]
+            run(*args, context)
+            # Scan before publication; failures abort the whole release.
+            run("trivy", "image", "--exit-code", "1", "--severity", "HIGH,CRITICAL", image)
+            run("docker", "push", image)
+            detail = ecr.describe_images(repositoryName=repository,
+                                         imageIds=[{"imageTag": tag}])["imageDetails"][0]
+            image = f"{registry}/{repository}@{detail['imageDigest']}"
+        run("trivy", "image", "--exit-code", "1", "--severity", "HIGH,CRITICAL", image)
+        run("trivy", "image", "--format", "cyclonedx", "--output", str(out/f"{name}.sbom.json"), image)
+        images[name] = image
+    (out/"manifest.json").write_text(json.dumps({"commit": sha, "release_images": images}, indent=2)+'\n')
+    (out/"release.auto.tfvars.json").write_text(json.dumps({"release_images": images}, indent=2)+'\n')
+
+
+if __name__ == "__main__":
+    main()
+````
+
+### Archivo conservado: `scripts/check_guide_contracts.py`
+
+````python
+"""Check active guide links and executable catalog without contacting AWS."""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ACTIVE = ["README.md", "docs/01-local.md", "docs/02-produccion-aws.md",
+          "docs/03-arquitectura.md", "docs/07-contrato-validacion-modelos.md",
+          "docs/08-remediacion-auditoria.md"]
+
+
+def check(root: Path = ROOT) -> list[str]:
+    errors = []
+    for name in ACTIVE:
+        path = root / name
+        if not path.is_file():
+            errors.append(f"Missing guide: {name}")
+            continue
+        for target in re.findall(r"\[[^\]\n]+\]\(([^)\s]+)\)", path.read_text()):
+            target = target.split("#", 1)[0]
+            if not target or "://" in target or target.startswith(("mailto:", "<")):
+                continue
+            if not (path.parent / target).exists():
+                errors.append(f"{name}: missing {target}")
+    guide = (root / "docs/02-produccion-aws.md").read_text()
+    for forbidden in ("|| true", "terraform destroy -auto-approve", "--registry-stage Production"):
+        if forbidden in guide:
+            errors.append(f"Unsafe obsolete guide instruction: {forbidden}")
+    for name in ("infra/envs/prod/main.tf", "infra/envs/prod/.terraform.lock.hcl",
+                 "Taskfile.aws.yml", "scripts/promote_model.py", "scripts/rds_backup.py"):
+        if not (root / name).is_file():
+            errors.append(f"Missing executable contract: {name}")
+    return errors
+
+
+def main():
+    errors = check()
+    if errors:
+        raise SystemExit("\n".join(errors))
+    print("Active guide links and executable catalog: OK")
+
+
+if __name__ == "__main__":
+    main()
+````
+
+### Archivo conservado: `scripts/invoke_scheduler.py`
+
+````python
+"""Invoke scheduler and verify both Lambda and application status."""
+import argparse
+import json
+import os
+
+import boto3
+from botocore.config import Config
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["start", "stop"])
+    args = parser.parse_args()
+    result = boto3.client("lambda", config=Config(read_timeout=910, connect_timeout=10,
+                                               retries={"max_attempts": 0})).invoke(
+        FunctionName=f"{os.environ.get('PROJECT', 'ml-training')}-scheduler",
+        Payload=json.dumps({"action": args.action}).encode())
+    payload = json.load(result["Payload"])
+    if result.get("FunctionError") or result.get("StatusCode") != 200 or payload.get("statusCode") != 200:
+        raise RuntimeError(f"Scheduler no completó {args.action}")
+    print("OK", args.action)
+
+
+if __name__ == "__main__":
+    main()
+````
+
+### Archivo conservado: `scripts/promote_model.py`
+
+````python
+"""python -m scripts.promote_model NAME VERSION [--validate-only]."""
+from __future__ import annotations
+
+import argparse
+import os
+
+
+def main() -> None:
+    import mlflow
+
+    from src.orchestration.promotion import promote_registered_model
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model_name")
+    parser.add_argument("version")
+    parser.add_argument("--validate-only", action="store_true")
+    args = parser.parse_args()
+    uri = os.environ.get("MLFLOW_TRACKING_URI")
+    if not uri:
+        parser.error("MLFLOW_TRACKING_URI obligatorio")
+    mlflow.set_tracking_uri(uri)
+    promote_registered_model(mlflow.MlflowClient(), args.model_name, args.version, uri,
+                             validate_only=args.validate_only)
+    print(f"OK {'validado' if args.validate_only else 'promovido'} {args.model_name} v{args.version}")
+
+
+if __name__ == "__main__":
+    main()
+````
+
+### Archivo conservado: `scripts/rds_backup.py`
+
+````python
+"""RDS backup/restore resolution: AWS errors never mean an absent database."""
+from __future__ import annotations
+
+import argparse
+import sys
+import uuid
+from datetime import UTC, datetime
+
+from botocore.exceptions import ClientError
+
+
+def database(client, identifier):
+    try:
+        return client.describe_db_instances(DBInstanceIdentifier=identifier)["DBInstances"][0]
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "DBInstanceNotFound":
+            return None
+        raise
+
+
+def snapshots(client, identifier):
+    rows = []
+    for page in client.get_paginator("describe_db_snapshots").paginate(
+            DBInstanceIdentifier=identifier, SnapshotType="manual"):
+        rows.extend(s for s in page["DBSnapshots"] if s["Status"] == "available")
+    return sorted(rows, key=lambda row: row["SnapshotCreateTime"], reverse=True)
+
+
+def ensure_backup(client, identifier, label="backup", max_age=0):
+    db = database(client, identifier)
+    if db is None:
+        return ""  # Only a confirmed DBInstanceNotFound permits this branch.
+    existing = snapshots(client, identifier)
+    if existing and max_age > 0:
+        age = (datetime.now(UTC) - existing[0]["SnapshotCreateTime"]).total_seconds() / 60
+        if 0 <= age <= max_age:
+            return existing[0]["DBSnapshotIdentifier"]
+    if db["DBInstanceStatus"] == "stopped":
+        client.start_db_instance(DBInstanceIdentifier=identifier)
+    client.get_waiter("db_instance_available").wait(DBInstanceIdentifier=identifier)
+    name = f"{identifier}-{label}-{datetime.now(UTC):%Y%m%d%H%M%S}-{uuid.uuid4().hex[:8]}"
+    client.create_db_snapshot(DBInstanceIdentifier=identifier, DBSnapshotIdentifier=name)
+    client.get_waiter("db_snapshot_available").wait(DBSnapshotIdentifier=name)
+    snapshot = client.describe_db_snapshots(DBSnapshotIdentifier=name)["DBSnapshots"][0]
+    if snapshot["Status"] != "available" or snapshot["DBInstanceIdentifier"] != identifier:
+        raise RuntimeError("Snapshot no disponible o de otra instancia")
+    return name
+
+
+def resolve_restore(client, identifier, preference=""):
+    if database(client, identifier) is not None:
+        return ""
+    if preference == "none":
+        return ""  # Explicit initial bootstrap; never inferred from an AWS failure.
+    if preference:
+        snapshot = client.describe_db_snapshots(DBSnapshotIdentifier=preference)["DBSnapshots"][0]
+        if snapshot["Status"] != "available" or snapshot["DBInstanceIdentifier"] != identifier:
+            raise ValueError("Snapshot no disponible o de otra instancia")
+        return preference
+    available = snapshots(client, identifier)
+    if not available:
+        raise RuntimeError("No hay backup recuperable; primer inicio requiere SNAPSHOT=none explícito")
+    return available[0]["DBSnapshotIdentifier"]
+
+
+def main():
+    import boto3
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["ensure", "resolve", "assert", "latest", "list", "prune"])
+    parser.add_argument("identifier")
+    parser.add_argument("--label", default="backup")
+    parser.add_argument("--max-age", type=int, default=0)
+    parser.add_argument("--snapshot", default="")
+    parser.add_argument("--keep", type=int, default=6)
+    args = parser.parse_args()
+    client = boto3.client("rds")
+    if args.action == "ensure":
+        print(ensure_backup(client, args.identifier, args.label, args.max_age))
+    elif args.action == "resolve":
+        print(resolve_restore(client, args.identifier, args.snapshot))
+    else:
+        available = snapshots(client, args.identifier)
+        if args.action in {"assert", "latest"}:
+            if not available:
+                raise RuntimeError("No hay snapshots disponibles")
+            print(available[0]["DBSnapshotIdentifier"])
+        elif args.action == "list":
+            for snapshot in available:
+                print(snapshot["DBSnapshotIdentifier"], snapshot["SnapshotCreateTime"].isoformat())
+        else:
+            if args.keep < 1:
+                raise ValueError("Retener al menos un snapshot")
+            for snapshot in available[args.keep:]:
+                client.delete_db_snapshot(DBSnapshotIdentifier=snapshot["DBSnapshotIdentifier"])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print(f"ERROR backup/restore: {type(exc).__name__}: {exc}", file=sys.stderr)
+        sys.exit(1)
+````
+
+### Archivo conservado: `scripts/sealed_plan.py`
+
+````python
+"""Authenticated encryption of a sensitive Terraform plan for private CI artifacts."""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+
+
+def main():
+    from cryptography.fernet import Fernet
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["seal", "open"])
+    parser.add_argument("source", type=Path)
+    parser.add_argument("destination", type=Path)
+    args = parser.parse_args()
+    cipher = Fernet(os.environ["PLAN_FERNET_KEY"].encode())
+    data = args.source.read_bytes()
+    result = cipher.encrypt(data) if args.action == "seal" else cipher.decrypt(data)
+    args.destination.write_bytes(result)
+    args.destination.chmod(0o600)
+
+
+if __name__ == "__main__":
+    main()
+````
+
+### Archivo conservado: `scripts/submit_batch.py`
+
+````python
+"""Submit through the admission controller; Lambda failures are never successes."""
+import argparse
+import json
+import os
+import time
+
+import boto3
+from botocore.config import Config
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--varieties", default="POP")
+    parser.add_argument("--tuning", default="dev", choices=["smoke", "dev", "prod", "prod_xl"])
+    parser.add_argument("--mode", default="train", choices=["train", "eda"])
+    parser.add_argument("--timeout", type=int, default=28800)
+    parser.add_argument("--retrain-token", default="")
+    parser.add_argument("--s3-data-key", default="BD_HISTORICO_ACUMULADO.xlsx")
+    parser.add_argument("--parallel", type=int, default=1)
+    args = parser.parse_args()
+    result = boto3.client("lambda", config=Config(read_timeout=70, connect_timeout=10,
+                                               retries={"max_attempts": 0})).invoke(
+        FunctionName=f"{os.environ.get('PROJECT', 'ml-training')}-dispatcher",
+        Payload=json.dumps({"varieties": args.varieties, "tuning": args.tuning, "mode": args.mode,
+                            "retrain_token": args.retrain_token, "s3_data_key": args.s3_data_key,
+                            "parallel": args.parallel}).encode())
+    payload = json.load(result["Payload"])
+    if result.get("FunctionError") or result.get("StatusCode") != 200 or payload.get("statusCode") != 200:
+        raise RuntimeError("Submit rechazado o Lambda fallida: " + json.dumps(payload))
+    job_id = payload["body"]["jobId"]
+    print(json.dumps(payload["body"]), flush=True)
+    client = boto3.client("batch")
+    deadline = time.monotonic() + args.timeout
+    while time.monotonic() < deadline:
+        jobs = client.describe_jobs(jobs=[job_id])["jobs"]
+        if not jobs:
+            raise RuntimeError("Job inexistente")
+        if jobs[0]["status"] == "FAILED":
+            raise RuntimeError(f"Batch FAILED: {job_id}")
+        if jobs[0]["status"] == "SUCCEEDED":
+            print("OK", job_id)
+            return
+        time.sleep(15)
+    raise TimeoutError(f"Job aún activo: {job_id}; revisar, no resubmitear")
+
+
+if __name__ == "__main__":
+    main()
+````
+
+### Archivo conservado: `scripts/verify_training_run.py`
+
+Fuente vigente: [guía local #4.6.3](01-local.md#463-helpers--crear-antes-de-task-setup-y-task-build).
+Conservar el archivo creado allí; no existe una segunda implementación productiva.
+
+### Archivo conservado: `tasks/batch.yml`
+
+````yaml
+version: '3'
+tasks:
+  smoke:
+    cmds: ['python -m scripts.submit_batch --varieties {{.VARIETIES | default "POP"}} --tuning smoke']
+  train:
+    cmds: ['python -m scripts.submit_batch --varieties {{.VARIETIES | default "POP"}} --tuning {{.TUNING | default "prod_xl"}}']
+  eda:
+    cmds: ['python -m scripts.submit_batch --varieties {{.VARIETIES | default "POP"}} --mode eda']
+````
+
+### Archivo conservado: `tasks/ecr.yml`
+
+````yaml
+version: '3'
+tasks:
+  build-all:
+    desc: 'Build único + scan bloqueante + SBOM + manifest de cuatro digests'
+    cmds: ['python -m scripts.build_release']
+````
+
+### Archivo conservado: `tasks/infra.yml`
+
+````yaml
+version: '3'
+tasks:
+  init:
+    cmds:
+      - |
+        set -euo pipefail
+        suffix=$(bash scripts/aws-suffix.sh)
+        terraform -chdir={{.TF_DIR}} init -input=false -reconfigure \
+          -backend-config=bucket={{.PROJECT}}-tfstate-${suffix} \
+          -backend-config=key=envs/prod/terraform.tfstate \
+          -backend-config=region={{.REGION}} -backend-config=use_lockfile=true
+  validate-offline:
+    desc: 'Validación local con providers; no consulta backend ni recursos AWS'
+    cmds:
+      - terraform -chdir={{.TF_DIR}} init -backend=false -input=false
+      - terraform fmt -check -recursive infra
+      - terraform -chdir={{.TF_DIR}} validate
+      - terraform -chdir={{.TF_DIR}} test -no-color
+  validate:
+    cmds: [{task: validate-offline}]
+  validate-docs:
+    cmds: ['python -m scripts.check_guide_contracts']
+  plan-release:
+    desc: 'Plan completo con manifest, sin rebuild ni targeting'
+    cmds:
+      - task: init
+      - test -f release/release.auto.tfvars.json
+      - cp release/release.auto.tfvars.json {{.TF_DIR}}/release.auto.tfvars.json
+      - terraform -chdir={{.TF_DIR}} plan -input=false -out=release.tfplan
+      - terraform -chdir={{.TF_DIR}} show -no-color release.tfplan
+  apply-release:
+    desc: 'Aplicar exactamente el plan revisado (CI usa Environment production)'
+    cmds:
+      - test -f {{.TF_DIR}}/release.tfplan
+      - terraform -chdir={{.TF_DIR}} apply -input=false release.tfplan
+  plan:
+    cmds: [{task: plan-release}]
+  apply:
+    cmds: [{task: apply-release}]
+  destroy-plan:
+    cmds:
+      - task: init
+      - terraform -chdir={{.TF_DIR}} plan -destroy -out=destroy.tfplan
+  output:
+    cmds: ['terraform -chdir={{.TF_DIR}} output']
+````
+
+### Archivo conservado: `tasks/lib/snapshot.sh`
+
+````bash
+#!/usr/bin/env bash
+# Sourced from repository root. Propagate every unexpected SDK error.
+latest_snapshot() { python -m scripts.rds_backup latest "$1"; }
+list_snapshots() { python -m scripts.rds_backup list "$1"; }
+backup_now() { python -m scripts.rds_backup ensure "$1" --label "${2:-backup}"; }
+ensure_backup() { python -m scripts.rds_backup ensure "$1" --label "${2:-backup}" --max-age "${3:-0}"; }
+assert_backup_exists() { python -m scripts.rds_backup assert "$1"; }
+resolve_restore_snapshot() { python -m scripts.rds_backup resolve "$1" --snapshot "${2:-}"; }
+prune_snapshots() { python -m scripts.rds_backup prune "$1" --keep "${2:-6}"; }
+````
+
+### Archivo conservado: `tasks/ops.yml`
+
+````yaml
+version: '3'
+tasks:
+  up:
+    cmds: ['python -m scripts.invoke_scheduler start']
+  down:
+    cmds: ['python -m scripts.invoke_scheduler stop']
+  backup-now:
+    cmds: ['python -m scripts.rds_backup ensure {{.RDS_ID}} --label manual']
+  backups:
+    cmds: ['python -m scripts.rds_backup list {{.RDS_ID}}']
+  promote:
+    requires: {vars: [MODEL_NAME, VERSION]}
+    cmds: ['python -m scripts.promote_model {{.MODEL_NAME}} {{.VERSION}}']
+  validate-candidate:
+    requires: {vars: [MODEL_NAME, VERSION]}
+    cmds: ['python -m scripts.promote_model {{.MODEL_NAME}} {{.VERSION}} --validate-only']
+  status:
+    cmds: ['terraform -chdir={{.TF_DIR}} output']
+````
+
+### Archivo conservado: `tests/test_admission_contract.py`
+
+````python
+import importlib
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+import pytest
+
+
+@pytest.fixture
+def dispatcher(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "infra/lambdas"))
+    return importlib.import_module("dispatcher")
+
+
+@pytest.mark.parametrize("payload", [None, [], {"varieties": ""}, {"varieties": ",,"},
+    {"varieties": "INVALID"}, {"varieties": ["POP"]}, {"detail": []},
+    {"varieties": "POP", "parallel": True}, {"varieties": "POP", "parallel": 0},
+    {"varieties": "POP", "tuning": []}, {"varieties": "POP", "mode": "delete"}])
+def test_bad_payload_rejected(dispatcher, payload):
+    with pytest.raises(ValueError):
+        dispatcher.normalize_payload(payload, {"POP", "VENTURA"})
+
+
+def test_semantically_equal_payloads_normalize_identically(dispatcher):
+    assert dispatcher.normalize_payload({"varieties": " pop,POP,VENTURA "}, {"POP", "VENTURA"}) == (
+        dispatcher.normalize_payload({"varieties": "all"}, {"POP", "VENTURA"}))
+
+
+@pytest.fixture
+def admission(dispatcher, monkeypatch):
+    store = {"__control": {"enabled": True}}
+    db = Mock()
+    db.get_item.side_effect = lambda Key, **kw: {"Item": store[Key["request_key"]]} if Key["request_key"] in store else {}
+    def put(Item, **kwargs):
+        store[Item["request_key"]] = Item
+    db.put_item.side_effect = put
+    @contextmanager
+    def lock():
+        yield db
+    monkeypatch.setattr(dispatcher, "locked", lock)
+    s3, batch = Mock(), Mock()
+    s3.head_object.return_value = {"VersionId": "version1"}
+    batch.describe_job_definitions.return_value = {"jobDefinitions": [{"revision": 1,
+        "jobDefinitionArn": "arn:job:1", "containerProperties": {"image": "repo@sha256:"+"a"*64}}]}
+    batch.submit_job.return_value = {"jobId": "job1"}
+    monkeypatch.setattr(dispatcher.boto3, "client", lambda name: {"s3": s3, "batch": batch}[name])
+    for key, value in dict(VARIETIES_ALLOWED="POP", DATA_BUCKET="data", JOB_DEFINITION="job",
+                           PROJECT="proj", JOB_QUEUE_ONDEMAND="od", JOB_QUEUE_SPOT="spot").items():
+        monkeypatch.setenv(key, value)
+    return NS(store=store, s3=s3, batch=batch)
+
+
+def test_duplicate_submission_returns_same_job_with_version_pinned(dispatcher, admission):
+    event = {"varieties": "POP"}
+    assert dispatcher.handler(event, None)["statusCode"] == 200
+    assert dispatcher.handler(event, None)["body"]["deduplicated"] is True
+    admission.batch.submit_job.assert_called_once()
+    submitted = admission.batch.submit_job.call_args.kwargs
+    assert submitted["jobDefinition"] == "arn:job:1"
+    env = {x["name"]: x["value"] for x in submitted["containerOverrides"]["environment"]}
+    assert env["S3_DATA_VERSION_ID"] == "version1"
+    assert env["IMAGE_DIGEST"] == "sha256:" + "a"*64
+
+
+def test_uncertain_submit_is_never_retried(dispatcher, admission):
+    admission.batch.submit_job.side_effect = TimeoutError()
+    with pytest.raises(TimeoutError):
+        dispatcher.handler({"varieties": "POP"}, None)
+    assert dispatcher.handler({"varieties": "POP"}, None)["statusCode"] == 409
+    admission.batch.submit_job.assert_called_once()
+
+
+def test_closed_admission_does_not_submit(dispatcher, admission):
+    admission.store["__control"]["enabled"] = False
+    assert dispatcher.handler({"varieties": "POP"}, None)["statusCode"] == 409
+    admission.batch.submit_job.assert_not_called()
+
+
+def test_unversioned_data_never_submits(dispatcher, admission):
+    admission.s3.head_object.return_value = {}
+    with pytest.raises(RuntimeError, match="versionado"):
+        dispatcher.handler({"varieties": "POP"}, None)
+    admission.batch.submit_job.assert_not_called()
+````
+
+### Archivo conservado: `tests/test_backup_contract.py`
+
+````python
+from unittest.mock import Mock
+
+import pytest
+from botocore.exceptions import ClientError
+
+from scripts.rds_backup import database, ensure_backup, resolve_restore
+
+
+@pytest.mark.parametrize("code", ["AccessDenied", "Throttling", "RequestTimeout"])
+def test_backup_errors_do_not_mean_missing_database(code):
+    client = Mock()
+    client.describe_db_instances.side_effect = ClientError({"Error": {"Code": code}}, "DescribeDBInstances")
+    for action in (database, ensure_backup, resolve_restore):
+        with pytest.raises(ClientError):
+            action(client, "db")
+    client.create_db_snapshot.assert_not_called()
+    client.delete_db_snapshot.assert_not_called()
+
+
+def test_restore_requires_explicit_empty_bootstrap():
+    client = Mock()
+    client.describe_db_instances.side_effect = ClientError(
+        {"Error": {"Code": "DBInstanceNotFound"}}, "DescribeDBInstances")
+    client.get_paginator.return_value.paginate.return_value = [{"DBSnapshots": []}]
+    with pytest.raises(RuntimeError, match="SNAPSHOT=none"):
+        resolve_restore(client, "db")
+    assert resolve_restore(client, "db", "none") == ""
+
+
+def test_snapshot_wait_failure_propagates():
+    client = Mock()
+    client.describe_db_instances.return_value = {"DBInstances": [{"DBInstanceStatus": "available"}]}
+    client.get_paginator.return_value.paginate.return_value = [{"DBSnapshots": []}]
+    client.get_waiter.return_value.wait.side_effect = [None, RuntimeError("timeout")]
+    with pytest.raises(RuntimeError, match="timeout"):
+        ensure_backup(client, "db")
+````
+
+</details>
+
+
+<details>
+<summary>Referencia histórica: teardown que destruía módulos completos (sustituido por pausa con backup)</summary>
+
+No copiar en el flujo vigente: incluía recursos de retención y destruía dependencias de autenticación.
+
+```yaml
+  teardown:
+    desc: "Backup + destroy de modulos volatiles. Preserva storage + network"
+    prompt: "Se tomara un backup del RDS y se destruiran los modulos volatiles. Storage (S3+ECR) y network (VPC) quedan. Continuar?"
+    cmds:
+      - task: down
+        vars: { RELEASE_NET: "false" }
+      - 'echo ">>> [1/4] Backup del RDS ANTES de destruir (obligatorio)..."'
+      - |
+        set -euo pipefail
+        source tasks/lib/snapshot.sh
+        ensure_backup "{{.RDS_ID}}" "backup" "{{.BACKUP_MAX_AGE_MIN}}" >/dev/null
+        echo "Backup disponible; la recuperabilidad se prueba mediante restauración aislada (#8.5)."
+      - 'echo ">>> [2/4] Destroy de modulos volatiles (orden reverso de apply)..."'
+      - |
+        set -euo pipefail
+        source tasks/lib/nuke.sh
+        lift_rds_protection "{{.RDS_ID}}"
+        for mod in {{.VOLATILE_MODULES}}; do
+          echo ">>> terraform destroy -target=$mod"
+          terraform -chdir={{.TF_DIR}} destroy -target=$mod -auto-approve \
+            -var "rds_skip_final_snapshot=true" || {
+            echo "FAIL destroy de $mod fallo. Revisar manualmente."
+            echo "     Tus datos ESTAN a salvo: el backup del paso 1 ya existe."
+            exit 1
+          }
+        done
+      - 'echo ">>> [3/4] Liberando NAT gateway (enable_nat=false)..."'
+      - terraform -chdir={{.TF_DIR}} apply -target=module.network -var enable_nat=false -auto-approve
+      - 'echo ">>> [4/4] Verificando el backup + poda (retencion {{.SNAPSHOT_KEEP}})..."'
+      - |
+        set -euo pipefail
+        source tasks/lib/snapshot.sh
+        assert_backup_exists "{{.RDS_ID}}"
+        prune_snapshots "{{.RDS_ID}}" "{{.SNAPSHOT_KEEP}}"
+      - 'echo "OK teardown completo (NAT liberado). Para volver: task rebuild"'
+      - 'echo "     MLflow registry + forecasts viven en el backup; rebuild los restaura."'
+      - 'echo "     Los artifacts (modelos, reports) siguen intactos en S3."'
+
+  apply-restore:
+    desc: "terraform apply completo restaurando el RDS del ultimo backup si existe. Vars: SNAPSHOT=<id>|none"
+    vars:
+      SNAPSHOT: '{{.SNAPSHOT | default ""}}'
+    cmds:
+      - |
+        set -euo pipefail
+        source tasks/lib/snapshot.sh
+        SNAP=$(resolve_restore_snapshot "{{.RDS_ID}}" "{{.SNAPSHOT}}")
+        if [ -n "$SNAP" ]; then
+          echo ">>> Restaurando RDS desde $SNAP (~5-10 min extra)..."
+          terraform -chdir={{.TF_DIR}} apply -auto-approve \
+            -var "rds_snapshot_identifier=$SNAP"
+        else
+          terraform -chdir={{.TF_DIR}} apply -auto-approve
+        fi
+
+  rebuild:
+    desc: "Re-apply de modulos volatiles + up. RESTAURA el RDS desde el ultimo backup (SNAPSHOT=<id> para fijar uno, SNAPSHOT=none para empezar vacio)"
+    vars:
+      SNAPSHOT: '{{.SNAPSHOT | default ""}}'
+    cmds:
+      - 'echo ">>> Apply completo (modulos volatiles se re-crean, resto no-op)..."'
+      - task: apply-restore
+        vars: { SNAPSHOT: '{{.SNAPSHOT}}' }
+      - task: up
+
+```
+
+</details>
+
+
+<details><summary>Referencia histórica: atajos de purga retirados del flujo activo</summary>
+
+```yaml
+  destroy:
+    desc: "AWS DESTRUCTIVO: backup del RDS, drena Batch, vacia S3/ECR, terraform destroy total"
+    prompt: "Destruira envs/prod (S3 + ECR + RDS + ...). Los artifacts de S3 NO se recuperan. Continuar?"
+    vars:
+      SUFFIX:
+        sh: bash scripts/aws-suffix.sh
+    cmds:
+      - task: ops:down
+      - 'echo ">>> Backup del RDS antes de destruir..."'
+      - |
+        set -euo pipefail
+        source tasks/lib/snapshot.sh
+        ensure_backup "{{.RDS_ID}}" "predestroy" "{{.BACKUP_MAX_AGE_MIN}}" >/dev/null \
+          || echo "AVISO el RDS no existe -> nada que respaldar."
+      - 'echo ">>> Vaciando buckets S3 versionados + purgando ECR..."'
+      - |
+        set -e
+        source tasks/lib/nuke.sh
+        for b in {{.S3_BUCKETS}}; do empty_bucket "{{.PROJECT}}-${b}-{{.SUFFIX}}"; done
+        for r in {{.ECR_REPOS}}; do purge_ecr "$r"; done
+      - 'echo ">>> terraform destroy total..."'
+      - task: infra:destroy
+
+  nuke:
+    desc: "AWS IRREVERSIBLE: destroy + tfstate bucket + OIDC provider"
+    prompt: "NUKE COMPLETO: borra state remoto + OIDC. Despues necesitas re-bootstrap. Continuar?"
+    vars:
+      SUFFIX:
+        sh: bash scripts/aws-suffix.sh
+    cmds:
+      - task: destroy
+      - 'echo ">>> Borrando bucket tfstate + OIDC..."'
+      - |
+        set -e
+        source tasks/lib/nuke.sh
+        empty_bucket "{{.PROJECT}}-tfstate-{{.SUFFIX}}" true
+        delete_oidc
+      - 'echo ""'
+      - 'echo "NUKE COMPLETO. Para volver: task infra:bootstrap + task infra:bootstrap-oidc + task deploy"'
+```
+</details>
+
+
+<details><summary>Runbook histórico de destrucción semanal (referencia, no ejecutar)</summary>
+
+### 8.5 TEAR-DOWN — apagar todo preservando state + datos
+
+**Usalo cuando**: pausás el proyecto días o semanas. **Un solo comando: `task teardown`.**
+Es **reversible** con `task rebuild` (~25-40 min). Deja el costo en ~$1/mes.
+
+> **Para 1-2 noches no uses teardown, usá `task sleep`**: apaga RDS + Fargate sin destruir nada y el
+> `task wake` tarda 5 min en vez de 30.
+
+**Que SE PRESERVA** (no se borra):
+
+- S3 `ml-training-tfstate-XXXXXX` (Terraform state + lockfile efimero)
+- S3 `ml-training-data-XXXXXX` (Excels de input)
+- S3 `ml-training-artifacts-XXXXXX` (modelos serializados + reportes)
+- ECR `ml-training`, `ml-training-mlflow`, `ml-training-api`, `ml-training-ui` (todas las tags)
+- IAM roles (gha-deploy, batch-execution, lambda-exec, ...)
+- OIDC provider de GitHub
+- SNS topic + suscripcion email
+- EventBridge rules (vacias mientras esten apagadas)
+
+**Que SE APAGA / BORRA temporalmente**:
+
+- ECS Fargate services (MLflow + API + UI): `desired_count = 0`
+- RDS instance: **DESTRUIDA** (es parte de `module.mlflow`, uno de los
+  VOLATILE_MODULES). Antes de destruir nada se toma un **backup verificado**
+  (`<project>-mlflow-backup-YYYYMMDDHHMMSS`), y `task rebuild`/`task deploy`
+  **restauran desde ese backup** para recuperar Model Registry + `forecasts`.
+  Ver "Ciclo backup → restauración" mas abajo.
+  (Quien solo *para* el RDS es `task sleep`, no el teardown.)
+- Batch compute environments: `desired_vcpus = 0` (no hay EC2 corriendo)
+- ALB + listener: borrados (se recrean en rebuild — el DNS cambia)
+- NAT Gateway + EIP: **liberados** vía `enable_nat=false` (~$33/mes ahorro), sin destruir el resto de la red
+- Subnets/VPC/SGs: se preservan (el toggle `enable_nat` baja solo el NAT, no `module.network` entero)
+
+**Costo despues del tear-down**: ~$1/mes (S3 + ECR + los backups retenidos; ver matriz #9.3). El tear-down preserva `module.network` (VPC/subnets/SGs) pero **libera el NAT** vía `enable_nat=false` (`terraform apply -target=module.network -var enable_nat=false`), eliminando el ~$33/mes idle. `task rebuild`/`deploy` lo recrean. Al destruirse el RDS tambien desaparece el storage gp3 (~$2.30/mes) y en su lugar se paga solo el backup, facturado sobre datos **usados** (no sobre los 20 GB asignados): centavos para esta base.
+
+#### Comando `task teardown`
+
+```bash
+task teardown
+```
+
+#### Ciclo backup → restauración
+
+Esta es la pieza que hace que apagar y volver a levantar sea **"como si nada
+hubiera pasado"**. Es la sección de referencia del ciclo: #8.6 (rebuild) y #8.7
+(destroy) apuntan acá en vez de repetirla.
+
+##### Vocabulario único
+
+La guía, los taskfiles y los mensajes en pantalla usan **estas tres palabras y
+no sinónimos**. Antes convivían "snapshot final", "snapshot manual", "backup" y
+"restore" para nombrar lo mismo, y eso hacía que dos secciones parecieran
+describir mecanismos distintos:
+
+| Palabra | Qué es exactamente | Dónde vive |
+|---|---|---|
+| **backup** | un snapshot **manual** del RDS | AWS RDS (no es un objeto de S3) |
+| **restaurar** | crear el RDS a partir de un backup (`rds_snapshot_identifier`) | `terraform apply` |
+| **artifacts** | modelos `.joblib` + reports HTML + Excels de entrada | **S3**, fuera de este ciclo |
+
+> [!IMPORTANT]
+> **Los backups de Postgres NO son objetos de S3.** Son snapshots de RDS,
+> almacenamiento gestionado por AWS, y se listan con `task backups` (no con
+> `aws s3 ls`). Lo que sí vive en S3 son los **artifacts**. Son dos mecanismos
+> de persistencia distintos y se pierden por causas distintas — ver la tabla
+> "Qué sobrevive a qué" abajo.
+
+##### Qué sobrevive a qué
+
+| Dato | Dónde vive | `sleep` | `teardown` | `destroy` | `nuke` |
+|---|---|---|---|---|---|
+| MLflow tracking + Model Registry (metadata) | RDS | ✅ vivo | ✅ **backup** | ✅ **backup** (¹) | ✅ backup, pero (²) |
+| Tabla `forecasts` de la API | RDS | ✅ vivo | ✅ **backup** | ✅ **backup** (¹) | ✅ backup, pero (²) |
+| Modelos `.joblib` + reports HTML | S3 `artifacts` | ✅ | ✅ intacto | ❌ **se vacía** | ❌ se vacía |
+| Excels de entrada | S3 `data` | ✅ | ✅ intacto | ❌ **se vacía** | ❌ se vacía |
+| Imágenes de contenedor | ECR | ✅ | ✅ intacto | ❌ purgado | ❌ purgado |
+| Terraform state | S3 `tfstate` | ✅ | ✅ intacto | ✅ intacto | ❌ borrado |
+
+(¹) El backup del RDS sobrevive al `destroy` — los snapshots no son un recurso
+gestionado por Terraform. Pero **el `destroy` sí vacía los buckets de S3**, así
+que los artifacts no vuelven. Restaurar el RDS te devuelve el Registry apuntando
+a artifacts que ya no existen.
+(²) `nuke` corre `purge_secret` de la password master: el backup queda en la
+cuenta sin el secret original; puede restaurarse y luego rotarse el password
+master, pero ya no es un rebuild automático (ver #8.7).
+
+> **Conclusión operativa**: para el ciclo recurrente usá **`teardown` + `rebuild`**,
+> nunca `destroy`. Es el único par que devuelve el sistema completo — metadata y
+> artifacts. `destroy` es para cerrar el proyecto, no para ahorrar.
+
+##### El flujo, de punta a punta
+
+```
+        ┌──────────────── APAGAR (task teardown / destroy) ────────────────┐
+        │  1. ensure_backup    ← backup ANTES de destruir nada, y se       │
+        │                        ESPERA a que quede `available`           │
+        │  2. terraform destroy  (rds_skip_final_snapshot=true: el backup  │
+        │                         ya está tomado y verificado)             │
+        │  3. assert_backup_exists  ← falla ruidosamente si no quedó nada  │
+        │  4. prune_snapshots       ← retención (SNAPSHOT_KEEP, default 6) │
+        └──────────────────────────────────────────────────────────────────┘
+                                      │
+                          backup manual timestamped
+                                      │
+        ┌───────────── LEVANTAR (task deploy / rebuild — mismo camino) ────┐
+        │  5. resolve_restore_snapshot                                     │
+        │       ¿el RDS ya existe?  → no restaura (apply normal)           │
+        │       SNAPSHOT=none       → RDS vacío                            │
+        │       SNAPSHOT=<id>       → ese backup (se valida `available`)   │
+        │       por defecto         → el backup más reciente               │
+        │       no hay ninguno      → RDS vacío, y NO es un error          │
+        │  6. terraform apply -var rds_snapshot_identifier=<id>            │
+        └──────────────────────────────────────────────────────────────────┘
+```
+
+**Dos propiedades de este diseño, y por qué importan:**
+
+1. **El backup se toma ANTES del destroy, no durante.** El `final_snapshot` de
+   `aws_db_instance` se materializa *en medio* del destroy. Si falla ahí —el caso
+   real es el RDS en `stopped` → `InvalidDBInstanceState`— el destroy aborta a la
+   mitad y quedás con la infra rota **y sin backup**. Tomándolo antes y
+   verificándolo, el peor caso pasa a ser "el teardown falló pero tus datos están
+   a salvo". Por eso el destroy corre con `rds_skip_final_snapshot=true`: el
+   backup ya existe, duplicarlo sólo agrega 8 min y storage.
+
+2. **`deploy` y `rebuild` resuelven el backup con la MISMA función.** Antes sólo
+   `rebuild` restauraba; un `destroy` seguido de `task deploy` levantaba un RDS
+   **vacío** aunque el backup estuviera ahí, en silencio. Ahora los dos caminos
+   llaman a `resolve_restore_snapshot()` y dan el mismo resultado.
+
+> [!NOTE]
+> **La primera vez NO hay backups, y es lo esperado.** En una cuenta virgen el
+> `task deploy` inicial crea el RDS **vacío**: nunca hubo un teardown, así que no
+> existe ningún backup. `task backups` sale vacío y eso no es un error.
+>
+> | Momento | Backups en la cuenta | Qué hace `deploy`/`rebuild` |
+> |---|---|---|
+> | 1er `task deploy` (cuenta virgen) | 0 | RDS **vacío** (no hay nada que restaurar) |
+> | 1er `task teardown` | 1 | — |
+> | `deploy`/`rebuild` siguiente | 1 | **restaura** desde ese backup |
+> | ciclos sucesivos | hasta 6 (poda) | restaura el más reciente |
+>
+> `latest_snapshot()` maneja el caso vacío devolviendo string vacío (no falla):
+> el apply corre sin `-var` y crea la instancia limpia. Por eso las mismas tareas
+> sirven para el estreno y para los ciclos posteriores — no hay un "modo primera
+> vez" que recordar.
+
+##### Tres detalles de implementación que **no son opcionales**
+
+1. **La credencial master vive en la raíz**, `infra/envs/prod/rds_secret.tf`, no
+   dentro de `module.mlflow`. Si viviera dentro, el teardown la destruiría junto
+   con el módulo y el rebuild generaría una password NUEVA — que no coincide con
+   la del backup restaurado. MLflow y la API no autenticarían hasta rotar el
+   password o recuperar el secret. Mantenerlo en la raíz evita esa interrupción
+   durante el ciclo normal; no convierte la contraseña en parte del backup. Ver
+   [ADR-009](adr/ADR-009-rds-secret-fuera-del-modulo.md).
+2. **El RDS debe estar `available` para poder respaldarlo.** `ops:down` (que el
+   teardown invoca primero) lo **para**, y AWS rechaza snapshotear una instancia
+   detenida. `ensure_rds_available` (`tasks/lib/nuke.sh`) la re-arranca y espera.
+   Con el backup movido al *pre*-destroy esto dejó de ser un riesgo de pérdida de
+   datos y pasó a ser sólo ~5-10 min de espera.
+3. **`snapshot_identifier` lleva `lifecycle { ignore_changes }`** en
+   `modules/mlflow/rds.tf`. El argumento es *ForceNew*: sin eso, cualquier apply
+   posterior que no repita el mismo `-var` (por ejemplo el apply completo que
+   hace `ops:up` cuando el ALB no existe) vería `""` contra el valor del state y
+   **destruiría y recrearía el RDS**, perdiendo lo restaurado.
+
+##### Tareas de apoyo
+
+```bash
+task backups
+task ops:backup-now
+task ops:verify-backup
+```
+
+##### Implementación
+
+> De los tres bloques de abajo, **solo (a) se pega**: `tasks/lib/snapshot.sh` ya está creado
+> en #4.1.7 y no se vuelve a pegar. (b) y (c) ya vienen integrados en
+> `tasks/ops.yml` (#4.1.6) y en el `Taskfile.yml` raíz (#4.1.8) — acá quedan como referencia
+> de por qué están escritos así.
+
+**(a) Motor de snapshots:** se crea completo en #4.1.7, antes de sus consumidores. Aquí se consulta su comportamiento; no lo vuelvas a copiar.
+
+
+**(b) `tasks/ops.yml`** — `teardown` respalda antes de destruir y verifica despues;
+`rebuild` delega en `apply-restore`, que resuelve el snapshot con `resolve_restore_snapshot`.
+Ya esta escrito asi en #4.1.6, junto con la var `BACKUP_MAX_AGE_MIN` — no hay nada que pegar aca.
+
+**(c) `Taskfile.yml`** — la Oleada C de `deploy` llama a `ops:apply-restore` (el raiz no define
+`TF_DIR`; duplicar el bloque reintroduciria la divergencia que este diseno elimina) y `destroy`
+toma el backup como **primer** paso, antes de vaciar nada. Tambien viene ya integrado en #4.1.8.
+
+
+#### Periodo de gracia de RDS — por que el teardown lo evita
+
+> Esta limitacion aplica a `task sleep` (que **para** el RDS), no al teardown
+> (que lo **destruye**). Se documenta aca porque es la razon principal para
+> preferir teardown en idle largo.
+
+RDS auto-arranca despues de **7 dias** de estar stopped (limitacion AWS). Si la
+instancia arranca sola y nadie la vuelve a parar, se factura completa sin que
+nadie la use. Opciones:
+
+- **Teardown (recomendada para 1+ semana)**: no hay instancia que pueda
+  auto-arrancar. El estado queda en el backup y `task rebuild` lo
+  restaura. Es el flujo automatizado descrito arriba.
+- **Lambda `ml-training-rds-keepstop`** (Parte 3.11): detecta que el RDS
+  arranco solo y lo vuelve a parar (cron cada 6h). Sirve mientras el stack esta
+  meramente dormido, pero **se destruye con el teardown** (es parte de
+  `module.lambdas`), asi que no protege una hibernacion larga hecha con `sleep`
+  + liberacion de red. `tasks/ops.yml::down` lo advierte explicitamente.
+
+### 8.6 REBUILD — volver despues de tear-down
+
+Cuando lo uso: vuelvo de vacaciones, retomo el proyecto, necesito la UI
+de MLflow para mirar runs viejos.
+
+**Precondicion**: la cuenta tiene los recursos preservados del tear-down
+(buckets S3, ECR, IAM, OIDC).
+
+#### Comando `task rebuild`
+
+```bash
+task rebuild
+SNAPSHOT_ID="reemplazar-con-el-id-real"
+task rebuild SNAPSHOT="$SNAPSHOT_ID" # restaura uno específico (ver `task backups`)
+task rebuild SNAPSHOT=none
+```
+
+> [!IMPORTANT]
+> El rebuild restaura **Model Registry + tabla `forecasts`** desde el backup que
+> dejó el teardown. Sin ese restore (comportamiento anterior a esta versión) el
+> apply creaba un RDS **vacío** y el histórico se perdía en silencio.
+> Si el resultado no es el esperado, `task backups` lista los candidatos y
+> `task rebuild SNAPSHOT=<id>` permite elegir otro.
+>
+> **`deploy` y `rebuild` restauran igual.** Comparten `resolve_restore_snapshot()`
+> (#8.5), así que no hay un camino "correcto" y otro que pierde datos. La
+> diferencia es de alcance, no de seguridad: `deploy` además corre el pre-check
+> de drift y re-buildea las 4 imágenes; `rebuild` asume que ya están en ECR.
+>
+> **Ojo si es tu primera vez**: esta sección presupone que ya hubo un teardown.
+> En una cuenta virgen no hay backups y el flujo correcto es `task deploy`
+> (#1.1) — ver la nota "la primera vez NO hay backups" en #8.5.
+
+**Tiempo**: 25-40 min, dominado por el restore del snapshot (~5-10 min) + RDS
+cold start (5 min) + Fargate task launch (~3 min) + ALB target registration (~2 min).
+
+**Lo unico que cambia respecto al stand-up original**: el DNS del ALB.
+Si tenías bookmark, actualizalo. (Si agregaste un dominio custom via Route53 (TLS, hardening),
+el dominio sigue igual; sólo el record A apunta al nuevo ALB.)
+
+> [!IMPORTANT]
+> **Ese DNS nuevo hay que publicarlo en GitHub o el CI queda apuntando al viejo.** `task rebuild`
+> ya lo intenta al final (`ops:publish-alb-var`), pero es best-effort: si `gh` no estaba
+> autenticado, imprime el comando y sigue. Verificá con `gh variable get MLFLOW_ALB_DNS` que
+> coincida con `terraform -chdir=infra/envs/prod output -raw alb_dns`. El detalle de por qué esa
+> variable manda sobre el output está en #6.2.
+
+### 8.7 DESTROY — eliminar TODO de la cuenta AWS
+
+> [!CAUTION]
+> **Operación irreversible**. `task destroy` borra buckets S3 (incluido
+> `tfstate`), repos ECR (todas las tags), la instancia RDS (Model Registry
+> completo), los IAM roles y el OIDC provider. Pide confirmación textual
+> **dos veces** (dos prompts y/n de Task). Antes de correrlo: hacer los 3
+> backups de la sub-sección siguiente (export Registry → JSON, snapshot
+> manual RDS, export tfstate) — sin ellos no hay forma de recuperar.
+>
+> **Ojo con la credencial**: nunca exportes el password a `/tmp` ni lo subas como
+> objeto S3. Para una migración, conserva el secret en un stack de custodia
+> independiente con KMS y permisos mínimos, o restaura el snapshot y rota el
+> password master con RDS antes de conectar aplicaciones. Un snapshot no queda
+> “inservible” por haber eliminado el secret; el password puede restablecerse.
+
+> [!IMPORTANT]
+> **`destroy` NO es "teardown pero más".** Es la diferencia entre pausar y
+> cerrar, y se confunde justamente porque el RDS se comporta igual en los dos:
+>
+> | | `teardown` | `destroy` |
+> |---|---|---|
+> | Backup del RDS antes de destruir | ✅ | ✅ |
+> | `deploy`/`rebuild` restauran ese backup | ✅ | ✅ |
+> | Artifacts en S3 (modelos, reports) | ✅ **intactos** | ❌ **buckets vaciados** |
+> | Excels de entrada en S3 | ✅ intactos | ❌ vaciados |
+> | Imágenes en ECR | ✅ intactas | ❌ purgadas |
+> | Credencial master del RDS | ✅ se preserva | ❌ `purge_secret` |
+>
+> O sea: tras un `destroy`, `task deploy` **sí** te devuelve el Model Registry —
+> pero apuntando a `.joblib` y reports que ya no existen si no los archivaste.
+> La credencial se rota después del restore; los artifacts sí deben copiarse o
+> regenerarse.
+>
+> **Para el ciclo recurrente de prender/apagar usá `teardown` (#8.5), nunca
+> `destroy`.**
+
+Cuando lo uso: cierre del proyecto, migracion a otra cuenta, hard reset
+para empezar de cero.
+
+> **Nota importante**: esta seccion solo aplica si ya estuviste operando
+> el sistema por un tiempo y queres salir. En el stand-up inicial (Parte
+> 1.1) no hay nada que respaldar — los backups de abajo presuponen que
+> tenes modelos registrados, una RDS poblada y un Terraform state con
+> recursos. Si no tenes nada de eso, salta directo al comando.
+
+**ATENCION**: esto borra:
+
+- TODOS los buckets S3 (incluido tfstate — perdes el historial de cambios
+  de Terraform; los modelos en `s3://artifacts/`; los Excels en `s3://data/`)
+- TODOS los repos ECR (perdes todas las tags / versiones de imagenes)
+- RDS instance + snapshots automaticos (perdes el Model Registry entero —
+  todas las versiones, transitions, tags)
+- IAM roles + OIDC provider (proximo deploy desde GHA va a fallar hasta
+  recrear)
+- VPC + NAT + ALB + Fargate + Batch + Lambdas + EventBridge + SNS +
+  CloudWatch alarms + log groups
+
+**ANTES de destruir, archivar esto fuera del proyecto** (el RDS lo respalda
+`task destroy` solo; lo demás no lo respalda nadie):
+
+```bash
+export ARCHIVE_BUCKET="${PROJECT}-archive-${ACCOUNT_SUFFIX}"
+if ! aws s3api head-bucket --bucket "${ARCHIVE_BUCKET}" 2>/dev/null; then
+  aws s3api create-bucket --bucket "${ARCHIVE_BUCKET}" --region "${AWS_DEFAULT_REGION}"
+  aws s3api put-bucket-versioning --bucket "${ARCHIVE_BUCKET}" \
+    --versioning-configuration Status=Enabled
+  aws s3api put-bucket-encryption --bucket "${ARCHIVE_BUCKET}" \
+    --server-side-encryption-configuration \
+    '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+  aws s3api put-public-access-block --bucket "${ARCHIVE_BUCKET}" \
+    --public-access-block-configuration \
+    'BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true'
+fi
+
+export MLFLOW_TRACKING_URI="http://$(task infra:output-raw NAME=alb_dns)/"
+mlflow models search > artifacts/model-registry-export.json
+aws s3 cp artifacts/model-registry-export.json \
+  "s3://${ARCHIVE_BUCKET}/ml-training-$(date +%Y-%m-%d)/"
+
+task ops:backup-now       # snapshot del RDS (espera a que quede available)
+
+aws s3 sync "s3://ml-training-artifacts-${ACCOUNT_SUFFIX}/" \
+  "s3://${ARCHIVE_BUCKET}/ml-training-$(date +%Y-%m-%d)/artifacts/"
+aws s3 sync "s3://ml-training-data-${ACCOUNT_SUFFIX}/" \
+  "s3://${ARCHIVE_BUCKET}/ml-training-$(date +%Y-%m-%d)/data/"
+
+cd infra/envs/prod
+terraform state pull > /tmp/tfstate-final-backup.json
+aws s3 cp /tmp/tfstate-final-backup.json \
+  "s3://${ARCHIVE_BUCKET}/ml-training-$(date +%Y-%m-%d)/"
+rm -f /tmp/tfstate-final-backup.json
+cd ../../..
+```
+
+> **Por que un bucket separado**: `task destroy` borra todos los buckets
+> del proyecto (`ml-training-data-*`, `ml-training-artifacts-*`,
+> `ml-training-tfstate-*`). Si pusieras los backups ahi, se borrarian
+> en el mismo apply. El `${PROJECT}-archive-${ACCOUNT_SUFFIX}` queda
+> intacto porque Terraform no lo conoce.
+
+#### Comando `task destroy`
+
+```bash
+task destroy
+```
+
+**Tiempo**: 30-45 min, dominado por el vaciado de buckets versionados
+(cada modelo es ~10 MB con N versions).
+
+### 8.8 Verificar que NO quedo nada (post-destroy)
+
+> [!IMPORTANT]
+> `terraform destroy` **no deja la cuenta perfectamente limpia**. Hay residuos
+> que no viven en el state y que por lo tanto nadie borra. Correr **siempre**:
+>
+> ```bash
+> task infra:verify-clean              # audita 20 categorias; exit 1 si queda algo
+> task infra:verify-clean PURGE=true   # ademas borra los residuos borrables
+> ```
+
+Que se queda atras y por que:
+
+| Residuo | Por que sobrevive | Cuesta? |
+|---|---|---|
+| **Task definitions ECS INACTIVE** | `destroy` las *deregistra*, no las borra; quedan listadas para siempre | No, pero ensucian |
+| **Snapshots RDS finales** | Sobreviven **a proposito** (`skip_final_snapshot=false`) | Si, por GB usado |
+| **Target groups / DB subnet groups** | Solo si un destroy fallo a la mitad: nombre fijo, fuera del state | No, pero **rompen el proximo deploy** con `already exists` |
+| **Secrets en pending deletion** | Recovery window de 30 dias | No |
+
+Detalles verificados el **2026-07-20** ejecutando el ciclo completo:
+
+- Borrar task definitions es `aws ecs delete-task-definitions` — **PLURAL**. El
+  singular `delete-task-definition` **no existe**; si se ignora el stderr falla
+  en silencio y parece que funciono. Acepta hasta 10 ARNs por llamada.
+- Tras un `nuke`, los snapshots quedan pero su secret fue purgado -> son
+  **irrestaurables**. Si no vas a volver, borralos (`PURGE=true` lo hace).
+- Un destroy a medias dejo huerfanos `<project>-tg-api`, `<project>-tg-mlflow`
+  y el subnet group `<project>-rds-subnets`; el siguiente `deploy` fallo con
+  `already exists` hasta borrarlos.
+
+> **Ojo al auditar a mano**: `task infra:verify-clean` filtra por el prefijo
+> `{{.PROJECT}}`. Recursos de **otros** proyectos en la misma cuenta (EIPs,
+> instancias EC2, etc.) apareceran en un `aws ec2 describe-*` generico pero **no
+> son de este stack** — comprobar el tag `Project` antes de borrar nada.
+
+---
+
+
+</details>
+
+
+<details><summary>Workflow histórico de destrucción (reemplazado por operations.yml)</summary>
+
+### 6.5 `destroy.yml` — 3 modos (TEAR-DOWN / DESTROY / NUKE)
+
+**Creá `.github/workflows/destroy.yml`** con el archivo de #6.5.2, pero **no lo ejecutes ahora**:
+solo se dispara a mano y el único modo del ciclo semanal es **TEAR-DOWN**. DESTROY y NUKE se corren
+cuando terminaste el proyecto.
+
+| Modo | Que destruye | Que preserva | Reversible con |
+|---|---|---|---|
+| **TEAR-DOWN** | Los 8 de `VOLATILE_MODULES` (mlflow, api, ui, batch, lambdas, monitoring, scheduler, cicd) + libera el NAT (`enable_nat=false`) | S3 + ECR + network (VPC/subnets/SGs, sin NAT) + tfstate + OIDC + `consumer_iam` (IAM, cuesta $0) | `task rebuild` (~25-40 min: restaura el RDS del backup; artifacts intactos en S3). Costo restante: ~$1/mes. |
+| **DESTROY** | TODOS los modulos administrados (incluye storage). Vacia buckets versionados + purga ECR antes del `terraform destroy`. | tfstate bucket + OIDC provider | Re-crear via `task deploy`. Costo: $0/mes. |
+| **NUKE** | DESTROY + tfstate bucket + OIDC provider. Cuenta limpia. | Nada | Re-bootstrap desde cero (Parte 2). |
+
+#### 6.5.1 Doble salvaguarda
+
+```
+┌─ Salvaguarda 1: input textual ────────────────────────────┐
+│  El campo "confirmar" requiere escribir literalmente:     │
+│                                                           │
+│     DESTRUIR-ML-TRAINING                                  │
+│                                                           │
+│  El `if:` matchea string-exacto. Cualquier variacion      │
+│  (lowercase, abreviado, espacios) -> conclusion=skipped.  │
+└───────────────────────────────────────────────────────────┘
+                        │
+                        ▼
+┌─ Salvaguarda 2: environment approval ─────────────────────┐
+│  `environment: production` requiere que un reviewer       │
+│  clickee "Approve and deploy" antes de que arranque.      │
+│  Ultima ventana para cancelar si elegiste mal el modo.    │
+└───────────────────────────────────────────────────────────┘
+```
+
+#### 6.5.2 Archivo completo `.github/workflows/destroy.yml`
+
+```yaml
+name: Destroy
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmar:
+        description: 'Escribe exactamente: DESTRUIR-ML-TRAINING'
+        required: true
+        type: string
+      modo:
+        description: 'TEAR-DOWN (preserva storage) | DESTROY (borra storage, preserva tfstate+OIDC) | NUKE (borra TODO)'
+        required: true
+        default: TEAR-DOWN
+        type: choice
+        options: [TEAR-DOWN, DESTROY, NUKE]
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: destroy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  destroy:
+    if: ${{ inputs.confirmar == 'DESTRUIR-ML-TRAINING' }}
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_GHA_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: 1.10.5 }
+      - uses: arduino/setup-task@v2
+        with: { version: 3.x, repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+
+      - id: lambdas
+        run: |
+          FNS=$(aws lambda list-functions \
+            --query 'Functions[?starts_with(FunctionName, `ml-training-`)].FunctionName' \
+            --output text || true)
+          echo "fns=${FNS}" >> $GITHUB_OUTPUT
+
+      - name: TEAR-DOWN (volatiles, preserva storage + network)
+        if: ${{ inputs.modo == 'TEAR-DOWN' }}
+        env:
+          AWS_DEFAULT_REGION:   ${{ vars.AWS_REGION }}
+          PROJECT:              ${{ vars.PROJECT }}
+          TF_VAR_alert_email:   ${{ vars.ALERT_EMAIL }}
+          TF_VAR_github_org:    ${{ github.repository_owner }}
+          TF_VAR_github_repo:   ${{ github.event.repository.name }}
+          TF_VAR_consumer_org:  ${{ vars.CONSUMER_ORG }}
+          TF_VAR_consumer_repo: ${{ vars.CONSUMER_REPO }}
+        run: task --yes teardown
+
+      - name: DESTROY (todos los modulos, preserva tfstate + OIDC)
+        if: ${{ inputs.modo == 'DESTROY' }}
+        env:
+          AWS_DEFAULT_REGION:   ${{ vars.AWS_REGION }}
+          PROJECT:              ${{ vars.PROJECT }}
+          TF_VAR_alert_email:   ${{ vars.ALERT_EMAIL }}
+          TF_VAR_github_org:    ${{ github.repository_owner }}
+          TF_VAR_github_repo:   ${{ github.event.repository.name }}
+          TF_VAR_consumer_org:  ${{ vars.CONSUMER_ORG }}
+          TF_VAR_consumer_repo: ${{ vars.CONSUMER_REPO }}
+        run: task --yes destroy
+
+      - name: NUKE (TODO + tfstate + OIDC)
+        if: ${{ inputs.modo == 'NUKE' }}
+        env:
+          AWS_DEFAULT_REGION:   ${{ vars.AWS_REGION }}
+          PROJECT:              ${{ vars.PROJECT }}
+          TF_VAR_alert_email:   ${{ vars.ALERT_EMAIL }}
+          TF_VAR_github_org:    ${{ github.repository_owner }}
+          TF_VAR_github_repo:   ${{ github.event.repository.name }}
+          TF_VAR_consumer_org:  ${{ vars.CONSUMER_ORG }}
+          TF_VAR_consumer_repo: ${{ vars.CONSUMER_REPO }}
+        run: task --yes nuke
+
+      - name: Limpiar log groups Lambda (cleanup post-destroy)
+        if: ${{ always() && inputs.modo != 'TEAR-DOWN' && steps.lambdas.outputs.fns != '' }}
+        run: |
+          for FN in ${{ steps.lambdas.outputs.fns }}; do
+            LG="/aws/lambda/${FN}"
+            if aws logs describe-log-groups --log-group-name-prefix "$LG" \
+                 --query "logGroups[?logGroupName=='$LG'].logGroupName" --output text \
+                 | grep -q "$LG"; then
+              aws logs delete-log-group --log-group-name "$LG"
+              echo "Borrado: $LG"
+            fi
+          done
+
+      - name: Verificacion post-operacion
+        if: ${{ always() }}
+        run: |
+          echo "=== EC2 con tag Project=ml-training ==="
+          aws ec2 describe-instances \
+            --filters "Name=tag:Project,Values=ml-training" \
+                      "Name=instance-state-name,Values=running,pending,stopping,stopped" \
+            --query 'Reservations[].Instances[].InstanceId' --output text || true
+          echo ""
+          echo "=== RDS ==="
+          aws rds describe-db-instances \
+            --query "DBInstances[?contains(DBInstanceIdentifier,'ml-training')].DBInstanceIdentifier" \
+            --output text || true
+          echo ""
+          echo "=== Fargate services ==="
+          aws ecs list-services --cluster ml-training-cluster \
+            --query 'serviceArns' --output text 2>/dev/null || echo "(cluster destruido)"
+          echo ""
+          echo "=== ALB ==="
+          aws elbv2 describe-load-balancers \
+            --query "LoadBalancers[?contains(LoadBalancerName,'ml-training')].LoadBalancerName" \
+            --output text || true
+          echo ""
+          echo "=== ECR ==="
+          aws ecr describe-repositories \
+            --query "repositories[?contains(repositoryName,'ml-training')].repositoryName" \
+            --output text 2>/dev/null || echo "(sin repos)"
+          echo ""
+          echo "=== S3 buckets ==="
+          aws s3 ls | grep ml-training || echo "(sin buckets)"
+          echo ""
+          echo "=== OIDC provider ==="
+          aws iam list-open-id-connect-providers \
+            --query "OpenIDConnectProviderList[?contains(Arn, 'token.actions.githubusercontent.com')].Arn" \
+            --output text || echo "(sin OIDC provider)"
+```
+
+> **Errores tipicos del destroy**:
+>
+> | Sintoma | Causa | Solucion |
+> |---|---|---|
+> | `BucketNotEmpty` | Bucket S3 con versioning + objetos no vaciados | `task destroy` ya purga con `--all-versions`. Si persiste, re-correr. |
+> | `RepositoryHasImages` (ECR) | ECR repo con imagenes y `force_delete=false` | `task destroy` ya borra antes. Verificar `force_delete=true` en `module.storage`. |
+> | `DependencyViolation: Network interface in use` | Lambdas con ENIs activos (AWS los libera lento) | Esperar 15 min y re-correr. |
+> | Workflow status=skipped sin razon | `confirmar` no matcheo exacto | Texto debe ser `DESTRUIR-ML-TRAINING` (case-sensitive, sin espacios). |
+
+> **Checkpoint**: probar la salvaguarda textual sin destruir nada:
+> ```bash
+> # Texto incorrecto -> debe skippear
+> gh workflow run destroy.yml -f confirmar=destruir -f modo=TEAR-DOWN
+> gh run list --workflow=destroy.yml --limit 1   # esperado: skipped
+> ```
+> NUNCA pruebes DESTROY o NUKE la primera vez salvo que ya hayas terminado el proyecto.
+
+
+</details>

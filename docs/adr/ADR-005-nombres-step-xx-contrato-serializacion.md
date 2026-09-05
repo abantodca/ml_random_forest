@@ -2,7 +2,7 @@
 
 **Estado:** accepted
 **Número asignado:** 2026-07-20, en la reorganización documental. La decisión y su rationale ya
-existían (`README.md:419-424`, `CLAUDE.md:107-108`, `CONTRIBUTING.md:57-58`); lo que no existía era
+existían (secciones de serialización/invariantes en `README.md`, `CLAUDE.md` y `CONTRIBUTING.md`); lo que no existía era
 el número.
 
 ## Contexto
@@ -11,7 +11,7 @@ Los módulos del pipeline se llaman `step_01_load`, `step_02_clean`, `step_03_fe
 `step_04_train`, `step_05_evaluate`, `step_06_track`. Es un naming inusual —normalmente uno llamaría
 a esas carpetas `loading/`, `cleaning/`, `features/`— y periódicamente alguien propone "limpiarlo".
 
-`README.md:419-424` da los tres motivos por los que no:
+La sección de serialización de `README.md` da los tres motivos por los que no:
 
 > "Los módulos `step_XX_verbo/` codifican el orden del pipeline en el propio nombre — el lector
 > entiende la secuencia sin abrir un diagrama. Se mantienen así por:
@@ -53,8 +53,9 @@ de path**. Un refactor solo puede mover privados y helpers, re-exportándolos de
 **Regla operativa derivada:** el refactor de `step_03_features/lag_features.py` está especificado
 como *"cómputo puro → `_lag_compute.py`; **`LagFeatureTransformer` NO se mueve** (su path está
 horneado en `.joblib`)"*, con riesgo **alto** y condicionado a un test de pickle verde antes y
-después. Ver [ADR-008](ADR-008-ci-sin-tests-todavia.md): ese test ya no existe, así que ese refactor
-hoy **no es ejecutable como está especificado**.
+después. El contrato volvió a estar cubierto por la suite de
+[ADR-010](ADR-010-suite-contratos-obligatoria.md); el refactor solo es ejecutable conservando ese
+test verde antes y después.
 
 ## Alternativas descartadas
 
@@ -62,7 +63,7 @@ hoy **no es ejecutable como está especificado**.
 |---|---|
 | Renombrar a `loading/`, `features/`, … | Rompe todos los `.joblib` serializados y todos los imports. *"El costo supera al beneficio"* |
 | Prefijo numérico puro (`01_load`) | Python no permite módulos que empiecen con dígito |
-| Vendorizar una copia de `src/` dentro de `api/` | Deriva silenciosa entre el código que entrena y el que sirve (`CLAUDE.md:93-95`) |
+| Vendorizar una copia de `src/` dentro de `api/` | Deriva silenciosa entre el código que entrena y el que sirve (invariante `src/` única fuente en `CLAUDE.md`) |
 
 ## Dónde vive en el código
 

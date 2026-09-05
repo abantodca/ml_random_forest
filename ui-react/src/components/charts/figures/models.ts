@@ -13,19 +13,20 @@ import { AXIS_TEXT, TITLE_TEXT, emptyStateAnnotation, mergeLayout } from '../the
 
 export interface HeatmapInput {
   names: readonly string[];
-  maeVals: readonly number[];
-  r2Vals: readonly number[];
-  mapeVals?: readonly number[];
+  maeVals: readonly (number | null)[];
+  r2Vals: readonly (number | null)[];
+  mapeVals?: readonly (number | null)[];
   emptyMessage?: string;
 }
 
 /** Normaliza una fila a 0..1 para que el color sea comparable dentro de la metrica. */
-function normalizeRow(values: readonly number[]): number[] {
+function normalizeRow(values: readonly (number | null)[], higherIsBetter: boolean): (number | null)[] {
   if (values.length === 0) return [];
-  const min = Math.min(...values);
-  const max = Math.max(...values);
+  const valid = values.filter((v): v is number => v !== null);
+  const min = Math.min(...valid);
+  const max = Math.max(...valid);
   const span = max - min;
-  return values.map((value) => (span === 0 ? 0.5 : (value - min) / span));
+  return values.map(value => value === null ? null : span === 0 ? 0.5 : higherIsBetter ? (value-min)/span : (max-value)/span);
 }
 
 export function buildMetricsHeatmap({
@@ -39,24 +40,27 @@ export function buildMetricsHeatmap({
   const rows = isEmpty ? [[0], [0]] : [[...maeVals], [...r2Vals], ...(mapeVals ? [[...mapeVals]] : [])];
   const yLabels = isEmpty
     ? ['Error medio', 'R²']
-    : ['Error medio', 'R²', ...(mapeVals ? ['Error %'] : [])];
+    : ['MAE ↓', 'R² ↑', ...(mapeVals ? ['MAPE ↓'] : [])];
   const xLabels = isEmpty ? ['—'] : [...names];
 
   return {
     data: [
       {
         type: 'heatmap',
-        z: rows.map(normalizeRow),
+        z: rows.map((row,index) => normalizeRow(row,index === 1)),
+        zmin: 0, zmax: 1,
         x: xLabels,
         y: yLabels,
         // Rampa secuencial de un solo tono (indigo), claro → oscuro.
         colorscale: [
           [0.0, '#EEF2FF'],
-          [0.35, '#C7D2FE'],
-          [0.7, '#818CF8'],
-          [1.0, '#4F46E5'],
+          [0.35, '#E0E7FF'],
+          [0.7, '#C7D2FE'],
+          [1.0, '#A5B4FC'],
         ],
-        showscale: false,
+        showscale: true,
+        colorbar: {title: {text: 'Mejor posición'}, tickvals: [0,1], ticktext: ['Menor','Mayor']},
+        hoverongaps: false,
         text: rows,
         texttemplate: isEmpty ? '' : '%{text:.2f}',
         textfont: { size: 12, color: TITLE_TEXT, family: 'Inter, sans-serif' },
@@ -67,7 +71,7 @@ export function buildMetricsHeatmap({
     ],
     layout: mergeLayout({
       height: 220,
-      margin: { l: 92, r: 20, t: 20, b: 40 },
+      margin: { l: 92, r: 100, t: 20, b: 40 },
       xaxis: { title: { text: '' }, tickfont: { size: 11, color: AXIS_TEXT }, side: 'bottom' },
       yaxis: { tickfont: { size: 11, color: AXIS_TEXT }, autorange: 'reversed' },
       ...(emptyMessage ? { annotations: [emptyStateAnnotation(emptyMessage)] } : {}),

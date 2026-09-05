@@ -82,10 +82,11 @@ class LOFOutlierScorer(BaseEstimator, TransformerMixin):
     def fit(self, X: pd.DataFrame, y=None) -> LOFOutlierScorer:
         cols = self._resolve_cols(X)
         self.numeric_cols_ = cols
+        self.medians_ = X[cols].median(numeric_only=True).fillna(0.0)
 
         X_num = X[cols].copy()
         if X_num.isna().any().any():
-            X_num = X_num.fillna(X_num.median(numeric_only=True))
+            X_num = X_num.fillna(self.medians_)
 
         self.scaler_ = RobustScaler()
         X_scaled = self.scaler_.fit_transform(X_num)
@@ -106,7 +107,8 @@ class LOFOutlierScorer(BaseEstimator, TransformerMixin):
 
         X_num = X[cols].copy()
         if X_num.isna().any().any():
-            X_num = X_num.fillna(X_num.median(numeric_only=True))
+            # No estimar medianas con otras filas de la petición.
+            X_num = X_num.fillna(getattr(self, "medians_", 0.0))
         X_scaled = self.scaler_.transform(X_num)
 
         scores = self.lof_.score_samples(X_scaled)

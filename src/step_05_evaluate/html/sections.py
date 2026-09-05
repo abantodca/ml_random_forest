@@ -566,6 +566,9 @@ def _ci_table_html(mae_ci, mape_ci, r2_ci) -> str:
         f"<table class='backends-table'>"
         f"<thead><tr><th>Métrica</th><th>Valor</th><th>IC 95%</th></tr></thead>"
         f"<tbody>{ci_rows}</tbody></table>"
+        "<p>Bootstrap por filas: intervalo descriptivo bajo independencia. "
+        "OOF no elimina la dependencia entre fechas o campañas; estos intervalos "
+        "no acreditan por sí solos una mejora futura.</p>"
     )
 
 

@@ -9,11 +9,12 @@
 
 import { Banner, CardGrid, Metric, PageHeader, SectionTitle } from '@/components/layout/primitives';
 import { config } from '@/core/config';
-import { useHealth } from '@/hooks/useHealth';
-import { Spinner } from '@/components/ui/controls';
+import { useHealth, useReloadModels } from '@/hooks/useHealth';
+import { Button, Spinner } from '@/components/ui/controls';
 
 export function SystemPage() {
-  const { data: health, isPending } = useHealth();
+  const { data: health, isPending, dataUpdatedAt } = useHealth();
+  const reload = useReloadModels();
 
   return (
     <>
@@ -22,6 +23,16 @@ export function SystemPage() {
         subtitle="Estado de los servicios que sostienen el pronóstico y qué deja de funcionar si alguno cae."
       />
 
+      <p className="caption">Consulta de salud: {dataUpdatedAt ? new Date(dataUpdatedAt).toLocaleString('es-CO') : 'Pendiente'}. Estado actual; sin historial de disponibilidad.</p>
+      <SectionTitle>Observabilidad del modelo</SectionTitle>
+      <CardGrid columns={3}>
+        <Metric label="Latencia y tasa de errores" value="No disponible" foot="No hay series operativas expuestas en este contrato." />
+        <Metric label="Frescura de entradas y reales" value="No disponible" foot="Requiere timestamps de ingestión y objetivos de frescura." />
+        <Metric label="Última promoción / run servido" value="No disponible" foot="La cantidad de modelos cargados no identifica el run servido." />
+      </CardGrid>
+      <SectionTitle>Operación</SectionTitle>
+      <p className="caption">Recargar relee el registry y puede cambiar las versiones en memoria. Revise la promoción antes de ejecutarlo.</p>
+      <Button loading={reload.isPending} onClick={() => reload.mutate()}>Recargar modelos desde registry</Button>
       {isPending ? <Spinner text="Consultando el backend…" /> : null}
 
       {!isPending && !health ? (

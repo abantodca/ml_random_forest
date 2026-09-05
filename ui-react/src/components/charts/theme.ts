@@ -1,9 +1,7 @@
 /**
  * Tema compartido por todas las figuras de Plotly.
  *
- * - `SERIE_1/2/3` pasaron el validador de paleta (peor par CVD ΔE 9.2). Tope de
- *   3 series: la tercera baja de 3:1 de contraste, asi que solo se usa con
- *   leyenda + tabla equivalente.
+ * - Marcas principales y referencias con contraste sobre superficie blanca.
  * - Los colores de estado (verde/ambar/rojo) NO son series: usarlos para "Real"
  *   haria mentir al verde. Real va en la ranura 2 (naranja).
  * - Par divergente `SERIE_1 ↔ SERIE_NEG` con cero neutro, para magnitudes con signo.
@@ -16,9 +14,9 @@ import type { PlotlyLayout } from 'plotly.js-dist-min';
 
 export const SERIE_1 = '#4F46E5'; // identidad principal — proyectado
 export const SERIE_2 = '#EB6834'; // segunda serie — real
-export const SERIE_3 = '#1BAF7A'; // tercera serie (con leyenda + tabla)
+export const SERIE_3 = '#13855D'; // tercera serie (con leyenda + tabla)
 export const SERIE_NEG = '#E34948'; // polo calido del par divergente
-export const SERIE_MUTED = '#94A3B8'; // contexto / de-enfasis
+export const SERIE_MUTED = '#64748B'; // contexto / de-enfasis
 
 /* ── Cromo ───────────────────────────────────────────────────────────────── */
 
@@ -33,8 +31,8 @@ const AXIS_BASE = {
   zeroline: false,
   showline: false,
   ticks: '',
-  tickfont: { size: 10, color: AXIS_TEXT },
-  title: { font: { size: 11, color: AXIS_TEXT } },
+  tickfont: { size: 12, color: AXIS_TEXT },
+  title: { font: { size: 12, color: AXIS_TEXT } },
   automargin: true,
 };
 
@@ -44,7 +42,7 @@ export const BASE_LAYOUT: PlotlyLayout = {
   font: { family: 'Inter, sans-serif', color: '#1F2739', size: 12 },
   margin: { l: 54, r: 20, t: 46, b: 38 },
   title: {
-    font: { family: 'Inter, sans-serif', size: 13, color: TITLE_TEXT },
+    font: { family: 'Inter, sans-serif', size: 14, color: TITLE_TEXT },
     x: 0,
     xref: 'paper',
     xanchor: 'left',
@@ -53,7 +51,7 @@ export const BASE_LAYOUT: PlotlyLayout = {
     pad: { l: 4, b: 10 },
   },
   legend: {
-    font: { size: 11, color: '#414C63' },
+    font: { size: 12, color: '#414C63' },
     bgcolor: 'rgba(0,0,0,0)',
     bordercolor: 'rgba(0,0,0,0)',
     borderwidth: 0,
@@ -100,7 +98,7 @@ export function hexToRgb(hexColor: string): string {
 /** Titulo interno de la figura (solo cuando la seccion no lo dice ya). */
 export const chartTitle = (text: string) => ({
   text,
-  font: { size: 13, color: TITLE_TEXT, weight: 600 },
+  font: { size: 14, color: TITLE_TEXT, weight: 600 },
   x: 0.01,
 });
 
@@ -110,14 +108,14 @@ export const horizontalLegend = () => ({
   y: -0.2,
   x: 0,
   xanchor: 'left',
-  font: { size: 11, color: '#414C63' },
+  font: { size: 12, color: '#414C63' },
   bgcolor: 'rgba(0,0,0,0)',
 });
 
 /** Ejes con titulo. */
 export const axes = (xtitle = '', ytitle = ''): PlotlyLayout => ({
-  xaxis: { ...AXIS_BASE, title: { text: xtitle, font: { size: 11, color: AXIS_TEXT } } },
-  yaxis: { ...AXIS_BASE, title: { text: ytitle, font: { size: 11, color: AXIS_TEXT } } },
+  xaxis: { ...AXIS_BASE, title: { text: xtitle, font: { size: 12, color: AXIS_TEXT } } },
+  yaxis: { ...AXIS_BASE, title: { text: ytitle, font: { size: 12, color: AXIS_TEXT } } },
 });
 
 /** Anotacion central de "sin datos". */
@@ -128,7 +126,7 @@ export const emptyStateAnnotation = (message: string) => ({
   x: 0.5,
   y: 0.5,
   showarrow: false,
-  font: { size: 13, color: AXIS_TEXT },
+  font: { size: 14, color: AXIS_TEXT },
   bgcolor: 'rgba(255,255,255,0.9)',
   borderpad: 10,
 });

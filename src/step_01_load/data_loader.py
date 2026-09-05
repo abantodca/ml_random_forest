@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from src.config import (
@@ -24,6 +25,7 @@ from src.config import (
     RARE_MIN_COUNT_FLOOR,
     RARE_MIN_COUNT_FRAC,
     RAW_FEATURE_COLUMNS,
+    STRICT_DATA_VALIDATION,
     TARGET,
     TRAINING_FILE,
     USELESS_COLUMNS,
@@ -45,6 +47,8 @@ def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Quita espacios en blanco a los nombres de columna (defensivo)."""
     df = df.copy()
     df.columns = [str(c).strip() for c in df.columns]
+    if df.columns.duplicated().any():
+        raise ValueError("Columnas duplicadas después de normalizar los nombres")
     return df
 
 
@@ -60,6 +64,61 @@ def _resolve_default_sheet() -> str:
     if not raw or raw.lower() == "all":
         return raw
     return raw.split(",", 1)[0].strip()
+
+
+def _filter_valid_target_rows(df: pd.DataFrame, sheet_name: str) -> pd.DataFrame:
+    """Descarta targets ausentes, no numéricos o imposibles conservando alineación."""
+    n_before = len(df)
+    df = df.dropna(subset=[TARGET]).reset_index(drop=True)
+    n_dropped_target = n_before - len(df)
+    if n_dropped_target:
+        logger.warning(f"{n_dropped_target} filas descartadas por target NaN ({sheet_name})")
+
+    target_num = pd.to_numeric(df[TARGET], errors="coerce")
+    invalid_numeric = ~np.isfinite(target_num)
+    if invalid_numeric.any():
+        logger.warning(
+            f"{int(invalid_numeric.sum())} fila(s) con target no numérico o no finito descartadas "
+            f"({sheet_name})"
+        )
+        df = df.loc[~invalid_numeric].copy()
+        target_num = target_num.loc[~invalid_numeric]
+        df[TARGET] = target_num.to_numpy(dtype=float)
+
+    impossible = target_num <= 0
+    if impossible.any():
+        ejemplos = target_num[impossible].round(3).tolist()[:5]
+        logger.warning(
+            f"{int(impossible.sum())} fila(s) con target <= 0 descartadas ({sheet_name}) "
+            f"- KG/JR_H imposible <= 0; ejemplos={ejemplos}"
+        )
+        df = df.loc[~impossible].reset_index(drop=True)
+    return df
+
+
+def _drop_structural_duplicates(df: pd.DataFrame, sheet_name: str) -> pd.DataFrame:
+    n_before = len(df)
+    result = df.drop_duplicates(keep="first").reset_index(drop=True)
+    n_dropped = n_before - len(result)
+    if n_dropped:
+        logger.warning(f"{n_dropped} duplicados estructurales descartados ({sheet_name})")
+    return result
+
+
+def _normalize_and_filter_dates(df: pd.DataFrame, sheet_name: str) -> pd.DataFrame:
+    if DATE_COLUMN not in df.columns:
+        return df
+
+    parsed_dates = pd.to_datetime(df[DATE_COLUMN], errors="coerce")
+    invalid_dates = parsed_dates.isna()
+    if invalid_dates.any():
+        logger.warning(
+            f"{int(invalid_dates.sum())} fila(s) sin fecha válida descartadas ({sheet_name})"
+        )
+        df = df.loc[~invalid_dates].copy()
+        parsed_dates = parsed_dates.loc[~invalid_dates]
+    df[DATE_COLUMN] = parsed_dates.to_numpy()
+    return df.sort_values(DATE_COLUMN, kind="mergesort", na_position="last").reset_index(drop=True)
 
 
 def _load_sheet_aligned(
@@ -89,53 +148,37 @@ def _load_sheet_aligned(
             f"Columna target '{TARGET}' faltante en {file_path.name}/{sheet_name}. "
             f"Disponibles: {list(df.columns)}"
         )
-    n_before = len(df)
-    df = df.dropna(subset=[TARGET]).reset_index(drop=True)
-    n_dropped_target = n_before - len(df)
-    if n_dropped_target:
-        logger.warning(f"{n_dropped_target} filas descartadas por target NaN ({sheet_name})")
-    target_num = pd.to_numeric(df[TARGET], errors="coerce")
-    invalid_numeric = target_num.isna()
-    n_invalid_numeric = int(invalid_numeric.sum())
-    if n_invalid_numeric:
-        logger.warning(
-            f"{n_invalid_numeric} fila(s) con target no numérico descartadas ({sheet_name})"
-        )
-        df = df.loc[~invalid_numeric].copy()
-        target_num = target_num.loc[~invalid_numeric]
-        df[TARGET] = target_num.to_numpy(dtype=float)
-
-    impossible = target_num <= 0
-    n_impossible = int(impossible.sum())
-    if n_impossible:
-        ejemplos = target_num[impossible].round(3).tolist()[:5]
-        logger.warning(
-            f"{n_impossible} fila(s) con target <= 0 descartadas ({sheet_name}) "
-            f"- KG/JR_H imposible <= 0; ejemplos={ejemplos}"
-        )
-        df = df.loc[~impossible].reset_index(drop=True)
-    n_pre_dedup = len(df)
-    df = df.drop_duplicates(keep="first").reset_index(drop=True)
-    n_dropped_dup = n_pre_dedup - len(df)
-    if n_dropped_dup:
-        logger.warning(f"{n_dropped_dup} duplicados estructurales descartados ({sheet_name})")
-
-    if DATE_COLUMN in df.columns:
-        parsed_dates = pd.to_datetime(df[DATE_COLUMN], errors="coerce")
-        invalid_dates = parsed_dates.isna()
-        if invalid_dates.any():
-            logger.warning(
-                f"{int(invalid_dates.sum())} fila(s) sin fecha válida descartadas ({sheet_name})"
-            )
-            df = df.loc[~invalid_dates].copy()
-            parsed_dates = parsed_dates.loc[~invalid_dates]
-        df[DATE_COLUMN] = parsed_dates.to_numpy()
-
-    if DATE_COLUMN in df.columns:
-        df = df.sort_values(DATE_COLUMN, kind="mergesort", na_position="last").reset_index(
-            drop=True
-        )
+    df = _filter_valid_target_rows(df, sheet_name)
+    df = _drop_structural_duplicates(df, sheet_name)
+    df = _normalize_and_filter_dates(df, sheet_name)
     return df, file_path, sheet_name
+
+
+def _resolve_rare_min_count(df_size: int, configured: int | None) -> int:
+    if configured is not None:
+        return configured
+    if not ADAPT_RARE_MIN_COUNT:
+        return RARE_MIN_COUNT
+    return min(
+        RARE_MIN_COUNT,
+        max(RARE_MIN_COUNT_FLOOR, round(RARE_MIN_COUNT_FRAC * df_size)),
+    )
+
+
+def _collapse_rare_categories(df: pd.DataFrame, min_count: int) -> None:
+    """Agrupa niveles infrecuentes in-place sobre el frame privado del loader."""
+    for col in RARE_GROUP_COLS:
+        if col not in df.columns:
+            continue
+        counts = df[col].value_counts()
+        rare = counts[counts < min_count].index.tolist()
+        if not rare:
+            continue
+        df[col] = df[col].where(~df[col].isin(rare), other="OTROS")
+        logger.info(
+            f"Agrupados en 'OTROS' por n<{min_count} en {col}: "
+            f"{rare} (filas afectadas={int(df[col].eq('OTROS').sum())})"
+        )
 
 
 def load_data(
@@ -181,32 +224,18 @@ def load_data(
             f"(MES se reinyecta como ciclicas desde FECHA en FeatureGenerator)"
         )
 
+    # Se valida el frame completo antes de descartar KG/JR y H-EF: esas
+    # columnas no entran al modelo, pero prueban el contrato algebraico del
+    # target y evitan entrenar sobre una etiqueta mal construida.
+    validate_dataset(df, strict=STRICT_DATA_VALIDATION)
+
     df = df.loc[:, needed].copy()
 
     for col in CATEGORICAL_FEATURES:
         df[col] = df[col].astype(str).str.strip()
 
     if collapse_rare_categories:
-        if rare_min_count is not None:
-            min_count = rare_min_count
-        elif ADAPT_RARE_MIN_COUNT:
-            min_count = min(
-                RARE_MIN_COUNT,
-                max(RARE_MIN_COUNT_FLOOR, round(RARE_MIN_COUNT_FRAC * len(df))),
-            )
-        else:
-            min_count = RARE_MIN_COUNT
-        for col in RARE_GROUP_COLS:
-            if col not in df.columns:
-                continue
-            counts = df[col].value_counts()
-            rare = counts[counts < min_count].index.tolist()
-            if rare:
-                df[col] = df[col].where(~df[col].isin(rare), other="OTROS")
-                logger.info(
-                    f"Agrupados en 'OTROS' por n<{min_count} en {col}: "
-                    f"{rare} (filas afectadas={int(df[col].eq('OTROS').sum())})"
-                )
+        _collapse_rare_categories(df, _resolve_rare_min_count(len(df), rare_min_count))
 
     for col in NUMERIC_FEATURES:
         df[col] = pd.to_numeric(df[col], errors="coerce")
@@ -216,8 +245,6 @@ def load_data(
     n_no_date = df[DATE_COLUMN].isna().sum()
     if n_no_date:
         logger.warning(f"{n_no_date} filas sin fecha valida (se imputaran al transformar)")
-
-    validate_dataset(df)
 
     X = df.drop(columns=[TARGET])
     y = df[TARGET].astype(float)

@@ -266,6 +266,8 @@ class ForecastResponse(BaseModel):
     kghora_lo: float | None = None
     kghora_hi: float | None = None
     confidence: Literal["alta", "media", "baja"] | None = None
+    uncertainty_method: Literal["empirical_temporal_backtest"] | None = None
+    uncertainty_scope: str | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -286,6 +288,8 @@ class PredictionResponse(BaseModel):
     kghora_lo: float | None = None
     kghora_hi: float | None = None
     confidence: Literal["alta", "media", "baja"] | None = None
+    uncertainty_method: Literal["empirical_temporal_backtest"] | None = None
+    uncertainty_scope: str | None = None
 
 
 class BatchFeatureDrift(BaseModel):

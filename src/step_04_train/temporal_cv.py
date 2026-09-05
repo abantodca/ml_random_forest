@@ -92,6 +92,8 @@ class TemporalYearSplit(BaseCrossValidator):
         self.year_col = year_col
         self.n_splits = n_splits
         self.min_train_years = min_train_years
+        if n_splits < 1 or min_train_years < 1:
+            raise ValueError("n_splits y min_train_years deben ser >= 1")
 
     def get_n_splits(self, X=None, y=None, groups=None) -> int:
         if X is None:
@@ -158,6 +160,10 @@ class PurgedDateSplit(BaseCrossValidator):
         self.gap_periods = gap_periods
         self.min_train_periods = min_train_periods
         self.min_test_periods = min_test_periods
+        if n_splits < 1 or min_train_periods < 1 or min_test_periods < 1:
+            raise ValueError("n_splits y períodos mínimos deben ser >= 1")
+        if gap_periods < 0:
+            raise ValueError("gap_periods debe ser >= 0 para evitar solapamiento")
 
     def _dates(self, X: pd.DataFrame) -> np.ndarray:
         if not isinstance(X, pd.DataFrame) or self.date_col not in X.columns:

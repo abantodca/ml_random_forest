@@ -2,6 +2,14 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Production documentation scope
+
+Production work requested as a guide or audit stays inside `docs/02-produccion-aws.md`.
+Keep complete copy-paste blocks in incremental order. Do not materialize `infra/`, AWS
+Taskfiles, workflows or deployment scripts while editing the guide. The user explicitly
+required their removal on 2026-09-05, including the root `Taskfile.yml`. Its minimal launcher and incremental additions
+live in production guide Part 0; do not recreate it when editing documentation. Preserve independent application changes.
+
 ## What this is
 
 Monorepo for an MLOps system that forecasts harvest productivity (`KG/JR_H`, kg per
@@ -37,8 +45,8 @@ the tree in `c289abd`. Read it before touching tuning or feature flags with
 
 `tasks/` (the five namespaced taskfiles + shell helpers) is **not in the repo**: it is pasted from
 `docs/01-local.md` #4.6.2 (`local.yml`) and `docs/02-produccion-aws.md` #4.1.3–4.1.7 (the rest).
-Because of that, the committed `Taskfile.yml` declares **no `includes:` at all** and ships only the
-local (Tramo I) tasks — so `task` works on a fresh clone. When you paste a `tasks/*.yml`, you also
+Because of that, the documented base `Taskfile.yml` declares **no `includes:` at all** and ships only the
+local (Tramo I) tasks — so `task` works after copying the base from production guide Part 0. When you paste a `tasks/*.yml`, you also
 add its `includes:` entry; declaring one whose file is missing breaks *every* `task` invocation,
 `task --list` included, since go-task resolves `includes:` before dispatching.
 - **`CONTRIBUTING.md`** — onboarding/how-to-work: setup, dev loop, commit convention, and the
@@ -46,7 +54,7 @@ add its `includes:` entry; declaring one whose file is missing breaks *every* `t
 
 ## Commands
 
-`Taskfile.yml` (go-task) is the command hub. The **committed one is local-only**: it loads `.env`,
+`Taskfile.yml` (go-task) is the command hub. The **documented base is local-only**: it loads `.env`,
 declares no `includes:`, and mentions AWS nowhere. Going to prod *adds* layers on top of it
 (`tasks/local.yml`, then the AWS namespaces `infra:`/`ecr:`/`batch:`/`ops:` + their shortcuts and
 `data:upload`) — see `docs/01-local.md` #4.6 for the layer table. Run `task` (no args) for the full
@@ -79,7 +87,8 @@ still land in `reports/`+`artifacts/` on disk — open `reports/index.html` via 
 ### Lint
 
 ```bash
-task lint          # == ruff check src/ main.py scripts/ api/   (ruff config in pyproject.toml; py312, 100 col)
+task lint          # == ruff check src/ main.py scripts/ api/ tests/   (ruff config in pyproject.toml; py312, 100 col)
+task typecheck     # == mypy src api/app
                    # the React UI has its own: cd ui-react && npm run lint && npm run typecheck
 ```
 
@@ -88,10 +97,8 @@ task lint          # == ruff check src/ main.py scripts/ api/   (ruff config in 
 
 ### Tests
 
-No hay suite de tests committeada (ver ADR-008). Se retiró la suite P0 el 2026-07-01, volvió
-brevemente el 2026-07-23/24 y se retiró de nuevo el 2026-08-07 por decisión del owner, junto
-con `pytest` de `pyproject.toml`/`requirements-dev.txt`: las pruebas se pegan desde la guía
-cuando se necesitan, no viven en el repo.
+La suite mínima de contratos está committeada en `tests/` y es obligatoria (ADR-010, que supersede
+ADR-008). `task check` ejecuta lint + mypy + tests; ampliar cobertura por riesgo antes de producción.
 
 La validación es lint + stack local: `task build` → `task train VARIETIES=POP TUNING=smoke` →
 revisar UI/MLflow. En `ui-react/` la validación es `npm run typecheck && npm run lint && npm run build`
@@ -112,7 +119,7 @@ python main.py --tuning dev --varieties POP        # trainer CLI (needs a venv +
 
 Like `tasks/` and `infra/`, the AWS half of the command hub lives only in
 `docs/02-produccion-aws.md` #4.1.8 (root shortcuts) and #4.1.3–4.1.7 (the namespaces). The
-committed `Taskfile.yml` is local-only, so none of the commands below exist until you paste them.
+documented base `Taskfile.yml` is local-only, so none of the commands below exist until you paste them.
 They are listed here because the invariants and the operating model below refer to them:
 
 ```bash

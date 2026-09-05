@@ -75,10 +75,40 @@ def _hydrate_data_from_s3(logger) -> bool:
 
         from scripts.prepare_data import split_workbook
 
+        s3 = boto3.client("s3")
+        requested_version = os.environ.get("S3_DATA_VERSION_ID", "").strip()
+        object_ref = {"Bucket": bucket, "Key": key}
+        if requested_version:
+            object_ref["VersionId"] = requested_version
+        metadata = s3.head_object(**object_ref)
+
+        # Congelar la misma versión observada por HeadObject evita que un
+        # overwrite entre el HEAD y el download cambie silenciosamente el run.
+        observed_version = str(metadata.get("VersionId") or requested_version)
+        download_args = {"VersionId": observed_version} if observed_version else None
         ACCUMULATED_FILE.parent.mkdir(parents=True, exist_ok=True)
-        boto3.client("s3").download_file(bucket, key, str(ACCUMULATED_FILE))
+        if download_args:
+            s3.download_file(
+                bucket,
+                key,
+                str(ACCUMULATED_FILE),
+                ExtraArgs=download_args,
+            )
+        else:
+            s3.download_file(bucket, key, str(ACCUMULATED_FILE))
+
+        os.environ["DATASET_S3_BUCKET"] = bucket
+        os.environ["DATASET_S3_KEY"] = key
+        if observed_version:
+            os.environ["DATASET_S3_VERSION_ID"] = observed_version
+        if metadata.get("ETag"):
+            os.environ["DATASET_S3_ETAG"] = str(metadata["ETag"]).strip('"')
+        if metadata.get("ContentLength") is not None:
+            os.environ["DATASET_S3_SIZE"] = str(metadata["ContentLength"])
         logger.info(
-            f"Acumulado descargado: {ACCUMULATED_FILE} ({ACCUMULATED_FILE.stat().st_size} bytes)"
+            f"Acumulado descargado: {ACCUMULATED_FILE} "
+            f"({ACCUMULATED_FILE.stat().st_size} bytes, "
+            f"version={observed_version or 'unversioned'})"
         )
 
         summary = split_workbook(

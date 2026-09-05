@@ -34,6 +34,7 @@ umbrales de POP salieron de su EDA/ACF; no extrapolar sin medir).
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
+from typing import Any, cast
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,9 @@ class VarietyConfig:
       rare_min_count:
           colapso de categorias raras a 'OTROS' en data_loader
           (default: config.RARE_MIN_COUNT, hoy 50).
+      enable_lag_features:
+          activa/desactiva lags para esta variedad; None conserva el global.
+          Fijar solo con evidencia propia, sin extrapolar la ablación de POP.
       cv_outer_strategy / training_window_days / shadow_temporal_max_mape:
           controles opt-in del candidato temporal. Permanecen None durante
           todo entrenamiento normal y solo se resuelven desde
@@ -79,6 +83,7 @@ class VarietyConfig:
     max_temporal_mape: float | None = None
     min_temporal_baseline_skill: float | None = None
     min_temporal_folds: int | None = None
+    enable_lag_features: bool | None = None
 
 
 POP_HIGH_SEASON_MONTHS: tuple[int, ...] = (6, 7, 8, 9, 10)
@@ -132,4 +137,4 @@ def for_variety(
             f"VARIETY_OVERRIDES[{variety!r}] tiene campos invalidos: "
             f"{sorted(desconocidos)} (validos: {sorted(_VALID_FIELDS)})"
         )
-    return VarietyConfig(variety=variety, **overrides)
+    return VarietyConfig(variety=variety, **cast(Any, overrides))

@@ -16,8 +16,8 @@ export const queryKeys = {
   forecastTotal: ['forecasts', 'total'] as const,
 
   accuracy: ['accuracy'] as const,
-  accuracyOf: (variety: string, withDecomposition: boolean) =>
-    ['accuracy', variety, { withDecomposition }] as const,
+  accuracyOf: (variety: string, withDecomposition: boolean, dateFrom?: string | null, dateTo?: string | null) =>
+    ['accuracy', variety, { withDecomposition, dateFrom: dateFrom ?? null, dateTo: dateTo ?? null }] as const,
 
   history: ['history'] as const,
   historyOf: (variety: string) => ['history', variety] as const,

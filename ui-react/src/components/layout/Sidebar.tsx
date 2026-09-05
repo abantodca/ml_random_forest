@@ -9,12 +9,11 @@
 
 import { NavLink } from 'react-router-dom';
 
-import { useHealth, useReloadModels } from '@/hooks/useHealth';
-import { Button } from '@/components/ui/controls';
+import { useHealth } from '@/hooks/useHealth';
 import { Icon } from './icons';
 import { NAV_GROUPS } from './navigation';
 
-const APP_VERSION = 'v1.3.0';
+const APP_VERSION = 'UI React';
 
 /** Solo se muestra cuando hay algo que reportar: silencio si todo esta bien. */
 function HealthAlert() {
@@ -36,7 +35,7 @@ function HealthAlert() {
 }
 
 export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
-  const reload = useReloadModels();
+
 
   return (
     <nav className="sidebar flex h-full w-64 shrink-0 flex-col gap-4 overflow-y-auto p-4">
@@ -79,17 +78,6 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
       </div>
 
       <div className="mt-auto flex flex-col gap-2 pt-4">
-        <Button
-          variant="default"
-          className="sidebar-btn"
-          fullWidth
-          loading={reload.isPending}
-          onClick={() => reload.mutate()}
-          title="Vuelve a leer el registry de MLflow y recarga los modelos en memoria"
-        >
-          {!reload.isPending && <Icon name="refresh" size={15} />}
-          Recargar modelos
-        </Button>
         <p className="text-[0.7rem] text-[var(--dark-text-faint)]">Sistema RND · {APP_VERSION}</p>
       </div>
     </nav>

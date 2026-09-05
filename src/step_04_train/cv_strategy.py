@@ -70,9 +70,9 @@ def build_cv_splitters(
     Devuelve `(outer_cv, inner_cv, strat_label, strat_strategy)`.
 
     Outer strategy controlada por `CV_OUTER_STRATEGY` (env / config):
-        - "stratified" (default): StratifiedKFold por FUNDO_FORMATO con
+        - "stratified": StratifiedKFold por FUNDO_FORMATO con
           fallback adaptativo a FUNDO -> FORMATO -> KFold.
-        - "temporal_year": TemporalYearSplit (expanding window por ANIO).
+        - "temporal_year" (default): TemporalYearSplit (expanding window por ANIO).
           Resuelve drift severo: el modelo NO ve futuro en train. Necesita
           columna ANIO o DATE_COLUMN en X.
 

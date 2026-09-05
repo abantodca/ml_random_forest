@@ -13,6 +13,9 @@ el porqué de cada decisión, en [`adr/`](adr/).
 > **Lo que ves acá es un laboratorio controlado, no producción expuesta.** El ALB es público por
 > HTTP. Antes de abrirlo a Internet son obligatorios HTTPS, autenticación, pruebas y los controles
 > de la Parte 10 de [`02-produccion-aws.md`](02-produccion-aws.md).
+> El estado verificable y la responsabilidad de cada remediación viven en
+> [`05-readiness-produccion.md`](05-readiness-produccion.md); las descripciones productivas son
+> arquitectura objetivo, no recursos ya implementados.
 
 ---
 
@@ -182,7 +185,7 @@ sequenceDiagram
     participant CV as nested-CV (step_04)
     participant CH as select_champion (step_05)
     participant ML as MLflow (PG+S3)
-    participant CI as GitHub Actions gate
+    participant CI as Gate externo (diseño pendiente R-17)
 
     Op->>T: task train VARIETIES=POP TUNING=prod
     T->>T: load → clean → features (Pipeline)
@@ -195,7 +198,7 @@ sequenceDiagram
     CH-->>T: campeón de la variedad
     T->>ML: register rnd-forest-POP + validation_status=pending
     T->>ML: Winner_POP_*.html como artifact (winner_dashboard/)
-    T->>ML: sync artifacts/ + reports/ a S3
+    ML->>ML: artifacts proxy → S3
     CI->>ML: valida lineage + métricas vs @champion
     CI->>CI: approval environment production
     CI->>ML: set alias champion -> nueva versión
@@ -204,9 +207,11 @@ sequenceDiagram
 
 > `--tuning smoke` **nunca** registra modelos (invariante #2). El gate de champion
 > es lex-order estricto: `gap_rel=|gap|/MAE_test` (constraint) →
-> OOF business MAPE → wall time. Para promoción de forecast puede añadirse el
-> gate temporal opt-in descrito en
-> [`04-guia-validacion-estadistica.md`](04-guia-validacion-estadistica.md).
+> OOF business MAPE → wall time. El registro exige además gate temporal nested
+> activo y `PRODUCT_MODE=nowcasting`, como describe
+> [`07-contrato-validacion-modelos.md`](07-contrato-validacion-modelos.md).
+> La promoción explícita usa la política compartida de `scripts/promote_model.py` y
+> `src/orchestration/promotion.py`. El workflow de entrenamiento no promueve automáticamente.
 
 ## 5. Secuencia — servir un pronóstico
 
@@ -221,7 +226,7 @@ sequenceDiagram
     U->>UI: elige variedad + inputs
     UI->>API: POST /api/forecasts (service discovery)
     API->>ML: carga models:/rnd-forest-<variety>@champion
-    API->>API: pipeline.predict + bandas conformes
+    API->>API: pipeline.predict + bandas empíricas temporales
     API->>PG: persiste forecast
     API-->>UI: punto + intervalo + drift
     UI-->>U: render
@@ -247,108 +252,41 @@ graph TB
 on-demand. URLs: UI `:3000`, API `:8000/docs`, MLflow `:5000`.
 **No hay `:80` local** (eso es el ALB de prod) **ni servidor de reports** (ADR-006).
 
-### AWS (Terraform · `infra/modules/`)
+### AWS (Terraform documentado)
+
+[La guía de producción](02-produccion-aws.md) contiene los bloques de red, storage, MLflow,
+API, UI, Batch, scheduler, lambdas, observabilidad e IAM. La infraestructura, las tareas AWS
+y los workflows no están materializados en este repositorio. El diagrama describe el diseño;
+no acredita implementación ni aceptación en AWS.
 
 ```mermaid
-graph TB
-    alb["ALB<br/>ruteo por path-prefix"]
-    subgraph ecs["ECS"]
-        apis["api"] & uis["ui"] & mlflows["mlflow"]
-    end
-    batch["AWS Batch<br/>trainer job"]
-    rds[("RDS Postgres")]
-    s3[("S3")]
-    ecr["ECR ×4"]
-    alb --> apis & uis & mlflows
-    mlflows --> rds & s3
-    apis --> rds
-    batch -->|HTTP interno · Cloud Map| mlflows
-    batch --> s3
-    ecr -.imágenes.-> ecs & batch
+flowchart LR
+    operator[Operador autorizado] --> tls[ALB HTTPS + Cognito]
+    tls --> ml[MLflow]
+    tls --> api[API]
+    tls --> ui[UI]
+    batch[Batch] -->|Cloud Map privado| ml
+    ml -->|mlflow_app| db[(RDS)]
+    api -->|forecast_app| db
+    ml -->|proxy| s3[(S3 artefactos)]
+    scheduler[Scheduler] --> admission[(DDB admisión / lock)]
+    dispatcher[Dispatcher] --> admission
+    dispatcher --> batch
 ```
 
-**Fronteras de red**
+Acceso cerrado por defecto: ALB privado, CIDRs vacíos y HTTP 403 sin certificado. Exposición
+pública requiere TLS, hostname y Cognito. MLflow y API reciben credenciales DB separadas;
+Batch no accede a Postgres. ALB access logs y VPC Flow Logs conservan evidencia de acceso/red.
 
-- ALB es la única entrada. En producción escucha HTTPS y autentica; 80 solo
-  redirige.
-- ECS, Batch y RDS viven en subnets privadas y no reciben IP pública.
-- API y Batch llaman a MLflow por Cloud Map; no hacen hairpin por el ALB.
-- Solo MLflow y API llegan a RDS, cada uno con usuario de base separado.
-- El artifact store de MLflow se consume por proxy. `/artifacts/*` no se
-  publica como directorio navegable.
+El lifecycle recurrente es pausa/reanudación. El scheduler comparte lock de admisión con el
+dispatcher, rechaza apagado ante jobs activos/submits inciertos y espera ECS drenado antes de
+parar RDS. `teardown` conserva red, secretos y datos; `rebuild` no restaura snapshots automáticamente.
+Backups fallan de forma explícita y la restauración se ensaya por separado. Single-AZ puede implicar
+indisponibilidad y pérdida desde el último punto recuperable; mide RTO/RPO.
 
-Módulos Terraform (11 + `_shared`, que solo lleva los trust policies JSON): `network · storage ·
-mlflow · api · ui · batch · scheduler · lambdas · monitoring · cicd · consumer-iam`. Los dos últimos
-son **opcionales**: con `enable_cicd=false` (default) el stack completo levanta sin depender del
-bootstrap OIDC. Detalle en [`02-produccion-aws.md` #3.11](02-produccion-aws.md#parte-3--modulos-terraform).
-
-**Modelo de costo (sin cambiar la topología).** El stack opera **miércoles y
-jueves, 08:00-16:00 PET** (`workdays_cron = "WED,THU"`) y se destruye entre
-ventanas. Los importes de `02-produccion-aws.md` son una estimación fechada y
-deben recalcularse con Pricing Calculator + Cost Explorer. Las palancas, en
-orden de impacto:
-- **`task teardown` / `task rebuild`** — **el ciclo semanal**: `teardown` el
-  jueves destruye los módulos volátiles (**el RDS incluido**, respaldándolo
-  antes) y libera ALB + NAT preservando VPC/storage; `rebuild` el miércoles los
-  recrea **restaurando el RDS del backup**. Piso ~$1/mes mientras tanto. Acá
-  está el 90% del ahorro: ALB + NAT facturan mientras **existan**, aunque el
-  scheduler haya apagado todo lo demás.
-- **Scheduler (start/stop)** — dentro de esos dos días apaga Fargate + RDS fuera
-  de la ventana. Solo alcanza la noche del miércoles: ~$5/mes.
-- **`task wake/sleep`** — para pausas cortas de 1-2 noches, **no para el ciclo
-  semanal** (la pausa jueves→miércoles roza el auto-arranque del RDS a los 7
-  días). Libera ALB+NAT por default → piso ~$4/mes; con `RELEASE_NET=false`
-  mantiene la red para wake instantáneo → piso ~$50/mes.
-- **Fargate Spot** en `ui` (stateless, ~70% más barato); MLflow y
-  API quedan on-demand a propósito (MLflow es crítico durante runs largos).
-- **RDS** `db.t4g.small` (no `micro`): hostea MLflow + `forecasts`, con
-  `deletion_protection` por default (las tareas de teardown lo levantan vía AWS
-  CLI para permitir el destroy, tras haber respaldado).
-
-**Ciclo backup → restauración.** `sleep` *para* el RDS; `teardown` lo
-**destruye**. Como MLflow tracking/registry y la tabla `forecasts` viven en esa
-instancia (invariante #7), su estado sobrevive únicamente vía **backup** (un
-snapshot manual de RDS — no un objeto de S3):
-
-```mermaid
-graph LR
-    td["task teardown<br/>task destroy"] -->|"1· ensure_backup<br/><i>ANTES de destruir</i>"| snap[("backup RDS<br/>manual, verificado")]
-    td -->|"2· destroy<br/>skip_final_snapshot"| x(["infra volátil"])
-    td -->|"3· assert_backup_exists<br/>4· prune (retiene 6)"| snap
-    snap -->|"resolve_restore_snapshot()<br/>-var rds_snapshot_identifier"| rb["task deploy<br/>task rebuild"]
-    rb --> rds[("RDS restaurado<br/>registry + forecasts")]
-    sec["random_password + secret<br/><i>en la raíz, NO en module.mlflow</i>"] -.credencial válida.-> rds
-    s3[("S3 artifacts<br/><i>nunca se fue</i>")] -.modelos + reports.-> rds
-```
-
-Cuatro piezas hacen que esto no se rompa:
-- **El backup se toma ANTES del destroy**, no como `final_snapshot` de Terraform
-  (que se materializa *durante* el destroy). Si el destroy falla a la mitad —el
-  caso real es el RDS en `stopped` → `InvalidDBInstanceState`— con el orden
-  viejo quedabas sin infra y sin backup. `ensure_rds_available`
-  (`tasks/lib/nuke.sh`) re-arranca la instancia para poder respaldarla.
-- **`deploy` y `rebuild` restauran con la misma función**
-  (`resolve_restore_snapshot`). Antes sólo `rebuild` lo hacía, y un `deploy`
-  posterior a un destroy levantaba un RDS vacío en silencio.
-- La **credencial master vive en la raíz** (`infra/envs/prod/rds_secret.tf`), no
-  en `module.mlflow`. Si viviera dentro, el teardown la destruiría y el rebuild
-  generaría una password nueva incompatible con la del backup restaurado.
-- `snapshot_identifier` lleva **`ignore_changes`** obligatorio: es `ForceNew`, y
-  sin él cualquier apply posterior que no repita el `-var` recrearía el RDS.
-
-Los artifacts de MLflow (modelos, reports) viven en S3 y **no participan de este
-ciclo**: `teardown` no toca `module.storage`, así que siguen ahí sin necesidad de
-restaurarlos. Ojo: `destroy` sí **vacía** esos buckets — respalda el RDS pero no
-los artifacts, por eso no es el modo para apagar y volver.
-
-> **En el primer stand-up no hay backup todavía** — el `task deploy` de una
-> cuenta virgen crea el RDS vacío, y `task backups` sale vacío sin que sea un
-> error. El primer backup lo produce el primer `task teardown`; recién desde ahí
-> hay algo que restaurar. `latest_snapshot()` devuelve vacío en ese caso y el
-> apply corre sin `-var`, así que las mismas tareas sirven para el estreno y para
-> los ciclos siguientes. Detalle en [`02-produccion-aws.md` #8.5](02-produccion-aws.md#parte-8--runbook-operativo-extendido).
-
----
+El release construye cuatro imágenes una vez, registra digests/SBOM, revisa un plan completo y aplica
+ese plan tras aprobación. No reconstruye en apply ni hace destrucción dirigida semanal. Costos,
+bootstrap de roles y aceptación están en [la guía AWS](02-produccion-aws.md).
 
 ## 7. Invariantes que la arquitectura DEBE preservar
 
@@ -365,7 +303,7 @@ necesitás un ADR antes. Detalle en `../CLAUDE.md` (#1–#10); rationale complet
 | 6 | Lags y preprocessing se ajustan dentro del Pipeline | evita leakage entre folds | [007](adr/ADR-007-lags-dentro-del-pipeline.md) |
 | 7 | MLflow backend siempre PG + artifacts proxy S3 | un solo camino local/prod; clientes sin acceso directo al store MLflow | [001](adr/ADR-001-mlflow-backend-postgres-s3.md) · [003](adr/ADR-003-s3-real-sin-localstack.md) |
 | 8 | Batch habla con MLflow por Cloud Map, nunca con Postgres | mantiene la frontera del tracking server y least privilege | — |
-| 9 | Todo run registra commit, dirty, `dataset_sha256` y filas. **`seed`, `dataset_s3_key` y `dataset_s3_version_id` son deuda**: nadie los taggea aún | reproducibilidad y lineage recuperable | — |
+| 9 | Todo run registra commit, dirty, SHA-256 completo, filas, seed y run_key; con S3 registra key/VersionId/ETag/tamaño | reproducibilidad y lineage recuperable; dispatcher fija VersionId e imagen y deduplica por request_key en R-14 | — |
 | 10 | Serving registra la versión cargada e invalida cache al mover `@champion` | promoción efectiva y observable | — |
 
 ---
@@ -378,12 +316,12 @@ concreta que la volvería correcta. Las ausencias son decisiones tomadas, no olv
 | No se usa | Qué costaría | Por qué no, hoy | Punto de cruce |
 |---|---|---|---|
 | **SageMaker** (training o endpoints) | servicio y modelo operativo adicional | Batch ejecuta el mismo contrato OCI y ya satisface la escala actual | Cuando el valor de endpoints administrados, Model Monitor o capacidades específicas supere el costo de migración |
-| **Step Functions** | ~$0 a este volumen | La orquestación cabe en Task + Lambda dispatcher. Una máquina de estados para "entrená N variedades" es infraestructura sin problema que resolver | Cuando el pipeline tenga ramas condicionales y reintentos por paso |
-| **Feature store** (SageMaker FS / Feast) | ~$50+/mes + un servicio más | Las features se generan **dentro** del Pipeline y se serializan con él ([ADR-007](adr/ADR-007-lags-dentro-del-pipeline.md)). Un feature store agrega la sincronización train/serving que hoy no existe porque no hace falta | Cuando haya features online, o varios equipos consumiendo las mismas |
-| **Kubernetes / EKS** | ~$73/mes solo el control plane | ECS Fargate cubre 4 servicios stateless sin plano de control que mantener | Cuando el equipo ya opere EKS para otra cosa |
-| **Multi-AZ en RDS** | ~2× el costo del RDS | El RPO real lo da el backup del ciclo teardown/rebuild ([ADR-009](adr/ADR-009-rds-secret-fuera-del-modulo.md)). Una caída de AZ cuesta un rebuild, no datos | Cuando la API pase a ser crítica de negocio en horario continuo |
+| **Step Functions** | Costo según transiciones | La orquestación cabe en Task + Lambda dispatcher. Una máquina de estados para "entrená N variedades" es infraestructura sin problema que resolver | Cuando el pipeline tenga ramas condicionales y reintentos por paso |
+| **Feature store** (SageMaker FS / Feast) | Costo según capacidad/uso y otro servicio | Las features se generan **dentro** del Pipeline y se serializan con él ([ADR-007](adr/ADR-007-lags-dentro-del-pipeline.md)). Un feature store agrega la sincronización train/serving que hoy no existe porque no hace falta | Cuando haya features online, o varios equipos consumiendo las mismas |
+| **Kubernetes / EKS** | costo y plano operativo adicional | ECS Fargate cubre tres servicios ECS; Batch ejecuta el trainer. MLflow externaliza persistencia, pero sigue siendo crítico operacionalmente | Cuando el equipo ya opere EKS para otra cosa |
+| **Multi-AZ en RDS** | Costo adicional dependiente de región/configuración | Single-AZ requiere aceptar y medir indisponibilidad y RPO; no garantiza pérdida cero | Cuando el SLO/RTO de negocio lo requiera |
 | **Airflow / MWAA** | otro plano de control | No hay DAGs: existe un job parametrizado con un único flujo | Cuando aparezcan dependencias, backfills y múltiples pipelines/equipos |
-| **Suite de tests en el repo** | mantenimiento continuo | Se retiró junto con `pytest` el 2026-08-07 por decisión del owner ([ADR-008](adr/ADR-008-ci-sin-tests-todavia.md)); hoy la validación es lint + smoke | Cuando se declare un release productivo: el checklist de la Parte 10 la exige |
+| **Cobertura exhaustiva** | mantenimiento continuo | Existe una suite mínima obligatoria ([ADR-010](adr/ADR-010-suite-contratos-obligatoria.md)); la ampliación se guía por riesgo | Antes de producción deben cerrarse los casos enumerados en Parte 10/R-05 |
 
 ## 9. Los gotchas que te van a morder
 
@@ -398,9 +336,9 @@ causa.
 | 4 | Leer env flags en `transform()` | el `.joblib` produce columnas distintas en otra máquina | Hornear flags en `flags_` durante el `fit` ([ADR-007](adr/ADR-007-lags-dentro-del-pipeline.md)) |
 | 5 | Renombrar un `step_XX_verbo/` | los `.joblib` viejos dejan de deserializar | No se renombran ([ADR-005](adr/ADR-005-nombres-step-xx-contrato-serializacion.md)) |
 | 6 | `random_password` del RDS dentro de `module.mlflow` | el rebuild restaura el backup y no autentica hasta rotar | El secret del ciclo vive en `envs/prod/`; el state sigue siendo sensible ([ADR-009](adr/ADR-009-rds-secret-fuera-del-modulo.md)) |
-| 7 | `teardown` con el RDS parado | `InvalidDBInstanceState`: no se puede respaldar una instancia detenida | `ensure_rds_available` lo re-arranca antes de respaldar (`tasks/lib/nuke.sh`) |
+| 7 | Backup con RDS parado | No puede tomar snapshot todavía | `rds_backup.py` inicia RDS y espera disponible; errores abortan |
 | 8 | `snapshot_identifier` sin `ignore_changes` | cualquier apply posterior **recrea el RDS** | Es `ForceNew`: el `ignore_changes` es obligatorio |
-| 9 | `destroy` usado para apagar y volver | respalda el RDS pero **vacía S3**: los artifacts no vuelven | Para el ciclo recurrente, `teardown` ([`02-produccion-aws.md` #8.2.0](02-produccion-aws.md)) |
+| 9 | Confundir pausa con retiro | Un plan destructivo puede eliminar datos | `teardown` pausa; `destroy` solo prepara un plan sujeto a protecciones |
 | 10 | Cambiar `MODEL_REGISTRY_PREFIX` de un lado solo | la API no encuentra los modelos que el trainer registró | Es un contrato: se cambia en los dos lados a la vez |
 | 11 | Correr `python main.py` en el host en vez del contenedor | resultados que no reproducen los de producción | Las dependencias pineadas viven en la imagen |
 | 12 | Batch con ingress a RDS | rompe la frontera MLflow y amplía permisos | Batch → MLflow:5000 por Cloud Map; solo MLflow/API → RDS |
@@ -409,7 +347,7 @@ causa.
 | 15 | Mover `@champion` sin invalidar cache | API sigue sirviendo la versión anterior | cache versionada + redeploy/prediction smoke |
 | 16 | ALB HTTP público sin auth | tracking, reportes o datos quedan expuestos | completar Parte 10 antes de Internet |
 | 17 | `--allowed-hosts` sin `localhost` ni `10.*` | la task **nunca queda healthy**: `timeout waiting for steady state` | Pasar el flag reemplaza los defaults de MLflow; los dos health checks (container y ALB) mandan esos hosts ([#3.5.2.e](02-produccion-aws.md)) |
-| 18 | `vars.MLFLOW_ALB_DNS` sin refrescar tras un `rebuild` | el training por CI le habla a un ALB que ya no existe | La var gana sobre `terraform output`; `deploy`/`wake` la republican con `ops:publish-alb-var` ([#6.2](02-produccion-aws.md)) |
+| 18 | URL/alias cacheado tras release | Se sirve una versión anterior | Comprobar versión real, DNS y cache después del cambio |
 | 19 | Esperar el aviso de job caído de la alarma CloudWatch | AWS Batch no publica métricas de job: la alarma nunca dispara | El canal real es EventBridge → lambda notifier |
 
 ---

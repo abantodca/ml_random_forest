@@ -43,7 +43,6 @@ data/processed/
 # ── Salidas del pipeline ─────────────────────────────────────────────────
 # Bind-mounted al container; los dirs vacios se recrean con Taskfile
 # `_ensure_dirs` o init_dirs() en config.py al arrancar.
-# Anclados a la raiz con `/` por costumbre (no hay carpeta `infra/` en el
 # repo; el Terraform vive como codigo pegable en docs/02-produccion-aws.md).
 /artifacts/
 /reports/
@@ -74,13 +73,12 @@ Desktop.ini
 # ── Claude Code (config local del agente) ────────────────────────────────
 .claude/
 
-# Terraform — defensivos: no hay carpeta `infra/` en este repo (todo el codigo
 # pegable vive en docs/02-produccion-aws.md). Estas reglas cubren el caso de que
 # alguien siga la guia y materialice la infra localmente para `terraform apply`
 # (los artefactos generados por terraform nunca deben commitearse).
 **/terraform.tfvars
 **/.terraform/
-**/.terraform.lock.hcl
+# `.terraform.lock.hcl` se versiona con el root module.
 *.tfstate
 *.tfstate.*
 .terraformrc
@@ -89,15 +87,12 @@ terraform.rc
 # Patch 13.8 - override del compose para apuntar a prod (NO commitear)
 docker-compose.override.yml
 
-# Terraform
-**/terraform.tfvars
-**/.terraform/
-**/.terraform.lock.hcl
-*.tfstate
-*.tfstate.*
-.terraformrc
-terraform.rc
-
 # Lambdas .zip (Terraform los crea desde Python source)
 infra/modules/lambdas/*.zip
 infra/modules/scheduler/*.zip
+
+# Release plans, manifests and attestations are generated artifacts
+release/
+*.tfplan
+*.tfplan.sealed
+**/*.auto.tfvars.json

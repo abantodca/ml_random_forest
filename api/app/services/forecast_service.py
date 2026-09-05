@@ -17,7 +17,7 @@ import asyncio
 import logging
 import math
 from functools import partial
-from typing import Any
+from typing import Any, TypeVar
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,6 +38,8 @@ from app.services.feature_pipeline import FeaturePipeline
 from app.services.mlflow_service import MLflowService
 
 logger = logging.getLogger(__name__)
+
+ResponseT = TypeVar("ResponseT", ForecastResponse, PredictionResponse)
 
 
 class ForecastService:
@@ -333,7 +335,9 @@ class ForecastService:
     _CONF_BAJA = 0.50
 
     @classmethod
-    def _attach_uncertainty(cls, response, pred: float, halfwidth: float | None):
+    def _attach_uncertainty(
+        cls, response: ResponseT, pred: float, halfwidth: float | None
+    ) -> ResponseT:
         """Inyecta banda de confianza en la respuesta (mismo patron que drift:
         metadata opcional que nunca tumba el response).
 
@@ -349,6 +353,8 @@ class ForecastService:
             return response
         try:
             rel = halfwidth / pred
+            response.uncertainty_method = "empirical_temporal_backtest"
+            response.uncertainty_scope = "Condicional a inputs y horas efectivas; cobertura futura no garantizada"
             response.kghora_std = round(float(halfwidth), 4)
             response.kghora_lo = round(max(0.0, pred - halfwidth), 4)
             response.kghora_hi = round(pred + halfwidth, 4)
@@ -361,9 +367,9 @@ class ForecastService:
 
     @staticmethod
     def _attach_drift(
-        response: ForecastResponse,
+        response: ResponseT,
         drift_dict: dict[str, Any] | None,
-    ) -> ForecastResponse:
+    ) -> ResponseT:
         """Inyecta el reporte de drift en la respuesta sin romper si es None."""
         if drift_dict is None:
             return response

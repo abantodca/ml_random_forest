@@ -1,7 +1,7 @@
 # ADR-008 — CI sin job `test` mientras no exista `tests/`
 
-**Estado:** accepted (vigente). Supersede una posición anterior no escrita (la suite existía y
-fue retirada).
+**Estado:** superseded por [ADR-010](ADR-010-suite-contratos-obligatoria.md) el 2026-08-17.
+Se conserva como historial de la decisión anterior, no como instrucción vigente.
 
 **Nota de vigencia (2026-08-07):** entre el 2026-07-23 y el 2026-07-24 se reintrodujo una suite
 nueva, lo que invalidó temporalmente la premisa de este ADR. El 2026-08-07 el owner la retiró
@@ -35,7 +35,7 @@ es fe."**
 Con la suite fuera, la pregunta de CI pasó a ser: ¿se deja un job `test` que saltee cuando no hay
 tests, o no se pone job?
 
-## Decisión
+## Decisión histórica
 
 **No hay job `test` en CI.** El workflow de deploy corre `lint` (`task lint` + `task infra:validate`)
 y nada más. El razonamiento, literal:

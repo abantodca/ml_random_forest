@@ -1,12 +1,11 @@
 # ADR-004 — Diagnostics, EDA y drift son standalone y no bloquean el training
 
-**Estado:** accepted
+**Estado:** accepted (ratificado 2026-08-17)
 
-> **Nota sobre el alcance.** Este ADR se citaba desde un único lugar del repo —`README.md:227`,
+> **Nota sobre el alcance.** Este ADR se citaba desde la sección de estructura de `README.md`,
 > `diagnostics/ # EDA standalone (eda.py) + dashboards / drift (ADR-004)`— sin documento detrás. El
-> contenido de abajo reconstruye la decisión a partir del rationale que **sí** está escrito en el
-> repo, pero sin etiquetar como ADR-004. Si el alcance original era más angosto, este documento lo
-> ensancha: revisalo antes de tratarlo como ratificado.
+> contenido de abajo reconstruyó la decisión a partir del rationale que **sí** estaba escrito en el
+> repo. El alcance fue revisado y ratificado el 2026-08-17.
 
 ## Contexto
 

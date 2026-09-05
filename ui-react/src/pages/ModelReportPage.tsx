@@ -21,7 +21,7 @@ import { useHealth } from '@/hooks/useHealth';
 import { queryKeys } from '@/hooks/queryKeys';
 import { useDashboardHtml, useVarietyNames } from '@/hooks/useVarieties';
 
-const IFRAME_HEIGHT = 3200;
+
 
 export function ModelReportPage() {
   const names = useVarietyNames();
@@ -87,9 +87,8 @@ export function ModelReportPage() {
         <>
           <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
             <p className="caption">
-              <strong>Variedad:</strong> <code>{selected}</code> · <strong>Tamaño:</strong>{' '}
-              <code>{Math.round(new Blob([html]).size / 1024)} KB</code> · <strong>Origen:</strong>{' '}
-              MLflow artifact
+              <strong>Variedad:</strong> {selected} · Artefacto de entrenamiento.
+              Versión/run y periodo: verificar dentro del documento; no disponibles como metadatos de esta respuesta.
             </p>
             <div className="flex gap-2">
               <Button
@@ -119,7 +118,7 @@ export function ModelReportPage() {
             srcDoc={html}
             sandbox="allow-scripts allow-popups"
             className="card w-full"
-            style={{ height: IFRAME_HEIGHT }}
+            style={{ height: '75vh', minHeight: 420 }}
           />
           <p className="caption mt-2">
             Este reporte se genera automáticamente por el servicio de entrenamiento

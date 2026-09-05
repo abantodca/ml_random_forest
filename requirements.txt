@@ -10,7 +10,7 @@ mlflow==3.12.0
 matplotlib==3.10.6
 plotly==6.3.0
 joblib==1.5.2
-boto3>=1.38,<2
+boto3==1.43.36
 
-statsmodels>=0.14.4,<0.15
+statsmodels==0.14.6
 patsy==1.0.1

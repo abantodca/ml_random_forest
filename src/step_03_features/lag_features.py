@@ -55,6 +55,7 @@ cold-start a los arboles, la flag binaria era redundante.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 
 import numpy as np
 import pandas as pd
@@ -598,6 +599,436 @@ def _history_cols(flags: dict | None = None) -> list[str]:
     )
 
 
+def _prepare_frozen_inputs(
+    X: pd.DataFrame,
+    history: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Normaliza query e historial sin permitir mutaciones entre batches."""
+    out = X.copy().reset_index(drop=True)
+    hist = history.copy()
+    hist[DATE_COLUMN] = pd.to_datetime(hist[DATE_COLUMN], errors="coerce")
+    hist = hist.dropna(subset=[DATE_COLUMN]).sort_values(DATE_COLUMN, kind="mergesort")
+    return out, hist
+
+
+def _finalize_frozen_features(
+    out: pd.DataFrame,
+    features: Mapping[str, object],
+    flags: dict,
+) -> pd.DataFrame:
+    """Adjunta, deriva y rellena features con la misma política en ambos motores."""
+    for name, values in features.items():
+        out[name] = values
+    if flags["log_derived"]:
+        _apply_log_derived(out, list(features))
+    for name in features:
+        fill = SLOPE_COLD_FILL_VALUE if name.startswith("KG_HA_slope") else COLD_START_FILL_VALUE
+        out[name] = out[name].fillna(fill)
+    return out
+
+
+def _group_key(raw_key) -> tuple[str, ...]:
+    values = raw_key if isinstance(raw_key, tuple) else (raw_key,)
+    return tuple(str(value) for value in values)
+
+
+def _group_map(source: pd.DataFrame, cols: list[str]) -> dict[tuple[str, ...], pd.DataFrame]:
+    return {
+        _group_key(raw_key): frame.sort_values(DATE_COLUMN, kind="mergesort").reset_index(drop=True)
+        for raw_key, frame in source.groupby(cols, dropna=False, sort=False)
+    }
+
+
+def _query_cutoffs(
+    frame: pd.DataFrame,
+    query_dates: pd.Series,
+    positions: np.ndarray,
+    *,
+    same_day: bool,
+) -> np.ndarray:
+    history_dates = frame[DATE_COLUMN].to_numpy(dtype="datetime64[ns]")
+    selected_dates = query_dates.iloc[positions].to_numpy(dtype="datetime64[ns]")
+    result = np.zeros(len(positions), dtype=int)
+    valid = ~pd.isna(selected_dates)
+    result[valid] = np.searchsorted(
+        history_dates,
+        selected_dates[valid],
+        side="right" if same_day else "left",
+    )
+    return result
+
+
+def _state_at_cutoff(state: np.ndarray, cutoffs: np.ndarray) -> np.ndarray:
+    values = np.full(len(cutoffs), np.nan, dtype=float)
+    valid = cutoffs > 0
+    values[valid] = state[cutoffs[valid] - 1]
+    return values
+
+
+def _ratio_array(num: np.ndarray, den: np.ndarray) -> np.ndarray:
+    result = np.full(len(num), np.nan)
+    valid = np.isfinite(num) & np.isfinite(den) & (den != 0)
+    result[valid] = num[valid] / den[valid]
+    return result
+
+
+def _reference_groups(
+    history: pd.DataFrame,
+    cache: dict[tuple[str, tuple[str, ...]], dict[tuple[str, ...], pd.DataFrame]],
+    alias: str,
+    cols: list[str],
+    *,
+    daily: bool = False,
+) -> dict[tuple[str, ...], pd.DataFrame]:
+    cache_alias = f"{alias}_daily" if daily else alias
+    cache_key = (cache_alias, tuple(cols))
+    if cache_key in cache:
+        return cache[cache_key]
+    source = history
+    if daily:
+        source = (
+            history.groupby(cols + [DATE_COLUMN], dropna=False, sort=False)[[TARGET, KG_HA_COL]]
+            .median()
+            .reset_index()
+        )
+    cache[cache_key] = _group_map(source, cols)
+    return cache[cache_key]
+
+
+def _reference_prior(
+    frame: pd.DataFrame | None,
+    when: pd.Timestamp,
+    history: pd.DataFrame,
+    *,
+    exante: bool,
+) -> pd.DataFrame:
+    if frame is None or pd.isna(when):
+        return history.iloc[0:0]
+    dates = frame[DATE_COLUMN].to_numpy(dtype="datetime64[ns]")
+    stop = int(
+        np.searchsorted(
+            dates,
+            np.datetime64(when),
+            side="left" if exante else "right",
+        )
+    )
+    return frame.iloc[:stop]
+
+
+def _rolling_history_value(
+    frame: pd.DataFrame,
+    col: str,
+    window: int,
+    *,
+    std: bool = False,
+) -> float:
+    values = pd.to_numeric(frame[col], errors="coerce").tail(window).to_numpy(dtype=float)
+    valid = values[np.isfinite(values)]
+    if len(valid) < MIN_PERIODS:
+        return np.nan
+    return float(np.std(valid, ddof=1) if std else np.median(valid))
+
+
+def _ratio_scalar(num, den) -> float:
+    if not np.isfinite(num) or not np.isfinite(den) or den == 0:
+        return np.nan
+    return float(num / den)
+
+
+def _frozen_history_features_reference(
+    X: pd.DataFrame,
+    history: pd.DataFrame,
+    flags: dict,
+    fundo_first_seen: dict,
+) -> pd.DataFrame:
+    """Oráculo escalar para verificar la implementación vectorizada.
+
+    Ninguna fila de ``X`` entra al historial de otra fila del mismo batch.
+    Esto hace que ``transform([a, b])`` sea idéntico a concatenar los
+    resultados de ``transform([a])`` y ``transform([b])``. Se conserva para
+    pruebas de regresión; producción usa `_frozen_history_features`.
+    """
+    out, hist = _prepare_frozen_inputs(X, history)
+    exante = bool(flags.get("exante", False))
+
+    group_cache: dict[tuple[str, tuple[str, ...]], dict[tuple[str, ...], pd.DataFrame]] = {}
+
+    features: dict[str, list[float]] = {name: [] for name in lag_output_columns(flags)}
+    grouped = {
+        alias: _reference_groups(hist, group_cache, alias, cols, daily=exante)
+        for alias, cols in GROUP_DEFS
+    }
+    grouped_rows = {
+        alias: _reference_groups(hist, group_cache, alias, cols) for alias, cols in GROUP_DEFS
+    }
+    global_hist = hist.sort_values(DATE_COLUMN, kind="mergesort").reset_index(drop=True)
+
+    for _, row in out.iterrows():
+        when = pd.to_datetime(row[DATE_COLUMN], errors="coerce")
+        prior_by_alias: dict[str, pd.DataFrame] = {}
+        for alias, cols in GROUP_DEFS:
+            key = tuple(str(row[col]) for col in cols)
+            frame = grouped[alias].get(key)
+            prior_by_alias[alias] = _reference_prior(frame, when, hist, exante=exante)
+            for value_col, value_name in ((TARGET, "KG_JR_H"), (KG_HA_COL, "KG_HA")):
+                for window in WINDOWS:
+                    features[f"{value_name}_lag_{alias}_{window}"].append(
+                        _rolling_history_value(prior_by_alias[alias], value_col, window)
+                    )
+
+        ff_key = (str(row["FUNDO"]), str(row["FORMATO"]))
+        ff_rows = _reference_prior(grouped_rows["FF"].get(ff_key), when, hist, exante=exante)
+
+        if flags["simple_lags"]:
+            target_values = pd.to_numeric(ff_rows[TARGET], errors="coerce").dropna().to_numpy()
+            lag1 = float(target_values[-1]) if len(target_values) >= 1 else np.nan
+            lag2 = float(target_values[-2]) if len(target_values) >= 2 else np.nan
+            features["KG_JR_H_lag_FF_simple_1"].append(lag1)
+            features["KG_JR_H_lag_FF_simple_2"].append(lag2)
+            features["KG_JR_H_diff_1_FF"].append(lag1 - lag2)
+
+        for value_col, name, period in [
+            (TARGET, "KG_JR_H_lag_FF_seasonal", SEASONAL_PERIOD_DAYS),
+            (KG_HA_COL, "KG_HA_lag_FF_seasonal", SEASONAL_PERIOD_DAYS),
+        ] + (
+            [(TARGET, "KG_JR_H_lag_FF_seasonal_2y", 2 * SEASONAL_PERIOD_DAYS)]
+            if flags["seasonal_2y"]
+            else []
+        ):
+            if pd.isna(when) or ff_rows.empty:
+                seasonal = np.nan
+            else:
+                days = (when - ff_rows[DATE_COLUMN]).dt.days
+                values = pd.to_numeric(
+                    ff_rows.loc[
+                        days.between(
+                            period - SEASONAL_TOLERANCE_DAYS, period + SEASONAL_TOLERANCE_DAYS
+                        ),
+                        value_col,
+                    ],
+                    errors="coerce",
+                ).dropna()
+                seasonal = float(values.median()) if len(values) >= MIN_PERIODS else np.nan
+            features[name].append(seasonal)
+
+        kgha_tail = pd.to_numeric(ff_rows[KG_HA_COL], errors="coerce").tail(STD_WINDOW)
+        features[f"KG_HA_std_FF_{STD_WINDOW}"].append(
+            _rolling_history_value(ff_rows, KG_HA_COL, STD_WINDOW, std=True)
+        )
+        features[f"KG_HA_slope_FF_{SLOPE_WINDOW}"].append(
+            _slope_of_window(kgha_tail.to_numpy(dtype=float))
+        )
+        last_date = ff_rows[DATE_COLUMN].iloc[-1] if not ff_rows.empty else pd.NaT
+        features["days_since_last_FF"].append(
+            float((when - last_date).days)
+            if not pd.isna(when) and not pd.isna(last_date)
+            else np.nan
+        )
+        first_seen = fundo_first_seen.get(row["FUNDO"])
+        features["tenure_FUNDO_days"].append(
+            float((when - first_seen).days)
+            if not pd.isna(when) and first_seen is not None and not pd.isna(first_seen)
+            else 0.0
+        )
+
+        if flags["target_volatility"]:
+            features[f"KG_JR_H_std_FF_{STD_WINDOW}"].append(
+                _rolling_history_value(ff_rows, TARGET, STD_WINDOW, std=True)
+            )
+        if flags["feature_lags"]:
+            for value_col, value_name in (("P/BAYA", "PBAYA"), ("DPC", "DPC")):
+                for window in (7, 30):
+                    features[f"{value_name}_lag_FF_{window}"].append(
+                        _rolling_history_value(ff_rows, value_col, window)
+                    )
+
+        global_prior = _reference_prior(global_hist, when, hist, exante=exante)
+        global_lag = _rolling_history_value(global_prior, KG_HA_COL, 30)
+        current_kgha = pd.to_numeric(pd.Series([row[KG_HA_COL]]), errors="coerce").iloc[0]
+        ff30 = features["KG_HA_lag_FF_30"][-1]
+        ff90 = features["KG_HA_lag_FF_90"][-1]
+        target30 = features["KG_JR_H_lag_FF_30"][-1]
+        target90 = features["KG_JR_H_lag_FF_90"][-1]
+        f30 = features["KG_HA_lag_F_30"][-1]
+        fmt30 = features["KG_HA_lag_FMT_30"][-1]
+
+        features["KG_HA_ratio_FF_30"].append(_ratio_scalar(current_kgha, ff30))
+        features["KG_HA_ratio_FF_90"].append(_ratio_scalar(current_kgha, ff90))
+        features["delta_KG_JR_H_30_90"].append(_ratio_scalar(target30, target90))
+        features["KG_HA_REL_GLOBAL_30"].append(_ratio_scalar(current_kgha, global_lag))
+        features["KG_HA_REL_FORMATO_30"].append(_ratio_scalar(f30, fmt30))
+
+    return _finalize_frozen_features(out, features, flags)
+
+
+def _frozen_history_features(
+    X: pd.DataFrame,
+    history: pd.DataFrame,
+    flags: dict,
+    fundo_first_seen: dict,
+) -> pd.DataFrame:
+    """Versión vectorizada y batch-invariant del cálculo sobre historial."""
+    out, hist = _prepare_frozen_inputs(X, history)
+    query_dates = pd.to_datetime(out[DATE_COLUMN], errors="coerce")
+    exante = bool(flags.get("exante", False))
+    n_rows = len(out)
+    features = {name: np.full(n_rows, np.nan, dtype=float) for name in lag_output_columns(flags)}
+
+    # Rolling principales: se calcula cada estado histórico una sola vez y
+    # luego cada query hace lookup por fecha. Complejidad O(historia + batch).
+    main_group_maps: dict[str, dict[tuple[str, ...], pd.DataFrame]] = {}
+    row_group_maps: dict[str, dict[tuple[str, ...], pd.DataFrame]] = {}
+    for alias, cols in GROUP_DEFS:
+        source = hist
+        if exante:
+            source = (
+                hist.groupby(cols + [DATE_COLUMN], dropna=False, sort=False)[[TARGET, KG_HA_COL]]
+                .median()
+                .reset_index()
+            )
+        main_group_maps[alias] = _group_map(source, cols)
+        row_group_maps[alias] = _group_map(hist, cols)
+        for raw_key, raw_positions in out.groupby(cols, dropna=False, sort=False).indices.items():
+            positions = np.asarray(raw_positions, dtype=int)
+            frame = main_group_maps[alias].get(_group_key(raw_key))
+            if frame is None:
+                continue
+            cutoffs = _query_cutoffs(frame, query_dates, positions, same_day=not exante)
+            for value_col, value_name in ((TARGET, "KG_JR_H"), (KG_HA_COL, "KG_HA")):
+                series = pd.to_numeric(frame[value_col], errors="coerce")
+                for window in WINDOWS:
+                    state = (
+                        series.rolling(window, min_periods=MIN_PERIODS)
+                        .median()
+                        .to_numpy(dtype=float)
+                    )
+                    features[f"{value_name}_lag_{alias}_{window}"][positions] = _state_at_cutoff(
+                        state, cutoffs
+                    )
+
+    # Señales FF adicionales y estacionales.
+    ff_cols = ["FUNDO", "FORMATO"]
+    for raw_key, raw_positions in out.groupby(ff_cols, dropna=False, sort=False).indices.items():
+        positions = np.asarray(raw_positions, dtype=int)
+        frame = row_group_maps["FF"].get(_group_key(raw_key))
+        if frame is None:
+            continue
+        cutoffs = _query_cutoffs(frame, query_dates, positions, same_day=not exante)
+        target_values = pd.to_numeric(frame[TARGET], errors="coerce").to_numpy(dtype=float)
+        kgha_values = pd.to_numeric(frame[KG_HA_COL], errors="coerce")
+
+        if flags["simple_lags"]:
+            valid1 = cutoffs >= 1
+            valid2 = cutoffs >= 2
+            lag1 = np.full(len(positions), np.nan)
+            lag2 = np.full(len(positions), np.nan)
+            lag1[valid1] = target_values[cutoffs[valid1] - 1]
+            lag2[valid2] = target_values[cutoffs[valid2] - 2]
+            features["KG_JR_H_lag_FF_simple_1"][positions] = lag1
+            features["KG_JR_H_lag_FF_simple_2"][positions] = lag2
+            features["KG_JR_H_diff_1_FF"][positions] = lag1 - lag2
+
+        std_state = kgha_values.rolling(STD_WINDOW, min_periods=MIN_PERIODS).std().to_numpy()
+        slope_state = (
+            kgha_values.rolling(SLOPE_WINDOW, min_periods=MIN_PERIODS)
+            .apply(_slope_of_window, raw=True)
+            .to_numpy()
+        )
+        features[f"KG_HA_std_FF_{STD_WINDOW}"][positions] = _state_at_cutoff(std_state, cutoffs)
+        features[f"KG_HA_slope_FF_{SLOPE_WINDOW}"][positions] = _state_at_cutoff(
+            slope_state, cutoffs
+        )
+        if flags["target_volatility"]:
+            target_std = (
+                pd.Series(target_values)
+                .rolling(STD_WINDOW, min_periods=MIN_PERIODS)
+                .std()
+                .to_numpy()
+            )
+            features[f"KG_JR_H_std_FF_{STD_WINDOW}"][positions] = _state_at_cutoff(
+                target_std, cutoffs
+            )
+        if flags["feature_lags"]:
+            feature_cutoffs = _query_cutoffs(frame, query_dates, positions, same_day=True)
+            for value_col, value_name in (("P/BAYA", "PBAYA"), ("DPC", "DPC")):
+                series = pd.to_numeric(frame[value_col], errors="coerce")
+                for window in (7, 30):
+                    state = series.rolling(window, min_periods=MIN_PERIODS).median().to_numpy()
+                    features[f"{value_name}_lag_FF_{window}"][positions] = _state_at_cutoff(
+                        state, feature_cutoffs
+                    )
+
+        frame_dates = frame[DATE_COLUMN].to_numpy(dtype="datetime64[ns]")
+        q_dates = query_dates.iloc[positions].to_numpy(dtype="datetime64[ns]")
+        valid_last = (cutoffs > 0) & ~pd.isna(q_dates)
+        day_gap = np.full(len(positions), np.nan)
+        day_gap[valid_last] = (
+            (q_dates[valid_last] - frame_dates[cutoffs[valid_last] - 1])
+            .astype("timedelta64[D]")
+            .astype(float)
+        )
+        features["days_since_last_FF"][positions] = day_gap
+
+        seasonal_specs = [
+            (TARGET, "KG_JR_H_lag_FF_seasonal", SEASONAL_PERIOD_DAYS),
+            (KG_HA_COL, "KG_HA_lag_FF_seasonal", SEASONAL_PERIOD_DAYS),
+        ]
+        if flags["seasonal_2y"]:
+            seasonal_specs.append((TARGET, "KG_JR_H_lag_FF_seasonal_2y", 2 * SEASONAL_PERIOD_DAYS))
+        dates_days = frame[DATE_COLUMN].to_numpy(dtype="datetime64[D]")
+        for value_col, name, period in seasonal_specs:
+            values = pd.to_numeric(frame[value_col], errors="coerce").to_numpy(dtype=float)
+            for local_i, position in enumerate(positions):
+                if pd.isna(q_dates[local_i]):
+                    continue
+                query_day = q_dates[local_i].astype("datetime64[D]")
+                lo = np.searchsorted(
+                    dates_days,
+                    query_day - np.timedelta64(period + SEASONAL_TOLERANCE_DAYS, "D"),
+                    side="left",
+                )
+                hi = np.searchsorted(
+                    dates_days,
+                    query_day - np.timedelta64(period - SEASONAL_TOLERANCE_DAYS, "D"),
+                    side="right",
+                )
+                window_values = values[lo:hi]
+                valid_values = window_values[np.isfinite(window_values)]
+                if len(valid_values) >= MIN_PERIODS:
+                    features[name][position] = float(np.median(valid_values))
+
+    first_seen = out["FUNDO"].map(fundo_first_seen)
+    features["tenure_FUNDO_days"] = (
+        (query_dates - pd.to_datetime(first_seen, errors="coerce"))
+        .dt.days.fillna(0)
+        .to_numpy(float)
+    )
+
+    global_frame = hist.sort_values(DATE_COLUMN, kind="mergesort").reset_index(drop=True)
+    global_cutoffs = _query_cutoffs(global_frame, query_dates, np.arange(n_rows), same_day=True)
+    global_state = (
+        pd.to_numeric(global_frame[KG_HA_COL], errors="coerce")
+        .rolling(30, min_periods=MIN_PERIODS)
+        .median()
+        .to_numpy()
+    )
+    global_lag = _state_at_cutoff(global_state, global_cutoffs)
+
+    current_kgha = pd.to_numeric(out[KG_HA_COL], errors="coerce").to_numpy(dtype=float)
+
+    features["KG_HA_ratio_FF_30"] = _ratio_array(current_kgha, features["KG_HA_lag_FF_30"])
+    features["KG_HA_ratio_FF_90"] = _ratio_array(current_kgha, features["KG_HA_lag_FF_90"])
+    features["delta_KG_JR_H_30_90"] = _ratio_array(
+        features["KG_JR_H_lag_FF_30"], features["KG_JR_H_lag_FF_90"]
+    )
+    features["KG_HA_REL_GLOBAL_30"] = _ratio_array(current_kgha, global_lag)
+    features["KG_HA_REL_FORMATO_30"] = _ratio_array(
+        features["KG_HA_lag_F_30"], features["KG_HA_lag_FMT_30"]
+    )
+
+    return _finalize_frozen_features(out, features, flags)
+
+
 class LagFeatureTransformer(BaseEstimator, TransformerMixin):
     """Stateful transformer que calcula lags rolling/seasonal/ratios.
 
@@ -613,16 +1044,14 @@ class LagFeatureTransformer(BaseEstimator, TransformerMixin):
       agregadas (segun `lag_output_columns(self.flags_)`), calculadas sobre
       el propio train (esto es lo que ven los siguientes pasos del pipeline
       durante fit).
-    - `transform(X_new)` : combina history + filas nuevas (con TARGET=NaN
-      para las nuevas), llama a `add_lag_features` y devuelve solo las
-      filas nuevas con lags. Para inferencia el caller no necesita
-      conocer el historial.
+    - `transform(X_new)` : consulta el snapshot de history por grupo/fecha y
+      devuelve las filas nuevas con lags. Las filas del request nunca entran
+      en el historial de otras filas del mismo batch.
 
     Comportamiento ante NaN del target
     ----------------------------------
-    `pandas.rolling(...).median()` ignora NaN, asi que las filas nuevas
-    no contaminan los lags de filas historicas (aunque esos resultados
-    los descartamos igualmente).
+    El target de inferencia no es necesario: todos los agregados del target
+    salen exclusivamente de `history_`.
     """
 
     def __init__(self) -> None:
@@ -685,40 +1114,12 @@ class LagFeatureTransformer(BaseEstimator, TransformerMixin):
 
         self._validate_input(X)
 
-        X_work = X.copy().reset_index(drop=True)
-        X_work["__row_id"] = np.arange(len(X_work))
-        X_work["__is_new"] = True
-        if TARGET not in X_work.columns:
-            X_work[TARGET] = np.nan
-
-        history = self.history_.copy()
-        history["__row_id"] = -1
-        history["__is_new"] = False
-
-        for col in X_work.columns:
-            if col not in history.columns:
-                history[col] = np.nan
-        history = history[X_work.columns]
-
-        combined = pd.concat([history, X_work], axis=0, ignore_index=True)
-        combined_with_lags = add_lag_features(combined, self._flags())
-
-        new_only = (
-            combined_with_lags[combined_with_lags["__is_new"]]
-            .sort_values("__row_id")
-            .reset_index(drop=True)
+        return _frozen_history_features(
+            X,
+            self.history_,
+            self._flags(),
+            getattr(self, "fundo_first_seen_", {}),
         )
-
-        if hasattr(self, "fundo_first_seen_") and "tenure_FUNDO_days" in new_only.columns:
-            fechas_new = pd.to_datetime(new_only[DATE_COLUMN], errors="coerce")
-            first_seen_series = new_only["FUNDO"].map(self.fundo_first_seen_)
-            tenure_override = (fechas_new - first_seen_series).dt.days.astype(float)
-            new_only["tenure_FUNDO_days"] = tenure_override.fillna(0.0)
-
-        drop_cols = ["__row_id", "__is_new"]
-        if TARGET in new_only.columns and TARGET not in X.columns:
-            drop_cols.append(TARGET)
-        return new_only.drop(columns=drop_cols)
 
     def get_feature_names_out(self, input_features=None) -> list[str]:
         base: list[str] = list(input_features) if input_features is not None else []

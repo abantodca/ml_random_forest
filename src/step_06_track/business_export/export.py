@@ -87,7 +87,11 @@ def export_business_excel(
         y_h_true=oof_y_true,
         y_h_pred=y_h_pred_full,
         y_h_std=y_h_std_full,
-        conformal_residuals=oof_residuals if len(oof_residuals) >= 20 else None,
+        conformal_residuals=(
+            oof_residuals
+            if len(oof_residuals) >= 20 and nested_metrics.get("temporal_validation_nested") == 1.0
+            else None
+        ),
         conformal_alpha=0.05,
     )
 

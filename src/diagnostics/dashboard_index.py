@@ -69,6 +69,68 @@ _RE_WINNER_LEGACY = re.compile(r"^Winner_(.+?)$")
 _RE_RESID = re.compile(r"^residuals_(.+?)_(.+)$")
 
 
+def _report(
+    path: Path,
+    *,
+    kind: str,
+    variety: str | None,
+    label: str,
+    sub: str = "",
+) -> ReportFile:
+    return ReportFile(
+        filename=path.name,
+        kind=kind,
+        variety=variety,
+        label=label,
+        sub=sub,
+        ext=path.suffix.lstrip(".").lower(),
+        mtime=datetime.fromtimestamp(path.stat().st_mtime),
+    )
+
+
+def _classify_eda(path: Path, base: str) -> ReportFile:
+    match = _RE_EDA.match(base)
+    if match is None:
+        return _report(path, kind="eda", variety=None, label=base)
+    label = f"{match.group(2)} {match.group(3)}:{match.group(4)}"
+    return _report(path, kind="eda", variety=match.group(1), label=label)
+
+
+def _classify_winner(path: Path, base: str, *, kind: str) -> ReportFile | None:
+    sub = "Excel ejecutivo" if kind == "excel" else ""
+    match = _RE_WINNER_TS.match(base)
+    if match is not None:
+        seconds = match.group(5) or "00"
+        label = f"{match.group(2)} {match.group(3)}:{match.group(4)}:{seconds}"
+        return _report(path, kind=kind, variety=match.group(1), label=label, sub=sub)
+
+    match = _RE_WINNER_LEGACY.match(base)
+    if match is None:
+        return None
+    mtime = datetime.fromtimestamp(path.stat().st_mtime)
+    legacy_sub = sub or "Winner sin run-id"
+    return _report(
+        path,
+        kind=kind,
+        variety=match.group(1),
+        label=mtime.strftime("%Y-%m-%d %H:%M") + " (legacy)",
+        sub=legacy_sub,
+    )
+
+
+def _classify_residual(path: Path, base: str) -> ReportFile | None:
+    match = _RE_RESID.match(base)
+    if match is None:
+        return None
+    return _report(
+        path,
+        kind="resid",
+        variety=match.group(1),
+        label=match.group(2),
+        sub="Diagnostico residuales",
+    )
+
+
 def _classify(path: Path) -> ReportFile | None:
     """Devuelve un ReportFile si el archivo encaja en algun grupo, sino None."""
     name = path.name
@@ -79,57 +141,17 @@ def _classify(path: Path) -> ReportFile | None:
 
     base = name.rsplit(".", 1)[0]
     ext = path.suffix.lstrip(".").lower()
-    mtime = datetime.fromtimestamp(path.stat().st_mtime)
-
     if name.startswith("EDA_") and ext == "html":
-        m = _RE_EDA.match(base)
-        if m:
-            label = f"{m.group(2)} {m.group(3)}:{m.group(4)}"
-            return ReportFile(name, "eda", m.group(1), label, "", ext, mtime)
-        return ReportFile(name, "eda", None, base, "", ext, mtime)
+        return _classify_eda(path, base)
 
     if name.startswith("Winner_") and ext == "html":
-        m = _RE_WINNER_TS.match(base)
-        if m:
-            secs = m.group(5) or "00"
-            label = f"{m.group(2)} {m.group(3)}:{m.group(4)}:{secs}"
-            return ReportFile(name, "winner", m.group(1), label, "", ext, mtime)
-        m = _RE_WINNER_LEGACY.match(base)
-        if m:
-            return ReportFile(
-                name,
-                "winner",
-                m.group(1),
-                mtime.strftime("%Y-%m-%d %H:%M") + " (legacy)",
-                "Winner sin run-id",
-                ext,
-                mtime,
-            )
+        return _classify_winner(path, base, kind="winner")
 
     if name.startswith("Winner_") and ext == "xlsx":
-        m = _RE_WINNER_TS.match(base)
-        if m:
-            secs = m.group(5) or "00"
-            label = f"{m.group(2)} {m.group(3)}:{m.group(4)}:{secs}"
-            return ReportFile(name, "excel", m.group(1), label, "Excel ejecutivo", ext, mtime)
-        m = _RE_WINNER_LEGACY.match(base)
-        if m:
-            return ReportFile(
-                name,
-                "excel",
-                m.group(1),
-                mtime.strftime("%Y-%m-%d %H:%M") + " (legacy)",
-                "Excel ejecutivo",
-                ext,
-                mtime,
-            )
+        return _classify_winner(path, base, kind="excel")
 
     if name.startswith("residuals_") and ext == "html":
-        m = _RE_RESID.match(base)
-        if m:
-            return ReportFile(
-                name, "resid", m.group(1), m.group(2), "Diagnostico residuales", ext, mtime
-            )
+        return _classify_residual(path, base)
 
     return None
 

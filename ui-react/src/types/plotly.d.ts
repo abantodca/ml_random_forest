@@ -25,5 +25,7 @@ declare module 'plotly.js-dist-min' {
     config?: PlotlyConfig,
   ): Promise<HTMLElement>;
 
+  export function register(module: Record<string, unknown>): void;
+
   export function purge(root: HTMLElement): void;
 }

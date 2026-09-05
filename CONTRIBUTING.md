@@ -12,7 +12,7 @@
 ## 1. Setup local (una vez)
 
 ```bash
-# Dev deps (linter, hooks, type-checker — no hay pytest, ver ADR-008)
+# Dev deps (linter, hooks, type-checker y pytest; ver ADR-010)
 pip install -r requirements.txt -r requirements-dev.txt
 pre-commit install                 # instala los git hooks (ruff + higiene)
 
@@ -33,8 +33,8 @@ UI o en los artifacts del run en MLflow (no hay servidor estático: ADR-006).
 2. Edita. Los hooks de `pre-commit` formatean/lint en cada commit.
 3. **Lint** manual: `task lint` (== `ruff check …`). Formato: `ruff format .`.
 4. Cambios estructurales: validar con el stack (`task build` → `task train …` → revisar
-   UI/API/MLflow). No hay suite de tests committeada (ADR-008): se pega desde la guía
-   cuando se necesita.
+   UI/API/MLflow). La suite de contratos está versionada (ADR-010): ejecutá `task check` en cada
+   cambio antes de abrir el PR.
 5. **Commit** en español, `tipo(scope): resumen` (ver #4).
 
 ## 3. Convenciones de código
@@ -89,7 +89,7 @@ el error aparece lejos de la causa. Detalle en `CLAUDE.md` #1–#10.
 | `ui-react/src/` | React 19 + TS en capas (`core/ client/ schemas/ services/ presenters/ hooks/ store/ components/ pages/`) |
 | `scripts/` | helpers, no lógica ML — ver abajo |
 | `docs/` | runbooks (`01`/`02`), arquitectura (`03`), validación (`04`) y `adr/` |
-| `infra/`, `tasks/` | **no están en el repo**: se pegan desde `docs/02-produccion-aws.md` #3 y #4.1. Por eso el `Taskfile.yml` committeado es local-only y no declara `includes:` |
+| `infra/`, `tasks/` | **no están en el repo**: se pegan desde `docs/02-produccion-aws.md` #3 y #4.1. Por eso el `Taskfile.yml` base también se copia desde la Parte 0 de esa guía y no declara `includes:` |
 
 `scripts/` mezcla tres cosas; cada archivo tiene un consumidor concreto:
 
@@ -100,7 +100,7 @@ el error aparece lejos de la causa. Detalle en `CLAUDE.md` #1–#10.
 | `aws-suffix.sh`, `ensure-s3-bucket.sh` | `task setup` |
 | `metadata.sh` | `task train` (tags de trazabilidad del run) |
 | `extract_infra_from_docs.py` | `task infra:validate-docs` (`02-produccion-aws.md` #4.1.3) y el job de CI que valida el HCL de la guía (#6.3) |
-| `prod.env`, `ensure-env.sh` | solo Tramo II: `source scripts/prod.env` antes de operar AWS |
+| `prod.env`, `ensure-env.sh` (**por crear**) | Retirados para reiniciar producción; plantillas en `01-local.md` §3.5. El flujo local no los requiere. |
 
 El árbol detallado y el flujo del pipeline: `README.md`, secciones "Mapa de la
 arquitectura" y "Flujo del pipeline". Los diagramas visuales: `docs/03-arquitectura.md`.

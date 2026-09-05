@@ -27,10 +27,16 @@ bloque de rationale más denso del repo:
 **Todos los backends del registry entrenan, siempre.** `select_champion` elige por lex-order estricto:
 gate de overfitting (restricción, no objetivo) → MAPE OOF de negocio → wall time ante empate.
 
-**No hay flag para forzar un backend.** `README.md:136-137`:
+**No hay flag para forzar un backend.** La sección de selección de `README.md` establece:
 
 > `# Siempre entrena XGB y LGB y select_champion elige el ganador`
 > `# (ADR-002: el sistema decide, no hay flag para forzar un modelo).`
+
+La selección siempre produce un ganador para reportes, incluso si todos fallan
+el gap; eso no autoriza registro. `apply_quality_gate` bloquea gap alto,
+walkover, MAPE no finito, falta de skill y evidencia temporal que no provenga
+del outer nested. Los candidatos con MAPE no finito nunca desplazan a uno con
+MAPE finito.
 
 ## Consecuencias
 
@@ -39,8 +45,8 @@ gate de overfitting (restricción, no objetivo) → MAPE OOF de negocio → wall
 - La elección es auditable y reproducible: dada la misma data y el mismo seed, el campeón es el
   mismo. No depende de qué recordó el operador.
 - El punto de extensión es barato y fijo: *"Adding a backend = one new file in `src/step_04_train/`
-  + its entry in `registry.py` and `search_spaces.py`; `tuning.py` is untouched"* (`CLAUDE.md:101`).
-  Eso está además como checklist de PR en `CONTRIBUTING.md:69-70`.
+  + its entry in `registry.py` and `search_spaces.py`; `tuning.py` is untouched"* (invariantes de `CLAUDE.md`).
+  Eso está además como checklist de PR en `CONTRIBUTING.md`.
 - Protege a `tuning.py` de refactors: la tabla "NO partir" de
   `docs/REFACTOR_ARQUITECTURA_2026-06-23.md` lo lista con el motivo *"invariante #2: tuning.py
   untouched"*.
@@ -50,7 +56,7 @@ gate de overfitting (restricción, no objetivo) → MAPE OOF de negocio → wall
 - Pagás siempre el tiempo de entrenar **todos** los backends, aunque sospeches cuál va a ganar. Es el
   costo explícito de no confiar en la corazonada del operador.
 
-**Guard:** las corridas con `--tuning smoke` **nunca registran modelos** (`CLAUDE.md:102`).
+**Guard:** las corridas con `--tuning smoke` **nunca registran modelos** (contrato de registro en `CLAUDE.md`).
 
 ## Alternativas descartadas
 
@@ -61,7 +67,7 @@ gate de overfitting (restricción, no objetivo) → MAPE OOF de negocio → wall
 | `full_mape` (in-sample) como métrica de decisión | *"optimista por construccion y premiaba memorizar el train"*. Se conserva como informativa en dashboards | — |
 | `composite_score` | Degradado a tag de MLflow; *"el campeon NO lo usa para la decision"* | — |
 | Stacking | *"Stacking (eliminado, no existe)"* | — |
-| GPBoost / mixed-effects | Evaluado y removido: *"the data has no group structure that random effects capture beyond the per-group lag features"* (`CLAUDE.md:17-18`) | — |
+| GPBoost / mixed-effects | Evaluado y removido: no aportó estructura más allá de los lags por grupo (decisión ML en `CLAUDE.md`) | — |
 | Un flag `--force-backend` | Haría la elección dependiente del operador y no auditable | — |
 
 ## Dónde vive en el código

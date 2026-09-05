@@ -7,7 +7,7 @@ de confianza (MAE = 0.683 [0.671, 0.695]).
 
 Funciones:
   - bootstrap_metric_ci    : IC 95% de cualquier metrica via bootstrap percentile.
-  - conformal_intervals    : bandas de prediccion con garantia estadistica.
+  - conformal_intervals    : bandas por cuantil; garantía solo bajo intercambiabilidad.
   - calibration_bins       : agregacion por bin para calibration plot.
 
 Los tests de heterocedasticidad viven en `src.diagnostics.statistical_tests`
@@ -55,8 +55,10 @@ def bootstrap_metric_ci(
     Para `metric_fn` use sklearn.metrics directos: `mean_absolute_error`,
     `r2_score`, etc. Para metricas custom (MAPE), pasar callable.
 
-    Asunciones: muestras i.i.d. (cumple para OOF predictions de un modelo
-    fitteado; cada fila vista por un modelo distinto).
+    Asume muestras i.i.d.; ser OOF no garantiza independencia. Con fechas
+    repetidas, campañas o modelos entrenados sobre folds solapados, este IC
+    por filas es descriptivo. Para inferencia temporal se necesitan bloques
+    por fecha/campaña; estos intervalos no justifican una promoción.
     """
     y_true = np.asarray(y_true, dtype=float)
     y_pred = np.asarray(y_pred, dtype=float)
@@ -85,10 +87,12 @@ def conformal_intervals(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Split conformal prediction (Vovk et al., Lei et al.).
 
-    Devuelve `(y_low, y_high)` con garantia estadistica:
+    Devuelve `(y_low, y_high)`. La garantía conformal clásica
         P(y_real in [y_low, y_high]) >= 1 - alpha
-    bajo el supuesto de intercambiabilidad de las muestras (mas debil que
-    i.i.d.; cumple OOF predictions).
+    solo aplica si los residuos de calibración son independientes del ajuste y
+    son intercambiables con el futuro. Ser OOF por sí solo no demuestra ese
+    supuesto; en series temporales la cobertura se reporta como backtest
+    empírico, no como garantía futura.
 
     Implementacion: cuantil empirico de los residuos absolutos OOF, ajustado
     por finite-sample correction `(1-alpha)*(n+1)/n`. Esto es el split
@@ -99,8 +103,8 @@ def conformal_intervals(
     Limitacion: bandas SIMETRICAS y CONSTANTES en magnitud (mismo q para
     todas las predicciones). Si hay heteroscedasticidad fuerte, considerar
     extension Localized/CQR (futuro). Este split conformal sigue siendo
-    valido marginalmente (cobertura promedio 1-alpha) aunque no
-    condicionalmente por bin de prediccion.
+    válido marginalmente bajo intercambiabilidad, pero no condicionalmente por
+    bin de predicción.
     """
     abs_resid = np.abs(np.asarray(oof_residuals, dtype=float))
     abs_resid = abs_resid[np.isfinite(abs_resid)]

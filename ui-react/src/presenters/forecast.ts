@@ -9,7 +9,6 @@
 
 import { DRIFT_BADGE, type DriftStatus, type Variant } from '@/core/constants';
 import { errorMessage, isApiError } from '@/core/errors';
-import { round } from '@/core/format';
 import type { BatchDriftReport, ForecastRecord } from '@/schemas/models';
 import { createForecastBatch } from '@/services/forecastService';
 import type { GridRow } from '@/services/gridSchema';
@@ -25,6 +24,9 @@ export interface PredRow {
   kghoraPred: number;
   kgjnPred: number | null;
   confiabilidad: string;
+  kghoraLo: number | null;
+  kghoraHi: number | null;
+  horasEfectivas: number | null;
 }
 
 export interface BatchRunResult {
@@ -82,8 +84,11 @@ export async function executeBatch(
         fundo: item.fundo,
         formato: item.formato,
         kgHa: item.kgHa,
-        kghoraPred: round(item.kghoraPred, 3),
-        kgjnPred: item.kgjnPred ? round(item.kgjnPred, 3) : null,
+        kghoraPred: item.kghoraPred,
+        kghoraLo: item.kghoraLo,
+        kghoraHi: item.kghoraHi,
+        horasEfectivas: item.horasEfectivas,
+        kgjnPred: item.kgjnPred,
         confiabilidad: item.drift ? DRIFT_BADGE[item.drift.status] : '—',
       });
       result.records.push(item);

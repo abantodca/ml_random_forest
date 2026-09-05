@@ -1,213 +1,53 @@
-/**
- * Traduce la estadistica del modelo (KG/JR_H) al lenguaje de la gerencia. Unico
- * lugar donde vive esa traduccion; las paginas solo pintan lo que devuelve.
- *
- *   1. Desvio del plan: la dotacion es H = T/p, asi que |p - p̂|/p̂ ≈ MAPE.
- *   2. Direccion del sesgo: sobreestimar deja la cosecha corta (riesgo de
- *      servicio), subestimar sobra dotacion (riesgo de costo). No son igual de
- *      graves y la UI no los pinta igual.
- *   3. Confianza: sale del numero de pares proyectado-real disponibles.
- *
- * Los umbrales de #1 son los de `forecast_verdict` en el trainer y el reporte
- * de MLflow, para que las tres superficies digan lo mismo.
- */
-
+/** Descriptive error bands; these do not authorize business use. */
 import { fmt, fmtPct } from '@/core/format';
-
-/** Horas de una jornada estandar de campo — convierte kg/jornal-hora a kg/jornal. */
 export const JORNADA_HORAS = 8;
-
-/** Error porcentual por debajo del cual el pronostico decide solo. */
 export const MAPE_APTO = 10;
-/** Por encima de este error el pronostico no alcanza para decidir sin criterio agronomico. */
 export const MAPE_LIMITE = 20;
-
-/** Pares proyectado-real a partir de los cuales la medicion es representativa. */
-export const PARES_CONFIANZA_ALTA = 30;
-export const PARES_CONFIANZA_MEDIA = 10;
-
 export type ReadingStatus = 'ok' | 'warning' | 'alert' | 'unknown';
-export type Confidence = 'alta' | 'media' | 'baja' | 'ninguna';
 export type BiasDirection = 'sobreestima' | 'subestima' | 'equilibrado';
-
 export interface AccuracyInput {
-  /** Error porcentual absoluto medio (%). */
-  readonly mape: number;
-  /** Error absoluto medio en kg/jornal-hora. */
+  readonly mape: number | null;
   readonly mae: number;
-  /** Sesgo medio con signo (proyectado - real), kg/jornal-hora. */
   readonly bias: number;
-  /** Pares proyectado-real usados en la medicion. */
   readonly n: number;
+  readonly nMape?: number;
 }
-
 export interface AccuracyReading extends AccuracyInput {
   readonly status: ReadingStatus;
-  /** Etiqueta corta del veredicto — mismo vocabulario que el reporte de MLflow. */
   readonly verdict: string;
-  /** Frase de negocio que responde la pregunta de portada. */
   readonly headline: string;
-  /** Consecuencia operativa concreta. */
   readonly detail: string;
-  readonly confidence: Confidence;
   readonly confidenceNote: string;
   readonly direction: BiasDirection;
-  /** Lectura del sesgo en terminos de riesgo operativo. */
   readonly directionNote: string;
-  /** Desvio esperado de la dotacion planificada (%). */
-  readonly planDeviationPct: number;
-  /** Desvio tipico expresado por jornada completa (kg/jornal). */
   readonly kgPorJornal: number;
 }
-
-const VERDICT: Record<Exclude<ReadingStatus, 'unknown'>, string> = {
-  ok: 'Apto para decidir',
-  warning: 'Apto con monitoreo',
-  alert: 'No apto para decidir solo',
+const VERDICT: Record<ReadingStatus, string> = {
+  ok: 'Error observado bajo', warning: 'Error observado intermedio',
+  alert: 'Error observado alto', unknown: 'Evidencia insuficiente',
 };
-
-/** Vacio explicito: no hay cosecha real cargada todavia. */
-export const NO_ACCURACY: AccuracyReading = Object.freeze({
-  mape: 0,
-  mae: 0,
-  bias: 0,
-  n: 0,
-  status: 'unknown',
-  verdict: 'Sin medir',
-  headline: 'Todavía no se puede medir si el pronóstico acierta',
-  detail:
-    'Hace falta cargar la cosecha real para compararla contra lo proyectado. ' +
-    'Hasta entonces el sistema predice, pero nadie sabe con cuánto error.',
-  confidence: 'ninguna',
-  confidenceNote: 'Sin pares proyectado-real',
-  direction: 'equilibrado',
-  directionNote: '',
-  planDeviationPct: 0,
-  kgPorJornal: 0,
-});
-
-function readConfidence(n: number): { level: Confidence; note: string } {
-  if (n === 0) return { level: 'ninguna', note: 'Sin pares proyectado-real' };
-  if (n >= PARES_CONFIANZA_ALTA)
-    return { level: 'alta', note: `Medido sobre ${n} cosechas comparadas` };
-  if (n >= PARES_CONFIANZA_MEDIA)
-    return {
-      level: 'media',
-      note: `Sólo ${n} cosechas comparadas — la cifra todavía puede moverse`,
-    };
-  return {
-    level: 'baja',
-    note: `Apenas ${n} cosecha(s) comparada(s) — tomarlo como indicio, no como medición`,
-  };
+export function riskLevel(mape: number | null): ReadingStatus {
+  return mape === null || !Number.isFinite(mape) ? 'unknown' : mape < MAPE_APTO ? 'ok' : mape < MAPE_LIMITE ? 'warning' : 'alert';
 }
-
-/**
- * El sesgo importa por su DIRECCION, no por su magnitud: se considera relevante
- * cuando supera la mitad del error absoluto medio (por debajo, los desvios se
- * compensan y el modelo no tira sistematicamente para ningun lado).
- */
-function readDirection(bias: number, mae: number): { direction: BiasDirection; note: string } {
-  const material = Math.abs(bias) > Math.max(mae * 0.5, 1e-9);
-  if (!material) {
-    return {
-      direction: 'equilibrado',
-      note: 'Los desvíos se compensan: el modelo no tira sistemáticamente para ningún lado.',
-    };
-  }
-  const magnitud = `${fmt(Math.abs(bias))} kg/jornal-hora`;
-  return bias > 0
-    ? {
-        direction: 'sobreestima',
-        note:
-          `El modelo es optimista (${magnitud} de más): planificar con él asigna MENOS ` +
-          'jornales de los necesarios. Riesgo de no cerrar la cosecha en fecha.',
-      }
-    : {
-        direction: 'subestima',
-        note:
-          `El modelo es conservador (${magnitud} de menos): planificar con él asigna MÁS ` +
-          'jornales de los necesarios. Riesgo de costo, no de incumplimiento.',
-      };
+export function readAccuracy({ mape, mae, bias, n, nMape = n }: AccuracyInput): AccuracyReading {
+  const status = n === 0 ? 'unknown' : riskLevel(mape);
+  const direction = bias > 0 ? 'sobreestima' : bias < 0 ? 'subestima' : 'equilibrado';
+  const directionNote = n === 0 ? 'Sin observaciones.' : `Sesgo descriptivo: proyectado menos real, ${fmt(bias)} kg/jornal-hora. No determina por sí solo el coste operativo.`;
+  return { mape, mae, bias, n, nMape, status, verdict: VERDICT[status],
+    headline: n === 0 ? 'No hay pares elegibles en este periodo' : `Error porcentual observado: ${fmtPct(mape)} sobre ${nMape} pares válidos.`,
+    detail: 'La aprobación de uso requiere validación temporal, horizonte y restricciones del modelo. Los umbrales 10/20% son referencias descriptivas.',
+    confidenceNote: `${n} pares; ${nMape} válidos para MAPE. El tamaño de muestra no acredita representatividad ni confianza estadística.`,
+    direction, directionNote, kgPorJornal: mae * JORNADA_HORAS };
 }
-
-/** Lectura completa de la precision en produccion. */
-export function readAccuracy({ mape, mae, bias, n }: AccuracyInput): AccuracyReading {
-  if (n === 0) return NO_ACCURACY;
-
-  const status: Exclude<ReadingStatus, 'unknown'> =
-    mape < MAPE_APTO ? 'ok' : mape < MAPE_LIMITE ? 'warning' : 'alert';
-  const { level, note } = readConfidence(n);
-  const { direction, note: directionNote } = readDirection(bias, mae);
-
-  const headline =
-    status === 'ok'
-      ? `El plan de dotación se desvía ~${fmtPct(mape)}: el pronóstico alcanza para decidir.`
-      : status === 'warning'
-        ? `El plan de dotación se desvía ~${fmtPct(mape)}: útil para planificar, con revisión agronómica en las decisiones grandes.`
-        : `El plan de dotación se desvía ~${fmtPct(mape)}: demasiado para decidir sólo con el modelo.`;
-
-  const detail =
-    `Desvío típico de ${fmt(mae)} kg por jornal-hora — ` +
-    `${fmt(mae * JORNADA_HORAS)} kg por jornada de ${JORNADA_HORAS} h. ${directionNote}`;
-
-  return {
-    mape,
-    mae,
-    bias,
-    n,
-    status,
-    verdict: VERDICT[status],
-    headline,
-    detail,
-    confidence: level,
-    confidenceNote: note,
-    direction,
-    directionNote,
-    planDeviationPct: mape,
-    kgPorJornal: mae * JORNADA_HORAS,
-  };
-}
-
-/** Semaforo de una variedad por su error porcentual (mismo corte que el veredicto). */
-export function riskLevel(mape: number): Exclude<ReadingStatus, 'unknown'> {
-  return mape < MAPE_APTO ? 'ok' : mape < MAPE_LIMITE ? 'warning' : 'alert';
-}
-
-export interface QualityInput {
-  /** Varianza explicada out-of-fold. */
-  readonly r2: number;
-  /** Error porcentual out-of-fold (%). */
-  readonly mape: number;
-  /** Error absoluto medio out-of-fold (kg/jornal-hora). */
-  readonly mae: number;
-}
-
-export interface QualityReading {
-  readonly status: Exclude<ReadingStatus, 'unknown'>;
-  readonly verdict: string;
-  /** Que significa el R2 en lenguaje de negocio. */
-  readonly explained: string;
-  /** Que significa el error en lenguaje de negocio. */
-  readonly errorNote: string;
-}
-
-/**
- * Lectura de la calidad de un modelo entrenado (metricas OOF del registry).
- * Es la validacion del modelo, no la del pronostico en produccion: responde
- * "que tan bien aprendio", no "cuanto acerto la semana pasada".
- */
-export function readQuality({ r2, mape, mae }: QualityInput): QualityReading {
+export interface QualityInput { readonly r2: number | null; readonly mape: number | null; readonly mae: number | null }
+export function readQuality({ r2, mape, mae }: QualityInput) {
   const status = riskLevel(mape);
-  return {
-    status,
-    verdict: VERDICT[status],
-    explained: `Explica el ${fmtPct(r2 * 100, 0)} de la variación de productividad entre cosechas.`,
-    errorNote:
-      `Se equivoca ${fmt(mae)} kg/jornal-hora en promedio ` +
-      `(${fmt(mae * JORNADA_HORAS)} kg por jornada), un ${fmtPct(mape)} del valor real.`,
-  };
+  return { status, verdict: VERDICT[status],
+    explained: r2 === null ? 'R² no disponible.' : r2 < 0 ? `R² ${fmt(r2, 3)}: peor que la referencia constante de la evaluación.` : `R² reportado: ${fmt(r2, 3)}; consultar el protocolo de evaluación.`,
+    errorNote: `MAE ${fmt(mae)} kg/jornal-hora · MAPE ${fmtPct(mape)}. Métricas del registro; no acreditan aprobación operativa.` };
 }
-
-/** Promedio simple; 0 para lista vacia. */
-export const mean = (values: readonly number[]): number =>
-  values.length === 0 ? 0 : values.reduce((acc, value) => acc + value, 0) / values.length;
+export const mean = (values: readonly number[]): number => values.length ? values.reduce((a,b) => a+b,0)/values.length : 0;
+export const meanAvailable = (values: readonly (number | null)[]): number | null => {
+  const valid = values.filter((v): v is number => v !== null && Number.isFinite(v));
+  return valid.length ? mean(valid) : null;
+};

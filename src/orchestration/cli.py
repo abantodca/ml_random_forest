@@ -171,7 +171,7 @@ def apply_shadow_temporal_policy(
 
 def resolve_settings(args: argparse.Namespace) -> dict[str, int | bool | str]:
     """Aplica overrides CLI sobre el tuning profile base."""
-    base = dict(TUNING_PROFILES[args.tuning])
+    base: dict[str, int | bool | str] = dict(TUNING_PROFILES[args.tuning])
     overrides = {
         "n_trials": args.n_trials,
         "final_trials": args.final_trials,

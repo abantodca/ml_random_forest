@@ -56,7 +56,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
     ],
   },
   {
-    label: 'Modelos',
+    label: 'Data Science',
     pages: [
       {
         path: '/modelos',
@@ -72,6 +72,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
       },
     ],
   },
+  {label: 'ML Engineering', pages: [{path:'/sistema', title:'Operación del modelo', icon:'settings', hint:'Estado servido y diagnóstico operativo'}]},
 ];
 
 /** Diagnostico de infraestructura — fuera del menu, en la barra de estado. */
@@ -85,5 +86,5 @@ export const SYSTEM_PAGE: PageDefinition = {
 /** Listado plano (rutas conocidas por la app). */
 export const PAGES: readonly PageDefinition[] = [
   ...NAV_GROUPS.flatMap((group) => group.pages),
-  SYSTEM_PAGE,
+
 ];

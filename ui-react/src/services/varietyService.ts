@@ -23,7 +23,7 @@ export async function listVarieties(signal?: AbortSignal): Promise<VarietyViewMo
   } catch (error) {
     if (!isApiError(error)) throw error;
     logger.error('Error al obtener variedades: %s', errorMessage(error));
-    return [];
+    throw error;
   }
 
   const namesWithModel = allNames.filter((name) => availableNames.has(name));
@@ -59,7 +59,7 @@ async function fetchDetail(name: string, signal?: AbortSignal): Promise<VarietyV
   } catch (error) {
     if (!isApiError(error)) throw error;
     logger.warn('No se pudo obtener el detalle de la variedad %s: %s', name, errorMessage(error));
-    return parseVariety({ name, model_loaded: true, metrics: {} }, name);
+    throw error;
   }
 }
 

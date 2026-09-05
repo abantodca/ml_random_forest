@@ -2,7 +2,7 @@
 
 **Estado:** accepted
 **Número asignado:** 2026-07-20, en la reorganización documental. El invariante y su rationale ya
-estaban en `CLAUDE.md:127-132` y `CONTRIBUTING.md:63-64`.
+estaban en los invariantes de `CLAUDE.md` y el checklist de `CONTRIBUTING.md`.
 
 ## Contexto
 
@@ -15,7 +15,7 @@ sobre el dataset entero *antes* del split, cada fold de train contiene valores d
 están en su fold de test. El MAPE de CV sale optimista y el modelo elegido es el que mejor explotó la
 fuga, no el que mejor predice.
 
-`CLAUDE.md:127-132`:
+`CLAUDE.md` (invariante anti-leakage):
 
 > "Lag features are computed INSIDE the sklearn Pipeline (`LagFeatureTransformer`, step 0 of
 > `build_preprocessing_pipeline`) so each CV fold computes lags only from its own train slice —
@@ -30,6 +30,11 @@ fuga, no el que mejor predice.
 únicamente las 9 columnas crudas. Los flags de features se **hornean en `flags_` en el `fit`**; el
 `transform` nunca lee variables de entorno.
 
+En inferencia, `transform` consulta un snapshot congelado del historial de
+`fit`: ninguna fila nueva se convierte en antecedente de otra fila del mismo
+lote. Por contrato, predecir una fila sola o dentro de un batch produce los
+mismos lags. El lookup está vectorizado por grupo/fecha para conservar latencia.
+
 ## Consecuencias
 
 **Se gana:**
@@ -38,6 +43,8 @@ fuga, no el que mejor predice.
   campeón por esa métrica— decide sobre algo real.
 - El pipeline serializado es **autocontenido**: un `.joblib` cargado en otra máquina, sin el `.env`
   del entrenamiento, produce exactamente las mismas columnas.
+- La predicción es batch-invariant; el orden o tamaño del request no altera la
+  historia disponible para otra fila.
 
 **Se pierde:**
 
@@ -55,14 +62,14 @@ existió**)"*.
 |---|---|
 | Calcular lags en `data_loader.py` | Filtra información del futuro entre folds de CV. Es la razón de existir de este ADR |
 | Leer los flags de entorno en `transform()` | Un pipeline deserializado en otro entorno produciría columnas distintas — el bug que efectivamente ocurrió |
+| Concatenar todas las filas nuevas con `history_` | `KG/HA` y fechas de una fila nueva contaminan lags, ratios y cadencia de las siguientes |
 | Mover `LagFeatureTransformer` a otro módulo en un refactor | Su path está horneado en los `.joblib` ([ADR-005](ADR-005-nombres-step-xx-contrato-serializacion.md)) |
 
-## ⚠️ Deriva documental detectada
+## Deriva documental cerrada
 
-`README.md:343` afirma que los lags se calculan *"en `data_loader.py` antes del CV split"*, que es
-**exactamente lo contrario** de este ADR y de `CLAUDE.md:129`. Es documentación obsoleta que
-sobrevivió al cambio: describe el diseño que este ADR reemplazó. Corregir esa línea, porque hoy
-instruye a hacer justo lo que rompe el anti-leakage.
+Una referencia histórica por número de línea apuntaba a contenido que ya no existía. El README
+vigente describe correctamente que los lags se calculan dentro del pipeline. Las referencias
+operativas se mantienen por símbolo/archivo, no por números de línea mutables.
 
 ## Dónde vive en el código
 

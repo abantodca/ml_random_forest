@@ -8,12 +8,13 @@
  * componen filtros, cards, graficos y la carga de datos reales.
  */
 
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
+import { useSearchParams } from 'react-router-dom';
+import { Tabs } from '@/components/ui/Tabs';
 import {
   Banner,
   CardGrid,
-  Caption,
   EmptyState,
   Metric,
   PageHeader,
@@ -62,26 +63,33 @@ const NO_POINTS: readonly AccuracyPoint[] = [];
 
 export function TrackingPage() {
   const names = useVarietyNames();
+  const [params, setParams] = useSearchParams();
+  const [retrospective, setRetrospective] = useState(false);
+  const [format, setFormat] = useState(params.get('formato') ?? 'Todos');
+  const [from, setFrom] = useState(params.get('from') ?? '');
+  const [to, setTo] = useState(params.get('to') ?? '');
   const { data: health } = useHealth();
   const { variety, selectedFundos, selectedWeeks, setVariety, setSelectedFundos, setSelectedWeeks } =
     useTrackingStore();
 
   // Selecciona la primera variedad en cuanto el listado llega.
   useEffect(() => {
-    if (!variety && names.length > 0) setVariety(names[0]);
-  }, [names, variety, setVariety]);
+    const requested = params.get('variety');
+    if (requested && names.includes(requested) && requested !== variety) setVariety(requested);
+    else if (!variety && names.length > 0) setVariety(names[0]);
+  }, [names, params, variety, setVariety]);
 
-  const { data: points, isFetching } = useAccuracy(variety, { withDecomposition: true });
+  const { data: report, isFetching, isError, dataUpdatedAt } = useAccuracy(variety, { withDecomposition: retrospective, dateFrom: from || null, dateTo: to || null });
   // Identidad estable mientras no llega la data: evita recalcular filtros en cada render.
-  const allPoints = useMemo(() => points ?? NO_POINTS, [points]);
+  const allPoints = useMemo(() => report?.points ?? NO_POINTS, [report]);
 
   const options = useMemo(() => filterOptions(allPoints), [allPoints]);
   // `null` = "todavia no tocó el filtro" → equivale al default=todos de Streamlit.
-  const fundos = selectedFundos ?? options.fundos;
+  const fundos = useMemo(() => selectedFundos ?? (params.get('fundo') && params.get('fundo') !== 'Todos' ? [params.get('fundo') as string] : options.fundos), [selectedFundos, params, options.fundos]);
   const weeks = selectedWeeks ?? options.weeks;
   const filtered = useMemo(
-    () => applyFilters(allPoints, fundos, weeks),
-    [allPoints, fundos, weeks],
+    () => applyFilters(allPoints, fundos, weeks).filter(p => format === 'Todos' || p.formato === format),
+    [allPoints, fundos, weeks, format],
   );
 
   if (names.length === 0) {
@@ -115,10 +123,19 @@ export function TrackingPage() {
           hideLabel
           value={variety ?? ''}
           options={names}
-          onChange={setVariety}
+          onChange={value => {setParams(prev => {prev.set('variety',value); prev.delete('fundo'); return prev;}); setVariety(value);}}
         />
       </div>
 
+      <div className="grid gap-3 sm:grid-cols-3 mt-3">
+        <Select label="Formato" value={format} options={['Todos', ...new Set(allPoints.map(p => p.formato))]} onChange={setFormat} />
+        <label>Desde<input type="date" className="input block" value={from} onChange={e => setFrom(e.target.value)} /></label>
+        <label>Hasta<input type="date" className="input block" value={to} onChange={e => setTo(e.target.value)} /></label>
+      </div>
+      <p className="caption mt-3">Actualización: {dataUpdatedAt ? new Date(dataUpdatedAt).toLocaleString('es-CO') : 'Pendiente'}. Corte conservador: emisión y última revisión anteriores al día objetivo. No se reconstruyen versiones históricas sobrescritas.</p>
+      {report ? <p className="caption">{report.matched}/{report.eligible} claves elegibles con real; {report.excluded} emisiones/revisiones excluidas; {report.forecasts} pronósticos cargados. Fuente: históricos persistidos. Versión de emisión no disponible.</p> : null}
+      {isError ? <Banner variant="danger" message="No se pudo completar la consulta. Si aparecen datos previos, no están actualizados." /> : null}
+      <label className="block mt-3 text-sm"><input type="checkbox" checked={retrospective} onChange={e => setRetrospective(e.target.checked)} /> Calcular sensibilidad retrospectiva con modelo actual (no causal)</label>
       {isFetching ? <Spinner text="Comparando proyectado vs real..." /> : null}
 
       {allPoints.length > 0 ? (
@@ -139,16 +156,18 @@ export function TrackingPage() {
           ) : (
             <>
               <KpiSection points={filtered} />
-              <DistributionSection points={filtered} />
-              <DecompSection points={filtered} />
-              <ChartsSection points={filtered} />
-              <WeeklySection points={filtered} />
-              <DetailSection points={filtered} />
+              <Tabs tabs={[
+                {id:'residuals',label:'Residuos y segmentos',render:()=> <DistributionSection points={filtered} />},
+                {id:'series',label:'Paridad y tiempo',render:()=> <ChartsSection points={filtered} />},
+                {id:'weekly',label:'Medias semanales',render:()=> <WeeklySection points={filtered} />},
+                {id:'sensitivity',label:'Sensibilidad retrospectiva',render:()=> <DecompSection points={filtered} />},
+                {id:'detail',label:'Detalle',render:()=> <DetailSection points={filtered} />},
+              ]} />
             </>
           )}
         </>
       ) : (
-        !isFetching && (
+        !isFetching && !isError && (
           <EmptyState
             title="Todavía no hay cosechas comparables para esta variedad"
             icon="upload"
@@ -194,12 +213,12 @@ function KpiSection({ points }: { points: readonly AccuracyPoint[] }) {
       <div className="mt-4">
         <Verdict
           tone={TONE[reading.status]}
-          question="¿Se puede planificar con el pronóstico de esta variedad?"
+          question="¿Qué error se observa en esta población?"
           badge={reading.verdict}
           headline={reading.headline}
           sub={reading.detail}
           figure={{
-            label: 'Desvío del plan',
+            label: 'MAPE observado',
             value: vm.hasMape ? fmtPct(reading.mape) : '—',
             foot: reading.confidenceNote,
           }}
@@ -215,7 +234,7 @@ function KpiSection({ points }: { points: readonly AccuracyPoint[] }) {
           value={vm.hasMape ? fmtPct(reading.mape) : '—'}
           icon="target"
           status={METRIC_STATUS[reading.status]}
-          foot="Cuánto se corre la dotación planificada respecto de la necesaria."
+          foot="Error porcentual medio; excluye reales iguales a cero."
         />
         <Metric
           label="Error absoluto"
@@ -224,7 +243,7 @@ function KpiSection({ points }: { points: readonly AccuracyPoint[] }) {
           icon="gauge"
           foot={
             <>
-              <strong>{fmt(reading.kgPorJornal)} kg</strong> por jornada de {JORNADA_HORAS} h
+              <strong>{fmt(reading.kgPorJornal)} kg</strong> en escenario de {JORNADA_HORAS} h
             </>
           }
         />
@@ -275,7 +294,7 @@ function DistributionSection({ points }: { points: readonly AccuracyPoint[] }) {
 
   const boxFigure = useMemo(() => buildResidualBox(byFundo, 'fundo'), [byFundo]);
 
-  if (points.length < 3) return null;
+  if (points.length < 3) return <p className="caption mt-3">Menos de tres pares: consulte las observaciones en Detalle; no se estima una distribución estable.</p>;
 
   return (
     <>
@@ -284,7 +303,7 @@ function DistributionSection({ points }: { points: readonly AccuracyPoint[] }) {
       </SectionTitle>
       <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
         <div className="card card-pad">
-          <Plot figure={histogram} ariaLabel="Histograma del error" className="" />
+          <Plot figure={histogram} context={pointContext(points)} ariaLabel="Histograma del error" className="" />
           <FigureNote>
             Si la masa se concentra en cero el modelo no tira para ningún lado. La línea roja es el
             sesgo medio: cuanto más lejos del cero, más sistemático es el desvío.
@@ -292,7 +311,7 @@ function DistributionSection({ points }: { points: readonly AccuracyPoint[] }) {
         </div>
         {byFundo.length > 0 ? (
           <div className="card card-pad">
-            <Plot figure={boxFigure} ariaLabel="Error por fundo" className="" />
+            <Plot figure={boxFigure} context={pointContext(points)} ariaLabel="Error por fundo" className="" />
             <FigureNote>
               Cada caja cubre el 50% central de las cosechas de ese fundo y los puntos son las
               cosechas individuales. Sólo se muestran fundos con al menos 2 cosechas comparadas.
@@ -306,69 +325,15 @@ function DistributionSection({ points }: { points: readonly AccuracyPoint[] }) {
 
 function DecompSection({ points }: { points: readonly AccuracyPoint[] }) {
   const vm = useMemo(() => buildDecompVM(points), [points]);
-
-  if (!vm.available) {
-    return (
-      <div className="mt-3">
-        <EmptyState
-          title="Todavía no se puede separar el error de datos del error del modelo"
-          icon="help"
-          help={
-            <>
-              Subí datos reales con las features completas (DPC, HA, DIA_COSECHA…) para saber si el
-              error viene del <strong>input proyectado</strong> o del <strong>modelo</strong>.
-            </>
-          }
-        />
-      </div>
-    );
-  }
-
-  return (
-    <>
-      <SectionTitle>¿El error viene del dato o del modelo?</SectionTitle>
-      <CardGrid columns={2}>
-        <Metric
-          label="Error atribuible al dato"
-          value={fmt(vm.meanData)}
-          unit="kg/jornal-h"
-          icon="edit_note"
-          status={vm.dataVariant === 'warning' ? 'warning' : 'neutral'}
-          foot={
-            <>
-              Lo que se pierde por errar la <strong>proyección de KG/HA</strong> que se carga al
-              pronosticar.
-            </>
-          }
-        />
-        <Metric
-          label="Error atribuible al modelo"
-          value={fmt(vm.meanModel)}
-          unit="kg/jornal-h"
-          icon="model_training"
-          status={vm.modelVariant === 'warning' ? 'warning' : 'neutral'}
-          foot={
-            <>
-              Lo que erra el modelo aun cuando se le dan los <strong>datos reales</strong>.
-            </>
-          }
-        />
-      </CardGrid>
-      <Caption>
-        {vm.predominant === 'data' ? (
-          <>
-            Pesa más el <strong>dato de entrada</strong>: afinar la proyección de KG/HA baja el
-            error más que reentrenar el modelo.
-          </>
-        ) : (
-          <>
-            Pesa más el <strong>modelo</strong>: incluso con datos reales se desvía, así que
-            conviene reentrenar o revisar las variables que usa.
-          </>
-        )}
-      </Caption>
-    </>
-  );
+  return <section className="card card-pad mt-3">
+    <h2>Sensibilidad retrospectiva a las entradas disponibles</h2>
+    <p className="caption">Usa el modelo actualmente servido, no una versión histórica fija. Las entradas reales faltantes se sustituyen por las originales. Cambios de versión, entradas incompletas y condiciones temporales impiden atribuir causas.</p>
+    {vm.available ? <CardGrid columns={2}>
+      <Metric label="Cambio absoluto de predicción" value={fmt(vm.meanData)} unit="kg/jornal-hora" foot="Diferencia entre predicción original y reconstrucción actual." />
+      <Metric label="Residuo de la reconstrucción" value={fmt(vm.meanModel)} unit="kg/jornal-hora" foot="Reconstrucción con entradas disponibles menos resultado real." />
+    </CardGrid> : <p>No calculada o sin resultados disponibles. Active la opción retrospectiva para consultar el modelo actual.</p>}
+    <p className="caption">Reconstrucciones disponibles: {points.filter(p => p.predOnReal !== null).length}/{points.length}. No permite concluir si conviene reentrenar.</p>
+  </section>;
 }
 
 function ChartsSection({ points }: { points: readonly AccuracyPoint[] }) {
@@ -388,19 +353,19 @@ function ChartsSection({ points }: { points: readonly AccuracyPoint[] }) {
     <>
       <SectionTitle>Proyectado contra real</SectionTitle>
       <div className="flex flex-col gap-3">
-        <Plot figure={lineFigure} ariaLabel="Proyectado vs real en el tiempo" />
-        <Plot figure={residualFigure} ariaLabel="Error del pronóstico en el tiempo" />
+        <Plot figure={lineFigure} context={pointContext(points)} ariaLabel="Proyectado vs real en el tiempo" />
+        <Plot figure={residualFigure} context={pointContext(points)} ariaLabel="Error del pronóstico en el tiempo" />
       </div>
 
       <SectionTitle aside="Cada punto es una cosecha; la diagonal es el pronóstico perfecto">
         Dispersión del error
       </SectionTitle>
-      <Plot figure={parityFigure} ariaLabel="Gráfico de paridad real vs proyectado" />
+      <Plot figure={parityFigure} context={pointContext(points)} ariaLabel="Gráfico de paridad real vs proyectado" />
 
       {vm.hasDecomp ? (
         <>
           <SectionTitle>Diagnóstico del error</SectionTitle>
-          <Plot figure={decompFigure} ariaLabel="Diagnóstico de error de datos vs error de modelo" />
+          <Plot figure={decompFigure} context={pointContext(points)} ariaLabel="Diagnóstico de error de datos vs error de modelo" />
         </>
       ) : null}
     </>
@@ -410,8 +375,8 @@ function ChartsSection({ points }: { points: readonly AccuracyPoint[] }) {
 const WEEKLY_COLUMNS: ReadonlyArray<Column<WeeklyTableRow>> = [
   { key: 'semana', header: 'Semana', render: (row) => row.semana },
   { key: 'semaforo', header: 'Estado', render: (row) => row.semaforo, width: '7rem' },
-  { key: 'proyectado', header: 'Proyectado', render: (row) => fmt(row.proyectado, 1), numeric: true },
-  { key: 'real', header: 'Real', render: (row) => fmt(row.real, 1), numeric: true },
+  { key: 'proyectado', header: 'Media proyectada (kg/jornal-h)', render: (row) => fmt(row.proyectado, 1), numeric: true },
+  { key: 'real', header: 'Media real (kg/jornal-h)', render: (row) => fmt(row.real, 1), numeric: true },
   { key: 'cumpl', header: 'Desvío', render: (row) => row.cumplimiento, numeric: true },
   { key: 'puntos', header: 'Cosechas', render: (row) => row.puntos, numeric: true },
 ];
@@ -427,16 +392,16 @@ function WeeklySection({ points }: { points: readonly AccuracyPoint[] }) {
 
   return (
     <>
-      <SectionTitle>Cierre semanal</SectionTitle>
+      <SectionTitle>Medias semanales</SectionTitle>
 
       {vm.cumplimiento !== null ? (
         <CardGrid columns={3}>
           <Metric
-            label="Cumplimiento global"
+            label="Razón real / proyectado"
             value={fmtPct(vm.cumplimiento)}
             icon="check_circle"
             status={vm.cumplVariant === 'success' ? 'success' : 'warning'}
-            foot="Proyectado acumulado sobre real acumulado. 100% = clavado."
+            foot="Razón de medias por observación; no mide cumplimiento de volumen ni pondera horas-persona."
           />
           <Metric
             label="Semana más ajustada"
@@ -456,12 +421,12 @@ function WeeklySection({ points }: { points: readonly AccuracyPoint[] }) {
       ) : null}
 
       <div className="mt-3 flex flex-col gap-3">
-        <Plot figure={figure} ariaLabel="Cierre semanal proyectado vs real" />
+        <Plot figure={figure} context={pointContext(points)} ariaLabel="Medias semanales proyectado vs real" />
         <DataTable
           rows={vm.tableRows}
           columns={WEEKLY_COLUMNS}
           rowKey={(row) => row.semana}
-          caption="Cierre semanal"
+          caption="Medias semanales"
         />
       </div>
     </>
@@ -510,3 +475,8 @@ const Header = () => (
     subtitle="Qué tanto se acercó lo proyectado a la cosecha real, y de dónde viene la diferencia."
   />
 );
+
+function pointContext(points: readonly AccuracyPoint[]) {
+  const dates = points.map(p=>p.fecha).sort();
+  return `Históricos persistidos · ${[...new Set(points.map(p=>p.variety))].join(', ')} · fundos ${[...new Set(points.map(p=>p.fundo))].join(', ')} · formatos ${[...new Set(points.map(p=>p.formato))].join(', ')} · ${dates[0] ?? '—'} / ${dates.at(-1) ?? '—'} · n=${points.length} · versión de emisión no disponible`;
+}

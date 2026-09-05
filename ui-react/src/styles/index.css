@@ -84,9 +84,9 @@
      tabla equivalente (regla de relieve).                      */
   --series-1: #4f46e5; /* identidad principal / proyectado    */
   --series-2: #eb6834; /* segunda serie / real                */
-  --series-3: #1baf7a; /* tercera serie                       */
+  --series-3: #13855d; /* tercera serie                       */
   --series-neg: #e34948; /* polo cálido del par divergente    */
-  --series-muted: #94a3b8; /* contexto (emphasis)             */
+  --series-muted: #64748b; /* contexto (emphasis)             */
   --grid-line: #eceef4;
   --axis-ink: #6b7488;
 
@@ -1391,3 +1391,16 @@ h4 {
     display: none !important;
   }
 }
+
+/* Audit: readable focus, mobile modal and technical tables. */
+.skip-link { position: fixed; left: 1rem; top: -8rem; z-index: 100; padding: .75rem; background: white; color: #0b1220; }
+.skip-link:focus { top: 1rem; }
+.mobile-nav { margin: 0; height: 100dvh; max-height: 100dvh; max-width: 90vw; padding: 0; border: 0; overflow: auto; background: #101827; color: white; }
+.mobile-nav::backdrop { background: rgb(0 0 0 / .5); }
+.mobile-nav .sidebar { height: auto; min-height: calc(100dvh - 4rem); }
+.data-table tr[data-selected] { background: #eef2ff; }
+.tablist { overflow-x: auto; }
+.tab { white-space: nowrap; }
+@media print { details { break-inside: avoid; } .mobile-nav { display: none; } }
+.section-head { flex-wrap: wrap; }
+.section-head h2, .section-aside { min-width: 0; max-width: 100%; white-space: normal; }

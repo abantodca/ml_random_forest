@@ -126,3 +126,46 @@ Ver `.env.example`. En el contenedor las lee `docker-entrypoint.sh`:
 6. **Nada de `dangerouslySetInnerHTML`** con datos del backend: el markdown
    ligero se renderiza como JSX en `lib/richText.tsx`; el reporte HTML del
    modelo va en un `<iframe sandbox>`.
+
+## Verificación de la auditoría de interfaz (2026-09-05)
+
+```bash
+npm ci
+npm test
+npm run lint
+npm run build
+```
+
+`npm test` ejecuta contratos de métricas ausentes, bandas, corte temporal,
+paginación, agregaciones y contraste. No necesita API ni datos reales.
+
+Para revisar las seis pantallas con respuestas simuladas:
+
+```bash
+npx playwright install chromium
+npm run dev -- --host 127.0.0.1
+# En otra terminal:
+npm run test:browser
+```
+
+Playwright necesita las bibliotecas de sistema compatibles con Chromium.
+`UI_BASE_URL` permite cambiar el puerto local; la prueba rechaza destinos que
+no sean localhost/127.0.0.1. Todas las rutas `/api/**` se interceptan, incluidas
+las escrituras de prueba. Capturas y resumen quedan en `/tmp/rnd-ui-review`
+(o `UI_SCREENSHOT_DIR`). No ejecutarla contra producción.
+
+La prueba comprueba cuatro anchos (1440/1024/720/390), teclado, errores de
+JavaScript, datos vacíos y fallos, además de bandas API/legacy. El ancho 720
+comprueba reflujo equivalente a reducir a la mitad 1440; no sustituye una
+prueba de zoom nativo ni una auditoría con lector de pantalla.
+
+El seguimiento aplica un corte conservador: emisión y última modificación
+anteriores al día objetivo. Excluye cambios posteriores sin reconstruir
+revisiones sobrescritas. La sensibilidad retrospectiva es opcional y usa el
+modelo actual; no constituye atribución causal. La portada separa evidencia
+operativa de métricas de entrenamiento.
+
+La API todavía debe exponer versión de emisión, metadata de calibración,
+protocolo temporal y telemetría para completar esas capacidades. La UI muestra
+su ausencia y no genera resultados sustitutivos. Consulte la
+[auditoría y remediación](../docs/10-auditoria-ui-react-2026-09-05.md).

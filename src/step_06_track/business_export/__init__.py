@@ -15,8 +15,8 @@ natural. 8 hojas (orden de lectura):
                          operacional para filtros + pivots del negocio.
   7. Predicciones_Total  Idem con el modelo aplicado a TODA la data
                          (in-sample, sesgado/optimista — sanity check).
-                         Incluye banda de confianza al 95% (mean +/- 1.96*std)
-                         si el modelo es OOFEnsembleRegressor con K>=2.
+                         Bandas empíricas solo con residuos de validación
+                         temporal; dispersión del ensemble no acredita cobertura.
   8. Glosario            Diccionario de terminos tecnicos en lenguaje claro.
 
 Submodulos:

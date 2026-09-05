@@ -96,7 +96,7 @@ def compute_inv_target_weights(
     if not valid.any():
         return np.ones(n, dtype=float)
     ref = float(np.median(y_arr[valid]))
-    weights = np.ones(n, dtype=float)
+    weights: np.ndarray = np.ones(n, dtype=float)
     weights[valid] = ref / y_arr[valid]
-    weights = np.clip(weights, 1.0 / weight_cap, weight_cap)
+    weights = np.asarray(np.clip(weights, 1.0 / weight_cap, weight_cap), dtype=float)
     return _renormalize_mean1(weights)

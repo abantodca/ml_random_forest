@@ -7,6 +7,7 @@
  * los campos (incluidas las `*Variant` ya resueltas).
  */
 
+import { MAPE_APTO, MAPE_LIMITE } from '@/services/business';
 import type { Variant } from '@/core/constants';
 import { asNumberOrNull } from '@/schemas/primitives';
 import type { VarietyViewModel } from '@/schemas/models';
@@ -118,9 +119,9 @@ function overfitBadge(maeGapRel: number | null, r2Gap: number | null): [string, 
     (maeGapRel !== null && maeGapRel > OVERFIT_MAE_THR_WARN) ||
     (r2Gap !== null && r2Gap > OVERFIT_R2_THR_WARN);
 
-  if (isBad) return ['Sobreajuste', 'danger'];
-  if (isWarn) return ['Sobreajuste leve', 'warning'];
-  return ['Generaliza bien', 'success'];
+  if (isBad) return ['Brecha amplia', 'warning'];
+  if (isWarn) return ['Brecha intermedia', 'info'];
+  return ['Brecha pequeña', 'info'];
 }
 
 function buildParamsVM(bestParams: Record<string, unknown>): ParamGroupsVM {
@@ -147,8 +148,8 @@ export function buildDetailVM(vm: VarietyViewModel): ModelDetailVM {
     vm,
     badgeLabel,
     badgeVariant,
-    r2Variant: vm.r2 >= 0.7 ? 'success' : 'warning',
-    mapeVariant: vm.mape <= 15 ? 'success' : 'warning',
+    r2Variant: vm.r2 === null ? 'info' : vm.r2 < 0 ? 'warning' : 'primary',
+    mapeVariant: vm.mape === null ? 'info' : vm.mape < MAPE_APTO ? 'success' : vm.mape < MAPE_LIMITE ? 'warning' : 'danger',
     gaps,
     params: buildParamsVM(vm.bestParams),
   };

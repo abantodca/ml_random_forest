@@ -47,12 +47,11 @@ class MLflowService:
     Características:
     - Carga y cache de modelos en memoria
     - Predicciones individuales y batch
-    - Recarga inteligente de modelos (solo si hay nueva versión)
+    - Recarga inteligente de modelos (solo si cambia el alias aprobado)
     - Verificación de conectividad con MLflow
     """
 
     _MAX_REGISTERED_MODELS: int = settings.mlflow_max_registered_models
-    _LATEST_VERSION_ONLY: int = 1
 
     def __init__(
         self,
@@ -166,10 +165,9 @@ class MLflowService:
 
     async def reload_models(self) -> dict:
         """
-        Recarga modelos que tengan nueva versión en MLflow.
+        Recarga modelos cuyo alias aprobado cambió en MLflow.
 
-        Cada variedad hace una sola llamada a MLflow (search_model_versions +
-        get_run) en lugar de las tres anteriores.
+        Cada variedad resuelve el alias y su run sin mirar versiones pending.
 
         Returns:
             Diccionario con información del reload:
@@ -252,12 +250,8 @@ class MLflowService:
         El modelo cacheado es un pyfunc wrapper; el sklearn real (el
         OOFEnsembleRegressor) vive en `_model_impl.sklearn_model`.
 
-        Prioridad de la incertidumbre:
-          1. `conformal_` (metadata calibrada con residuos OOF, por fundo,
-             con deteccion de cold-start) — cobertura estadistica real.
-          2. `predict_with_std` (±std del ensemble) — heuristica legacy,
-             cobertura << nominal; solo para modelos sin conformal_.
-          3. stds=None (pickles pre-ensemble).
+        Solo metadata temporal empírica habilita bandas. Modelos legacy sin ella
+        conservan predicción puntual y devuelven incertidumbre ausente.
         """
         model = self._get_or_load(variety)
         impl = getattr(model, "_model_impl", None)
@@ -291,7 +285,7 @@ class MLflowService:
     def get_winner_dashboard_html(self, variety: str) -> str:
         """Devuelve el HTML del reporte gerencial `Winner_<VARIETY>.html`.
 
-        Localiza el run_id de la última versión del registered model en
+        Localiza el run_id de la versión aprobada por alias en
         MLflow y descarga el artifact `winner_dashboard/Winner_<VARIETY>.html`
         a un directorio temporal del proceso. Cachea en memoria por (variety, run_id)
         para no rebajar el archivo en cada request.
@@ -356,32 +350,36 @@ class MLflowService:
             return model
 
     def _fetch_latest_run(self, variety: str) -> tuple[Any, Any] | None:
-        """Una sola consulta a MLflow: última versión registrada + su run.
+        """Consulta la versión aprobada (`champion`) y su run.
 
-        Centraliza el round-trip (`search_model_versions` + `get_run`) que
+        Centraliza el round-trip (`get_model_version_by_alias` + `get_run`) que
         comparten `get_latest_version_info` y `_fetch_model_info`, evitando
         dos llamadas distintas que pedían lo mismo. Devuelve `(version, run)`
-        o `None` si la variedad no tiene versión registrada. No atrapa
+        o `None` si la variedad no tiene versión aprobada. No atrapa
         excepciones: cada caller decide cómo degradar.
         """
         client = mlflow.tracking.MlflowClient()
         model_name = f"{self.experiment_prefix}{variety}"
-        versions = client.search_model_versions(
-            f"name='{model_name}'",
-            max_results=self._LATEST_VERSION_ONLY,
-            order_by=["version_number DESC"],
-        )
-        if not versions:
+        approved = None
+        for alias in ("champion", "production"):
+            try:
+                approved = client.get_model_version_by_alias(model_name, alias)
+                break
+            except mlflow.exceptions.MlflowException:
+                continue
+        if approved is None:
             return None
-        latest = versions[0]
-        run = client.get_run(latest.run_id)
-        return latest, run
+        if approved.run_id is None:
+            logger.warning("Alias aprobado sin run_id para '%s'", model_name)
+            return None
+        run = client.get_run(approved.run_id)
+        return approved, run
 
     def get_latest_version_info(self, variety: str) -> ModelVersionInfo | None:
-        """Versión + run_id + params en una sola consulta a MLflow.
+        """Versión aprobada + run_id + params en una sola consulta a MLflow.
 
         Público porque colaboradores externos (p. ej. `DriftService`)
-        necesitan el run_id de la última versión para invalidar su cache
+        necesitan el run_id de la versión aprobada para invalidar su cache
         por (variety, run_id); exponerlo evita que alcancen un método
         privado de esta clase.
 
@@ -534,7 +532,7 @@ class MLflowService:
             "variety": variety,
             "version": latest_version,
             "status": "unchanged",
-            "message": "Ya está en la última versión",
+            "message": "Ya está en la versión aprobada",
             "training_params": params,
         }
 

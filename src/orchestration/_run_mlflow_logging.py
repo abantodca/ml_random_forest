@@ -12,9 +12,16 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 
-from src.config import REPORTS_DIR, TRAINING_FILE
+from src.config import (
+    CV_OUTER_STRATEGY,
+    EXANTE_MODE,
+    PRODUCT_MODE,
+    REPORTS_DIR,
+    REQUIRE_TEMPORAL_GATE,
+    TRAINING_FILE,
+)
 from src.diagnostics.residuals import write_residual_report
-from src.diagnostics.run_metadata import collect_run_metadata
+from src.diagnostics.run_metadata import build_run_key, collect_run_metadata
 from src.step_06_track.business_validation import (
     BusinessValidation,
     validate_against_business_unit,
@@ -32,6 +39,12 @@ from src.utils.logger import log_business_audit
 
 def set_initial_run_tags(variety: str, model_type: str, version: int, args) -> None:
     """Tags MLflow basicos al abrir el run. Se invoca DENTRO del start_run."""
+    from src.config import ENABLE_LAG_FEATURES
+    from src.variety_config import for_variety
+
+    shadow = bool(getattr(args, "shadow_temporal_window", False))
+    variety_cfg = for_variety(variety, shadow_temporal=shadow)
+    effective_cv = variety_cfg.cv_outer_strategy or CV_OUTER_STRATEGY
     set_tags(
         {
             "variety": variety,
@@ -39,8 +52,18 @@ def set_initial_run_tags(variety: str, model_type: str, version: int, args) -> N
             "model_type": model_type,
             "version": f"v{version}",
             "trained_at": datetime.now().isoformat(timespec="seconds"),
-            "shadow_temporal": str(bool(getattr(args, "shadow_temporal_window", False))).lower(),
-            "promotion_blocked": str(bool(getattr(args, "shadow_temporal_window", False))).lower(),
+            "shadow_temporal": str(shadow).lower(),
+            "promotion_blocked": str(shadow).lower(),
+            "search_space_profile": "stable",
+            "lag_features_enabled": str(
+                ENABLE_LAG_FEATURES
+                if variety_cfg.enable_lag_features is None
+                else variety_cfg.enable_lag_features
+            ).lower(),
+            "product_mode": PRODUCT_MODE or "undeclared",
+            "exante_mode": str(EXANTE_MODE).lower(),
+            "cv_outer_strategy": effective_cv,
+            "require_temporal_gate": str(REQUIRE_TEMPORAL_GATE).lower(),
         }
     )
 
@@ -114,6 +137,15 @@ def log_run_metadata_and_params(
             training_file=TRAINING_FILE,
             n_rows=int(X.shape[0]),
             n_cols=int(X.shape[1]),
+        )
+        metadata_tags["run_key"] = build_run_key(
+            dataset_sha256=metadata_tags.get("dataset_sha256", "unknown"),
+            dataset_s3_version_id=metadata_tags.get("dataset_s3_version_id", "unversioned"),
+            git_commit=metadata_tags.get("git_commit", "unknown"),
+            tuning=str(args.tuning),
+            variety=variety,
+            model_type=model_type,
+            seed=metadata_tags.get("seed", "42"),
         )
         set_tags(metadata_tags)
     except (OSError, ValueError):

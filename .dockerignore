@@ -28,8 +28,6 @@ notebooks/
 # La UI buildea con su propio contexto (ui-react/). La API SI necesita api/ +
 # src/ (no excluir), pero no ui-react/. Excluirla importa: node_modules/ + dist/
 # son ~190 MB que se enviarian al daemon en cada build de trainer/api.
-# La infra Terraform vive solo en docs/02-produccion-aws.md (single source of
-# truth, no hay carpeta `infra/` en este repo).
 ui-react/
 
 # ── Cache Python ─────────────────────────────────────────────────────────
@@ -91,3 +89,11 @@ Thumbs.db
 *.log
 *.tmp
 *.bak
+
+# IaC, saved plans and release artifacts never belong in image contexts.
+infra/
+release/
+tasks/
+.github/
+.codex/
+.agents/

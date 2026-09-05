@@ -23,11 +23,14 @@ El proceso:
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import math
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from src.config import (
@@ -70,11 +73,41 @@ from src.diagnostics.temporal import (
     DriftReport,
     TemporalProfile,
     drift_report,
-    profile_temporal,
+    monthly_temporal_profile,
 )
 from src.step_01_load.data_loader import load_data
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_json_key(key):
+    if isinstance(key, tuple):
+        return "-".join(str(_json_safe(value)) for value in key)
+    if isinstance(key, (str, int, float, bool)) or key is None:
+        return key
+    return str(key)
+
+
+def _json_safe(obj):
+    """Convierte resultados científicos a valores JSON estrictos."""
+    if obj is None:
+        return None
+    if hasattr(obj, "__dataclass_fields__"):
+        return {key: _json_safe(value) for key, value in asdict(obj).items()}
+    if isinstance(obj, dict):
+        return {_safe_json_key(key): _json_safe(value) for key, value in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(value) for value in obj]
+    if isinstance(obj, np.floating):
+        value = float(obj)
+        return value if math.isfinite(value) else None
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.ndarray):
+        return _json_safe(obj.tolist())
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    return obj
 
 
 def _write_eda_sidecar(
@@ -98,56 +131,20 @@ def _write_eda_sidecar(
     sin parsear el HTML. Convierte dataclasses con `asdict`; numpy arrays /
     Series se convierten a listas / floats Python primitivos.
     """
-    import json
-    from dataclasses import asdict
-
-    def _safe(obj):
-        try:
-            import numpy as np
-        except Exception:
-            np = None  # type: ignore[assignment]
-        if obj is None:
-            return None
-        if hasattr(obj, "__dataclass_fields__"):
-            return {k: _safe(v) for k, v in asdict(obj).items()}
-        if isinstance(obj, dict):
-
-            def _safe_key(k):
-                if isinstance(k, tuple):
-                    return "-".join(str(_safe(x)) for x in k)
-                if isinstance(k, (str, int, float, bool)) or k is None:
-                    return k
-                return str(k)
-
-            return {_safe_key(k): _safe(v) for k, v in obj.items()}
-        if isinstance(obj, (list, tuple)):
-            return [_safe(v) for v in obj]
-        if np is not None:
-            if isinstance(obj, (np.floating,)):
-                v = float(obj)
-                return None if (v != v or v in (float("inf"), float("-inf"))) else v
-            if isinstance(obj, (np.integer,)):
-                return int(obj)
-            if isinstance(obj, np.ndarray):
-                return _safe(obj.tolist())
-        if isinstance(obj, float):
-            return None if (obj != obj or obj in (float("inf"), float("-inf"))) else obj
-        return obj
-
     payload = {
         "variety": variety,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
-        "quality": _safe(quality),
-        "numeric_profiles": [_safe(p) for p in var_profiles],
-        "target_temporal": _safe(target_temporal),
-        "categorical": _safe(cat_report) if cat_report is not None else None,
+        "quality": _json_safe(quality),
+        "numeric_profiles": [_json_safe(p) for p in var_profiles],
+        "target_temporal": _json_safe(target_temporal),
+        "categorical": _json_safe(cat_report) if cat_report is not None else None,
         "multivariate": {
             "correlation_method": corr.method,
             "high_corr_pairs": [{"a": a, "b": b, "r": float(r)} for a, b, r in corr.high_pairs],
-            "vif": [_safe(v) for v in vif_results],
-            "mutual_info": [_safe(m) for m in mi_results],
+            "vif": [_json_safe(v) for v in vif_results],
+            "mutual_info": [_json_safe(m) for m in mi_results],
         },
-        "drift": [_safe(d) for d in drift_reports],
+        "drift": [_json_safe(d) for d in drift_reports],
         "findings": [{"severity": s, "message": m} for s, m in findings],
     }
     path.write_text(
@@ -184,8 +181,6 @@ def extract_drift_summary(sidecar_path: Path) -> dict:
       eda_generated_at      : timestamp del EDA.
       eda_n_rows            : int del dataset al momento del EDA.
     """
-    import json
-
     try:
         data = json.loads(sidecar_path.read_text(encoding="utf-8"))
     except Exception:
@@ -230,6 +225,106 @@ def _quality_metrics(df: pd.DataFrame) -> dict:
     }
 
 
+def _distribution_findings(var_profiles: list[VariableProfile]) -> list[tuple[str, str]]:
+    findings: list[tuple[str, str]] = []
+    for profile in var_profiles:
+        if abs(profile.skew) > SKEW_THRESHOLD or abs(profile.kurtosis) > EDA_KURT_WARN:
+            severity = (
+                "high"
+                if abs(profile.skew) > EDA_SKEW_HIGH or abs(profile.kurtosis) > EDA_KURT_HIGH
+                else "medium"
+            )
+            findings.append(
+                (
+                    severity,
+                    f"{profile.name} muestra distribucion fuertemente sesgada "
+                    f"(skew={profile.skew:+.2f}, kurt={profile.kurtosis:+.2f}). "
+                    f"Recomendacion: {profile.boxcox_recommendation}.",
+                )
+            )
+        if profile.n > 0 and profile.n_outliers_iqr / profile.n > OUTLIER_FRACTION_WARN:
+            findings.append(
+                (
+                    "medium",
+                    f"{profile.name} tiene {profile.n_outliers_iqr} outliers IQR "
+                    f"({profile.n_outliers_iqr / profile.n:.1%}). "
+                    "OutlierCapper actual deberia manejarlos; revisar bounds por FUNDO.",
+                )
+            )
+    return findings
+
+
+def _temporal_findings(target_temporal: TemporalProfile) -> list[tuple[str, str]]:
+    findings: list[tuple[str, str]] = []
+    dw = target_temporal.durbin_watson.statistic
+    if dw is not None and dw < 1.5:
+        findings.append(
+            (
+                "high",
+                f"Target {TARGET} presenta autocorrelacion positiva fuerte (DW={dw:.2f}). "
+                "Sugiere evaluar lags mediante ablación temporal; no demuestra su utilidad.",
+            )
+        )
+    elif dw is not None and dw > 2.5:
+        findings.append(
+            (
+                "medium",
+                f"Target {TARGET} presenta autocorrelacion negativa (DW={dw:.2f}). "
+                "Posible sobre-dispersion; revisar transformacion del target.",
+            )
+        )
+
+    adf = target_temporal.adf
+    kpss = target_temporal.kpss
+    if adf.rejects_h0 and kpss.rejects_h0 is False:
+        findings.append(("good", f"Target {TARGET} estacionaria (ADF rechaza, KPSS no rechaza)."))
+    elif adf.rejects_h0 is False and kpss.rejects_h0:
+        findings.append(
+            (
+                "high",
+                f"Target {TARGET} NO estacionaria (ADF no rechaza, KPSS rechaza). "
+                "Considerar diferenciacion o detrending si los lag features no alcanzan.",
+            )
+        )
+    return findings
+
+
+def _multivariate_findings(high_corr_pairs: list[tuple], vif_results) -> list[tuple[str, str]]:
+    findings: list[tuple[str, str]] = []
+    high_vif = [result for result in vif_results if result.severity == "high"]
+    if high_vif:
+        top = ", ".join(result.feature for result in high_vif[:5])
+        findings.append(
+            (
+                "high",
+                f"{len(high_vif)} features con VIF>10 (multicolinealidad severa). Top: {top}.",
+            )
+        )
+    very_high = [(a, b, corr) for a, b, corr in high_corr_pairs if abs(corr) >= 0.95]
+    if very_high:
+        findings.append(
+            (
+                "medium",
+                f"{len(very_high)} pares de features con |corr| ≥ 0.95 — redundancia casi total.",
+            )
+        )
+    return findings
+
+
+def _drift_findings(drift_reports: list[DriftReport]) -> list[tuple[str, str]]:
+    severe = [report for report in drift_reports if report.drift_severity == "severo"]
+    if not severe:
+        return []
+    names = ", ".join(report.variable for report in severe[:5])
+    return [
+        (
+            "high",
+            f"{len(severe)} variables con PSI > 0.25 entre anios consecutivos: {names}. "
+            "Inestabilidad temporal — revisar drift / cambio de regimen.",
+        )
+    ]
+
+
 def _synthesize_findings(
     var_profiles: list[VariableProfile],
     target_temporal: TemporalProfile,
@@ -241,101 +336,10 @@ def _synthesize_findings(
 
     Devuelve [(severity, message)] con severity in {"high", "medium", "low", "good"}.
     """
-    findings: list[tuple[str, str]] = []
-
-    for p in var_profiles:
-        if abs(p.skew) > SKEW_THRESHOLD or abs(p.kurtosis) > EDA_KURT_WARN:
-            sev = (
-                "high"
-                if abs(p.skew) > EDA_SKEW_HIGH or abs(p.kurtosis) > EDA_KURT_HIGH
-                else "medium"
-            )
-            findings.append(
-                (
-                    sev,
-                    f"{p.name} muestra distribucion fuertemente sesgada "
-                    f"(skew={p.skew:+.2f}, kurt={p.kurtosis:+.2f}). "
-                    f"Recomendacion: {p.boxcox_recommendation}.",
-                )
-            )
-
-    for p in var_profiles:
-        if p.n > 0 and p.n_outliers_iqr / max(p.n, 1) > OUTLIER_FRACTION_WARN:
-            findings.append(
-                (
-                    "medium",
-                    f"{p.name} tiene {p.n_outliers_iqr} outliers IQR "
-                    f"({p.n_outliers_iqr / p.n:.1%}). "
-                    f"OutlierCapper actual deberia manejarlos; revisar bounds por FUNDO.",
-                )
-            )
-
-    if target_temporal.durbin_watson.statistic is not None:
-        dw = target_temporal.durbin_watson.statistic
-        if dw < 1.5:
-            findings.append(
-                (
-                    "high",
-                    f"Target {TARGET} presenta autocorrelacion positiva fuerte (DW={dw:.2f}). "
-                    "Confirma necesidad de lag features y CV temporal honesto.",
-                )
-            )
-        elif dw > 2.5:
-            findings.append(
-                (
-                    "medium",
-                    f"Target {TARGET} presenta autocorrelacion negativa (DW={dw:.2f}). "
-                    "Posible sobre-dispersion; revisar transformacion del target.",
-                )
-            )
-
-    adf = target_temporal.adf
-    kpss = target_temporal.kpss
-    if adf.rejects_h0 and kpss.rejects_h0 is False:
-        findings.append(
-            (
-                "good",
-                f"Target {TARGET} estacionaria (ADF rechaza, KPSS no rechaza).",
-            )
-        )
-    elif adf.rejects_h0 is False and kpss.rejects_h0:
-        findings.append(
-            (
-                "high",
-                f"Target {TARGET} NO estacionaria (ADF no rechaza, KPSS rechaza). "
-                "Considerar diferenciacion o detrending si los lag features no alcanzan.",
-            )
-        )
-
-    high_vif = [r for r in vif_results if r.severity == "high"]
-    if high_vif:
-        top = ", ".join(r.feature for r in high_vif[:5])
-        findings.append(
-            (
-                "high",
-                f"{len(high_vif)} features con VIF>10 (multicolinealidad severa). Top: {top}.",
-            )
-        )
-
-    very_high = [(a, b, r) for a, b, r in high_corr_pairs if abs(r) >= 0.95]
-    if very_high:
-        findings.append(
-            (
-                "medium",
-                f"{len(very_high)} pares de features con |corr| ≥ 0.95 — redundancia casi total.",
-            )
-        )
-
-    severe_drift = [r for r in drift_reports if r.drift_severity == "severo"]
-    if severe_drift:
-        names = ", ".join(r.variable for r in severe_drift[:5])
-        findings.append(
-            (
-                "high",
-                f"{len(severe_drift)} variables con PSI > 0.25 entre anios consecutivos: {names}. "
-                "Inestabilidad temporal — revisar drift / cambio de regimen.",
-            )
-        )
+    findings = _distribution_findings(var_profiles)
+    findings.extend(_temporal_findings(target_temporal))
+    findings.extend(_multivariate_findings(high_corr_pairs, vif_results))
+    findings.extend(_drift_findings(drift_reports))
 
     if not findings:
         findings.append(
@@ -384,14 +388,14 @@ def run_eda(variety: str, out_dir: Path | None = None, *, log_to_mlflow: bool = 
 
     logger.info(f"[EDA/{variety}] temporal sobre target...")
     target_series = df[TARGET]
-    target_temporal = profile_temporal(TARGET, target_series, period=12)
+    target_temporal = monthly_temporal_profile(TARGET, target_series, df[DATE_COLUMN])
     temporal_profiles_with_figs = [
         (
             target_temporal,
             acf_pacf_bars(
                 target_temporal.acf,
                 target_temporal.pacf,
-                n=len(target_series.dropna()),
+                n=target_temporal.n_observations,
                 name=TARGET,
             ),
         )
@@ -402,11 +406,11 @@ def run_eda(variety: str, out_dir: Path | None = None, *, log_to_mlflow: bool = 
         reverse=True,
     )[:3]
     for c, _ in top_var_cols:
-        prof = profile_temporal(c, df[c], period=12)
+        prof = monthly_temporal_profile(c, df[c], df[DATE_COLUMN])
         temporal_profiles_with_figs.append(
             (
                 prof,
-                acf_pacf_bars(prof.acf, prof.pacf, n=len(df[c].dropna()), name=c),
+                acf_pacf_bars(prof.acf, prof.pacf, n=prof.n_observations, name=c),
             )
         )
 

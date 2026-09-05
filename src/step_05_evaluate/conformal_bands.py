@@ -19,8 +19,9 @@ Diseno:
       ensanchar la banda con `cold_factor`.
 
 La metadata se ADJUNTA al pipeline final como atributo `conformal_`
-(dict plano, pickle-safe) en single_run; la API la lee si existe y cae a
-la heuristica de std solo con modelos legacy.
+(dict plano, pickle-safe) en single_run; la API publica bandas cuando la
+metadata acredita calibración temporal nested. Los modelos legacy conservan
+sus predicciones sin una banda heurística presentada como calibrada.
 """
 
 from __future__ import annotations
@@ -42,6 +43,8 @@ def build_conformal_metadata(
     formato: pd.Series,
     dates: pd.Series | None = None,
     alpha: float = 0.10,
+    *,
+    temporal_nested: bool = False,
 ) -> dict[str, object] | None:
     """Construye la metadata de bandas a partir del OOF del nested CV.
 
@@ -54,10 +57,22 @@ def build_conformal_metadata(
           "cold_factor": 2.0,
           "n_calibration": int,
         }
-    o None si no hay residuos suficientes (<20, igual que conformal_intervals).
+    o None si la procedencia no es temporal nested o no hay residuos
+    suficientes (<20, igual que conformal_intervals).
     """
+    if not np.isfinite(alpha) or not 0 < alpha < 1:
+        raise ValueError("alpha debe estar entre 0 y 1")
+    if not temporal_nested:
+        return None
+
     yt = np.asarray(y_true, dtype=float)
     yp = np.asarray(y_pred_oof, dtype=float)
+    if yt.ndim != 1 or yp.shape != yt.shape:
+        raise ValueError("Targets y predicciones OOF deben ser vectores alineados")
+    if len(fundo) != len(yt) or len(formato) != len(yt):
+        raise ValueError("Grupos deben estar alineados con los residuos OOF")
+    if dates is not None and len(dates) != len(yt):
+        raise ValueError("Fechas deben estar alineadas con los residuos OOF")
     mask = np.isfinite(yt) & np.isfinite(yp)
     if mask.sum() < 20:
         return None
@@ -67,25 +82,33 @@ def build_conformal_metadata(
     def _q(arr: np.ndarray) -> float:
         n = len(arr)
         level = min(1.0, (1 - alpha) * (n + 1) / n)
-        return float(np.quantile(arr, level))
+        return float(np.quantile(arr, level, method="higher"))
 
     recent_mask = np.zeros(len(abs_res), dtype=bool)
     backtest_coverage = float("nan")
     backtest_n = 0
+    period_start = period_end = None
     if dates is not None:
         date_values = pd.to_datetime(dates.reset_index(drop=True), errors="coerce").to_numpy()[mask]
         valid_date_pos = np.flatnonzero(~pd.isna(date_values))
+        if len(valid_date_pos):
+            period_start = str(pd.Timestamp(date_values[valid_date_pos].min()))
+            period_end = str(pd.Timestamp(date_values[valid_date_pos].max()))
         if len(valid_date_pos) >= MIN_RECENT:
             ordered_pos = valid_date_pos[np.argsort(date_values[valid_date_pos])]
             n_recent = max(MIN_RECENT, round(RECENT_FRACTION * len(ordered_pos)))
-            recent_mask[ordered_pos[-n_recent:]] = True
+            recent_mask = date_values >= date_values[ordered_pos[-n_recent]]
 
             split = max(20, round(0.70 * len(ordered_pos)))
             if split < len(ordered_pos):
-                q_early = _q(abs_res[ordered_pos[:split]])
-                recent_validation = abs_res[ordered_pos[split:]]
-                backtest_coverage = float(np.mean(recent_validation <= q_early))
-                backtest_n = int(len(recent_validation))
+                cutoff = date_values[ordered_pos[split]]
+                early = date_values < cutoff
+                late = date_values >= cutoff
+                if early.sum() >= 20 and late.any():
+                    q_early = _q(abs_res[early])
+                    recent_validation = abs_res[late]
+                    backtest_coverage = float(np.mean(recent_validation <= q_early))
+                    backtest_n = int(len(recent_validation))
 
     q_global_all = _q(abs_res)
     q_global_recent = _q(abs_res[recent_mask]) if recent_mask.any() else q_global_all
@@ -111,6 +134,8 @@ def build_conformal_metadata(
 
     return {
         "alpha": alpha,
+        "calibration_period_start": period_start,
+        "calibration_period_end": period_end,
         "q_global": q_global,
         "q_global_all": q_global_all,
         "q_global_recent": q_global_recent,
@@ -122,5 +147,10 @@ def build_conformal_metadata(
         "backtest_coverage": backtest_coverage,
         "backtest_n": backtest_n,
         "target_coverage": 1.0 - alpha,
-        "calibration_mode": "oof_recent_max" if recent_mask.any() else "oof_global",
+        "calibration_mode": (
+            "temporal_nested_oof_recent_max" if recent_mask.any() else "temporal_nested_oof"
+        ),
+        "coverage_guarantee": (
+            "empirical_temporal_backtest" if backtest_n > 0 else "not_estimated"
+        ),
     }

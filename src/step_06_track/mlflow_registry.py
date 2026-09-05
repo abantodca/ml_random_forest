@@ -9,7 +9,7 @@ mismo URI apunta al server real. Model Registry siempre habilitado
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -20,7 +20,8 @@ from mlflow.exceptions import MlflowException
 from mlflow.models import infer_signature
 from mlflow.models.model import ModelInfo
 
-from src.config import MLFLOW_TRACKING_URI, MODEL_REGISTRY_PREFIX
+from src.config import MLFLOW_TRACKING_URI
+from src.utils.model_registry import registered_model_name
 
 _logger = logging.getLogger(__name__)
 
@@ -226,7 +227,7 @@ def log_pipeline(
     )
 
 
-def set_tags(tags: dict[str, object]) -> None:
+def set_tags(tags: Mapping[str, object]) -> None:
     """MLflow exige tags como str; se castea defensivamente."""
     safe = {k: ("" if v is None else str(v)) for k, v in tags.items()}
     if safe:
@@ -238,6 +239,68 @@ def log_artifact(path: str | Path, artifact_path: str | None = None) -> None:
         lambda: mlflow.log_artifact(str(path), artifact_path=artifact_path),
         "log_artifact",
     )
+
+
+def _model_version_description(
+    variety: str,
+    metrics: Mapping[str, float],
+    report_artifact_uri: str | None,
+) -> str:
+    description = (
+        f"Modelo de productividad para variedad '{variety}'.\n"
+        f"R2 (Nested CV): {metrics.get('nested_cv_r2_mean', float('nan')):.4f}\n"
+        f"MAE test: {metrics.get('nested_cv_mae_mean', float('nan')):.4f}  |  "
+        f"MAE train: {metrics.get('nested_cv_mae_train_mean', float('nan')):.4f}  |  "
+        f"gap: {metrics.get('nested_cv_gap_mean', float('nan')):+.4f}\n"
+    )
+    if report_artifact_uri:
+        description += f"Reporte gerencial: {report_artifact_uri}"
+    return description
+
+
+def _model_version_tags(
+    *,
+    variety: str,
+    run_id: str,
+    stage: str | None,
+    metrics: Mapping[str, float],
+    report_artifact_uri: str | None,
+    extra_tags: Mapping[str, object] | None,
+) -> dict[str, str]:
+    tags = {
+        "variety": variety,
+        "r2_mean": f"{metrics.get('nested_cv_r2_mean', float('nan')):.4f}",
+        "mae_test_mean": f"{metrics.get('nested_cv_mae_mean', float('nan')):.4f}",
+        "mae_train_mean": f"{metrics.get('nested_cv_mae_train_mean', float('nan')):.4f}",
+        "overfit_gap": f"{metrics.get('nested_cv_gap_mean', float('nan')):+.4f}",
+        "run_id": run_id,
+        "validation_status": "pending",
+    }
+    if report_artifact_uri:
+        tags["report_html"] = report_artifact_uri
+    if extra_tags:
+        tags.update({key: str(value) for key, value in extra_tags.items()
+                     if key not in {"validation_status", "validated_at", "deployment_status"}})
+    return tags
+
+
+def _set_stage_aliases(client, model_name: str, version: str, stage: str | None) -> None:
+    aliases: tuple[str, ...] = ()
+    if stage == "Staging":
+        aliases = ("staging",)
+    elif stage == "Production":
+        from urllib.parse import urlparse
+
+        from src.orchestration.promotion import promote_registered_model
+
+        uri = mlflow.get_tracking_uri()
+        promote_registered_model(
+            client, model_name, version, uri,
+            strict_lineage=urlparse(uri).hostname not in {"localhost", "127.0.0.1", "mlflow"},
+        )
+        return
+    for alias in aliases:
+        client.set_registered_model_alias(name=model_name, alias=alias, version=version)
 
 
 def register_model(
@@ -270,13 +333,14 @@ def register_model(
     - Setea description del Model Version con un resumen humano
       (R2, MAE_test, gap, link al reporte HTML).
     - Setea tags clave en la version (filtrables desde la UI).
-    - Si `stage` esta en {Staging, Production}, transiciona y archiva las
-      versiones anteriores en Production.
+    - Sin stage queda `validation_status=pending` y no es servible.
+    - `Production` es una aprobación explícita: mueve los aliases
+      `champion` bajo lock y política compartida; `production` es solo fallback legacy.
 
     Cualquier MlflowException propaga al caller (auth/red/schema son fallos
     reales que deben verse, no enmascararse).
     """
-    model_name = f"{MODEL_REGISTRY_PREFIX}{variety}".strip("_")
+    model_name = registered_model_name(variety)
     if model_uri is None:
         model_uri = f"runs:/{run_id}/{artifact_name}"
     is_file_backend = mlflow.get_tracking_uri().startswith("file:")
@@ -285,42 +349,23 @@ def register_model(
         client = mlflow.tracking.MlflowClient()
 
         m = metrics or {}
-        description = (
-            f"Modelo de productividad para variedad '{variety}'.\n"
-            f"R2 (Nested CV): {m.get('nested_cv_r2_mean', float('nan')):.4f}\n"
-            f"MAE test: {m.get('nested_cv_mae_mean', float('nan')):.4f}  |  "
-            f"MAE train: {m.get('nested_cv_mae_train_mean', float('nan')):.4f}  |  "
-            f"gap: {m.get('nested_cv_gap_mean', float('nan')):+.4f}\n"
-        )
-        if report_artifact_uri:
-            description += f"Reporte gerencial: {report_artifact_uri}"
         client.update_model_version(
             name=model_name,
             version=mv.version,
-            description=description,
+            description=_model_version_description(variety, m, report_artifact_uri),
         )
 
-        tags: dict[str, str] = {
-            "variety": variety,
-            "r2_mean": f"{m.get('nested_cv_r2_mean', float('nan')):.4f}",
-            "mae_test_mean": f"{m.get('nested_cv_mae_mean', float('nan')):.4f}",
-            "mae_train_mean": f"{m.get('nested_cv_mae_train_mean', float('nan')):.4f}",
-            "overfit_gap": f"{m.get('nested_cv_gap_mean', float('nan')):+.4f}",
-            "run_id": run_id,
-        }
-        if report_artifact_uri:
-            tags["report_html"] = report_artifact_uri
-        if extra_tags:
-            tags.update({k: str(v) for k, v in extra_tags.items()})
+        tags = _model_version_tags(
+            variety=variety,
+            run_id=run_id,
+            stage=stage,
+            metrics=m,
+            report_artifact_uri=report_artifact_uri,
+            extra_tags=extra_tags,
+        )
         for k, v in tags.items():
             client.set_model_version_tag(model_name, mv.version, k, v)
-
-        if stage in ("Staging", "Production"):
-            client.set_registered_model_alias(
-                name=model_name,
-                alias=stage.lower(),
-                version=mv.version,
-            )
+        _set_stage_aliases(client, model_name, mv.version, stage)
 
         return f"{model_name} v{mv.version}"
     except mlflow.exceptions.MlflowException:

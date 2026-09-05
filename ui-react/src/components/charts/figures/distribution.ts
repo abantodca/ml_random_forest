@@ -27,17 +27,7 @@ import {
 
 /* ───────────────── 1. Entradas contra su distribucion historica ────────── */
 
-/**
- * Caja y bigotes por variable de entrada, con el valor enviado encima.
- *
- * Usa los estadisticos precalculados del backend (mediana, IQR, p05, p95) en vez
- * de mandar 8.000 puntos al navegador. Como las variables viven en escalas
- * incompatibles (KG/HA en miles, DPC en decenas), todo se estandariza a
- * `(x - mediana) / IQR`: cada caja ocupa [-0.5, +0.5] y lo comparable pasa a ser
- * cuan lejos cae el valor enviado.
- *
- * Supuesto: sin Q1/Q3 por separado, la caja se asume simetrica.
- */
+/** Mediana y p05/p95 observados en unidades IQR; extremos ausentes se omiten. */
 export function buildBaselineBox(features: readonly DriftPerFeature[]): Figure | null {
   const numeric = features.filter(
     (feature) =>
@@ -48,9 +38,6 @@ export function buildBaselineBox(features: readonly DriftPerFeature[]): Figure |
   const names = numeric.map((feature) => feature.feature);
   const std = (feature: DriftPerFeature, value: number) =>
     (value - (feature.baselineMedian as number)) / (feature.baselineIqr as number);
-
-  const lower = numeric.map((f) => (f.baselineP05 !== null ? std(f, f.baselineP05) : -1.5));
-  const upper = numeric.map((f) => (f.baselineP95 !== null ? std(f, f.baselineP95) : 1.5));
 
   const sent = numeric.map((f) => (f.value !== null ? std(f, f.value) : null));
   const sentCustom = numeric.map((f) => [
@@ -65,23 +52,15 @@ export function buildBaselineBox(features: readonly DriftPerFeature[]): Figure |
 
   return {
     data: [
-      {
-        type: 'box',
-        y: names,
-        orientation: 'h',
-        // Estadisticos precalculados: no se envian las observaciones crudas.
-        q1: numeric.map(() => -0.5),
-        median: numeric.map(() => 0),
-        q3: numeric.map(() => 0.5),
-        lowerfence: lower,
-        upperfence: upper,
-        name: 'Rango histórico',
-        marker: { color: SERIE_MUTED },
-        fillcolor: `rgba(${hexToRgb(SERIE_MUTED)},0.22)`,
-        line: { color: SERIE_MUTED, width: 1.5 },
-        hoverinfo: 'skip',
-        showlegend: true,
-      },
+      ...numeric.map(f => ({
+        type: 'scatter', mode: 'lines+markers',
+        x: [f.baselineP05 === null ? null : std(f,f.baselineP05), 0, f.baselineP95 === null ? null : std(f,f.baselineP95)],
+        y: [f.feature,f.feature,f.feature],
+        text: ['p05 observado','Mediana observada','p95 observado'],
+        name: f.feature, showlegend: false, connectgaps: false,
+        line: {color: SERIE_MUTED,width: 4}, marker: {color: SERIE_MUTED,size: 8},
+        hovertemplate: '%{y}: %{text}<br>%{x:.2f} IQR<extra></extra>',
+      })),
       {
         type: 'scatter',
         x: sent,
@@ -100,7 +79,7 @@ export function buildBaselineBox(features: readonly DriftPerFeature[]): Figure |
           'Enviado: <b>%{customdata[0]}</b><br>' +
           'Mediana histórica: %{customdata[1]}<br>' +
           'Rango habitual (p05–p95): %{customdata[2]} a %{customdata[3]}<br>' +
-          'Desvíos: <b>%{customdata[4]}σ</b><extra></extra>',
+          'Distancia reportada: <b>%{customdata[4]}</b><extra></extra>',
       },
     ],
     layout: mergeLayout(axes('Desvío respecto de la mediana histórica (en IQR)', ''), {
@@ -202,7 +181,7 @@ export function buildResidualBox(groups: readonly GroupedResiduals[], groupLabel
   const data = groups.map((group, index) => ({
     type: 'box',
     x: group.values,
-    name: group.group,
+    name: `${group.group} (n=${group.values.length})`,
     orientation: 'h',
     boxpoints: 'all',
     jitter: 0.4,

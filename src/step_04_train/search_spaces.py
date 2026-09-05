@@ -25,6 +25,13 @@ TREE_MAX_DEPTH: int = int(os.environ.get("TREE_MAX_DEPTH", "7"))
 TREE_MAX_LEAVES: int = int(os.environ.get("TREE_MAX_LEAVES", "40"))
 
 ADAPT_CAPACITY_TO_N: bool = bool(int(os.environ.get("ADAPT_CAPACITY_TO_N", "1")))
+if os.environ.get("SEARCH_SPACE_PROFILE", "stable") != "stable":
+    raise ValueError("SEARCH_SPACE_PROFILE experimental retirado; usa stable o elimina la variable")
+
+
+def _regularization(trial: optuna.Trial, name: str, high: float) -> float:
+    """Regularización logarítmica de la grilla estable validada."""
+    return trial.suggest_float(name, 1e-3, high, log=True)
 
 
 def caps_for_n(n_rows: int | None) -> tuple[int, int, int]:
@@ -165,14 +172,14 @@ def suggest_xgb_params(trial: optuna.Trial, n_rows: int | None = None) -> dict[s
         "regressor__regressor__min_child_weight": trial.suggest_float(
             "regressor__regressor__min_child_weight", 1.0, 50.0, log=True
         ),
-        "regressor__regressor__gamma": trial.suggest_float(
-            "regressor__regressor__gamma", 1e-3, 15.0, log=True
+        "regressor__regressor__gamma": _regularization(
+            trial, "regressor__regressor__gamma", 15.0
         ),
-        "regressor__regressor__reg_alpha": trial.suggest_float(
-            "regressor__regressor__reg_alpha", 1e-3, 20.0, log=True
+        "regressor__regressor__reg_alpha": _regularization(
+            trial, "regressor__regressor__reg_alpha", 20.0
         ),
-        "regressor__regressor__reg_lambda": trial.suggest_float(
-            "regressor__regressor__reg_lambda", 1e-3, 25.0, log=True
+        "regressor__regressor__reg_lambda": _regularization(
+            trial, "regressor__regressor__reg_lambda", 25.0
         ),
         "regressor__regressor__grow_policy": grow_policy,
         "regressor__regressor__max_leaves": trial.suggest_int(
@@ -233,14 +240,14 @@ def suggest_lgb_params(trial: optuna.Trial, n_rows: int | None = None) -> dict[s
             100,
             log=True,
         ),
-        "regressor__regressor__min_split_gain": trial.suggest_float(
-            "regressor__regressor__min_split_gain", 1e-3, 5.0, log=True
+        "regressor__regressor__min_split_gain": _regularization(
+            trial, "regressor__regressor__min_split_gain", 5.0
         ),
-        "regressor__regressor__reg_alpha": trial.suggest_float(
-            "regressor__regressor__reg_alpha", 1e-3, 20.0, log=True
+        "regressor__regressor__reg_alpha": _regularization(
+            trial, "regressor__regressor__reg_alpha", 20.0
         ),
-        "regressor__regressor__reg_lambda": trial.suggest_float(
-            "regressor__regressor__reg_lambda", 1e-3, 25.0, log=True
+        "regressor__regressor__reg_lambda": _regularization(
+            trial, "regressor__regressor__reg_lambda", 25.0
         ),
         "regressor__regressor__extra_trees": trial.suggest_categorical(
             "regressor__regressor__extra_trees", [False, True]

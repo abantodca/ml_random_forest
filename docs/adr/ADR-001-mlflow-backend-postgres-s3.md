@@ -9,7 +9,7 @@ MLflow admite varios backends: `file://mlruns` en disco, sqlite, o un tracking s
 un artifact store. Las tres primeras opciones son cómodas para arrancar y **no soportan el Model
 Registry** ni concurrencia real.
 
-El repo lo fija desde el archivo de configuración, `src/config.py:6-13`:
+El repo lo fija desde el encabezado y `MLFLOW_TRACKING_URI` de `src/config.py`:
 
 > "Backend MLflow: El proyecto SIEMPRE usa un MLflow server (Postgres + S3 detras). En local lo sirve
 > `docker compose up` (servicio mlflow en :5000, backend Postgres + S3 real parametrizado via
@@ -32,7 +32,7 @@ local y en producción. Lo único que cambia entre los dos entornos es a dónde 
 **Se gana:**
 
 - El Model Registry está disponible **incondicionalmente**, sin ramas de código que lo comprueben.
-  `src/config.py:710-712`: *"ADR-001 garantiza que SIEMPRE corremos contra un MLflow server con
+  `src/config.py` (contrato `MLFLOW_TRACKING_URI`): *"ADR-001 garantiza que SIEMPRE corremos contra un MLflow server con
   backend SQL (Postgres en local + AWS), por lo que el Registry esta disponible incondicionalmente."*
 - Concurrencia: varias variedades entrenando en paralelo escriben al mismo tracking server sin
   corromper el estado.
@@ -66,7 +66,7 @@ registro el modelo" en vez de a un error opaco.
 
 ## Dónde vive en el código
 
-- `src/config.py:6-13`, `:62`, `:710-714`
+- `src/config.py` — encabezado de arquitectura, rutas S3 y `MLFLOW_TRACKING_URI`
 - `src/step_06_track/mlflow_registry.py:3-6`, `:257-259`, `:284` (`is_file_backend`), `:337-341`
 - `infra/modules/mlflow/` — RDS Postgres + ECS Fargate + ALB
 - `docker-compose.yml` — servicio `mlflow` en `:5000` con `--serve-artifacts`

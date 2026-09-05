@@ -10,7 +10,7 @@
 import type { Variant } from '@/core/constants';
 import { fmtPctSigned, isoDate, isoWeek, round } from '@/core/format';
 import type { AccuracyPoint, HistoricalObservation } from '@/schemas/models';
-import { mean, readAccuracy, type AccuracyReading } from '@/services/business';
+import { mean, meanAvailable, readAccuracy, type AccuracyReading } from '@/services/business';
 import { nextRowId, type RealRow } from '@/services/gridSchema';
 import { weeklyAggregate } from '@/services/trackingService';
 
@@ -76,7 +76,8 @@ export function buildKpiVM(points: readonly AccuracyPoint[]): KpiVM {
     nPoints: points.length,
     hasMape: mapes.length > 0,
     reading: readAccuracy({
-      mape: mean(mapes),
+      mape: meanAvailable(mapes),
+      nMape: mapes.length,
       mae: mean(errors.map(Math.abs)),
       bias: mean(errors),
       n: points.length,
@@ -220,9 +221,9 @@ export function buildWeeklyVM(points: readonly AccuracyPoint[]): WeeklyVM {
   const withDiff = weeks.filter((w) => w.pctDiff !== null);
   if (withDiff.length === 0) return base;
 
-  const totalProj = weeks.reduce((acc, w) => acc + w.projSum, 0);
-  const totalReal = weeks.reduce((acc, w) => acc + w.realSum, 0);
-  const cumplimiento = totalProj ? (totalReal / totalProj) * 100 : 0;
+  const totalProj = weeks.reduce((acc, w) => acc + w.projSum * w.n, 0);
+  const totalReal = weeks.reduce((acc, w) => acc + w.realSum * w.n, 0);
+  const cumplimiento = totalProj ? (totalReal / totalProj) * 100 : null;
   const mejor = withDiff.reduce((best, w) =>
     Math.abs(w.pctDiff as number) < Math.abs(best.pctDiff as number) ? w : best,
   );
@@ -233,7 +234,7 @@ export function buildWeeklyVM(points: readonly AccuracyPoint[]): WeeklyVM {
   return {
     ...base,
     cumplimiento,
-    cumplVariant: Math.abs(100 - cumplimiento) < 10 ? 'success' : 'warning',
+    cumplVariant: cumplimiento !== null && Math.abs(100 - cumplimiento) < 10 ? 'success' : 'warning',
     mejorWeek: mejor.week,
     mejorPct: mejor.pctDiff as number,
     mejorN: mejor.n,

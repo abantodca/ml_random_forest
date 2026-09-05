@@ -8,7 +8,10 @@ del "qué se loguea a MLflow" (`_run_mlflow_logging.py`) y del orquestador
 
 from __future__ import annotations
 
+import os
 from datetime import datetime
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import joblib
 import numpy as np
@@ -92,16 +95,29 @@ def persist_pipeline_and_oof_locally(
     re-entrenamiento.
     """
     local_pipeline = ARTIFACTS_DIR / f"final_pipeline_{variety}_{run_name}.joblib"
-    local_pipeline.unlink(missing_ok=True)
-    joblib.dump(final_pipeline, local_pipeline)
+    oof_arr_path = ARTIFACTS_DIR / f"oof_{variety}_{run_name}.npz"
+    for path in (local_pipeline, oof_arr_path):
+        if path.exists():
+            raise FileExistsError(f"Artefacto existente protegido; usa otro run_name: {path}")
+    _write_exclusive(local_pipeline, lambda handle: joblib.dump(final_pipeline, handle))
     log.info(f"Pipeline persistido localmente: {local_pipeline.name}")
 
-    oof_arr_path = ARTIFACTS_DIR / f"oof_{variety}_{run_name}.npz"
-    oof_arr_path.unlink(missing_ok=True)
-    np.savez(oof_arr_path, y_true=oof["y_true"], y_pred=oof["y_pred"])
+    arrays = {key: oof[key] for key in ("y_true", "y_pred", "fold_id")}
+    if "baseline_y_pred" in oof:
+        arrays["baseline_y_pred"] = oof["baseline_y_pred"]
+    _write_exclusive(oof_arr_path, lambda handle: np.savez(handle, **arrays))
     log.info(f"OOF persistido localmente: {oof_arr_path.name}")
 
     return local_pipeline, oof_arr_path
+
+
+def _write_exclusive(path: Path, writer) -> None:
+    """Publica un archivo completo sin sobrescribir otro run, incluso en una carrera."""
+    with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.") as temporary:
+        writer(temporary)
+        temporary.flush()
+        os.fsync(temporary.fileno())
+        os.link(temporary.name, path)
 
 
 def build_run_summary(

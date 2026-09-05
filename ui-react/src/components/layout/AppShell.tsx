@@ -3,7 +3,7 @@
  * `<main>` donde React Router monta la pagina activa.
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
 
 import { Icon } from './icons';
@@ -12,6 +12,7 @@ import { StatusBar } from './StatusBar';
 import { Toaster } from './Toaster';
 
 export function AppShell() {
+  const dialog = useRef<HTMLDialogElement>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const { pathname } = useLocation();
 
@@ -21,24 +22,21 @@ export function AppShell() {
     window.scrollTo({ top: 0 });
   }, [pathname]);
 
+  useEffect(() => {
+    if (drawerOpen) dialog.current?.showModal(); else dialog.current?.close();
+  }, [drawerOpen]);
+
   return (
     <div className="flex min-h-screen">
       <div className="sticky top-0 hidden h-screen lg:block">
         <Sidebar />
       </div>
 
-      {drawerOpen ? (
-        <div className="fixed inset-0 z-40 flex lg:hidden">
-          <div
-            className="absolute inset-0 bg-black/40"
-            role="presentation"
-            onClick={() => setDrawerOpen(false)}
-          />
-          <div className="relative h-full">
-            <Sidebar onNavigate={() => setDrawerOpen(false)} />
-          </div>
-        </div>
-      ) : null}
+      <a className="skip-link" href="#main-content">Saltar al contenido</a>
+      <dialog ref={dialog} aria-label="Navegación principal" onCancel={() => setDrawerOpen(false)} onClose={() => setDrawerOpen(false)} className="mobile-nav">
+        <button type="button" className="btn m-2" onClick={() => setDrawerOpen(false)}>Cerrar menú</button>
+        <Sidebar onNavigate={() => setDrawerOpen(false)} />
+      </dialog>
 
       <div className="flex min-w-0 flex-1 flex-col">
         <button
@@ -51,7 +49,7 @@ export function AppShell() {
           Menú
         </button>
 
-        <main className="min-w-0 flex-1 px-4 pb-4 pt-5 lg:px-8 lg:pt-7">
+        <main id="main-content" tabIndex={-1} className="min-w-0 flex-1 px-4 pb-4 pt-5 lg:px-8 lg:pt-7">
           <Outlet />
           <StatusBar />
         </main>
