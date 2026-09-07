@@ -1,9 +1,10 @@
-"""Construccion del pipeline de preprocesamiento."""
+"""Composición de preprocesamiento, entrenamiento temporal y ensemble."""
 
 from __future__ import annotations
 
 from typing import Any
 
+from sklearn.base import clone
 from sklearn.feature_selection import VarianceThreshold
 from sklearn.pipeline import Pipeline
 
@@ -12,6 +13,8 @@ from src.config import (
     ENABLE_LAG_FEATURES,
     ENABLE_LOF_BEFORE_CAPPER,
     ENABLE_OUTLIER_CASCADE_FF,
+    OOF_ENSEMBLE_K,
+    RANDOM_STATE,
 )
 from src.step_02_clean.imputers import CustomKNNImputer
 from src.step_02_clean.missing_flags import MissingFlagger
@@ -20,44 +23,22 @@ from src.step_02_clean.outliers import OutlierCapper
 from src.step_02_clean.rare_categories import RareCategoryGrouper
 from src.step_03_features.exante import ConcurrentFeatureDropper
 from src.step_03_features.feature_engineering import FeatureGenerator
-from src.step_03_features.lag_features import LagFeatureTransformer
+from src.step_03_features.lag_features import ClosedYearLagTransformer
+from src.step_04_train.oof_ensemble import OOFEnsembleRegressor
+from src.step_04_train.registry import get_backend
+from src.step_04_train.temporal_pipeline import TemporalTrainingPipeline
 from src.variety_config import VarietyConfig
 
 
 def create_preprocessing_pipeline(
     variety_cfg: VarietyConfig | None = None,
 ) -> Pipeline:
-    """Encadena categorías raras -> lags -> imputación -> capping -> features.
+    """Compone transformaciones aprendidas exclusivamente dentro de cada fit.
 
-    Lag features (step 0): `LagFeatureTransformer` calcula rolling windows
-    POR fold durante CV (sin leakage) y memoriza el historial para
-    inferencia. En entrenamiento ve TODO el train fold; en cada predict()
-    de test reusa solo el historial del fit, sin contaminar entre folds.
-
-    `OutlierCapper`: bounds aprenden del grupo. Default `group_col="FUNDO"`
-    (legacy del LGB v3 baseline, MAPE 13.39% gap 0.138). Si la flag
-    `ENABLE_OUTLIER_CASCADE_FF` esta activa, cambia a cascade:
-        1. bounds por (FUNDO, FORMATO)   — mas especifico
-        2. fallback bounds por FUNDO solo
-        3. fallback bounds globales
-
-    Justificacion del cascade: EDA POP detecto que el 86% del data es
-    FORMATO=GRANEL y 72% FUNDO=A9; los bounds por-FUNDO solo reflejan A9
-    (donde GRANEL domina) y no tocan outliers de CLAMSHELL pequenos.
-    Pero es OPT-IN: hay que demostrar via ablation que mejora baseline.
-
-    El `variance_filter` final descarta dummies constantes que aparecen
-    cuando una variedad no observa todos los niveles de FUNDO/FORMATO
-    (la dummy queda en 0 para todas las filas). `set_output('pandas')`
-    preserva el DataFrame para mantener nombres de columna hacia XGB/LGB.
-
-    Importante: el step `lag_features` requiere `y` en fit(); sklearn
-    Pipeline lo propaga automaticamente cuando el caller hace `pipeline.fit(X, y)`.
-
-    `variety_cfg` (P0.2): overrides POR VARIEDAD (meses de temporada,
-    umbral KNN). None o campos None = defaults globales de hoy — POP queda
-    bit-identico. Los valores quedan guardados en los __init__ de los
-    componentes (clone-safe) y serializados con el pipeline.
+    Las categorías raras preceden a los lags; cada año consulta únicamente
+    historia de años anteriores. Imputación, capping, features y selección de
+    varianza conservan el orden y los nombres usados por Optuna y los modelos.
+    Los overrides por variedad se guardan en estimadores compatibles con clone.
     """
     cfg = variety_cfg or VarietyConfig(variety="")
     use_lags = ENABLE_LAG_FEATURES if cfg.enable_lag_features is None else cfg.enable_lag_features
@@ -80,7 +61,7 @@ def create_preprocessing_pipeline(
                 "rare_categories",
                 RareCategoryGrouper(min_count=cfg.rare_min_count),
             ),
-            ("lag_features", LagFeatureTransformer() if use_lags else "passthrough"),
+            ("lag_features", ClosedYearLagTransformer() if use_lags else "passthrough"),
             ("missing_flags", MissingFlagger()),
             ("imputer", CustomKNNImputer(**imputer_kwargs)),
             *middle_steps,
@@ -98,4 +79,61 @@ def create_preprocessing_pipeline(
                 VarianceThreshold(threshold=0.0).set_output(transform="pandas"),
             ),
         ]
+    )
+
+
+def create_training_pipeline(
+    model_type: str,
+    *,
+    preprocessor: Pipeline | None = None,
+    variety_cfg: VarietyConfig | None = None,
+    params: dict[str, Any] | None = None,
+) -> TemporalTrainingPipeline:
+    """Preprocesamiento + target transformado + backend, con calibración temporal.
+
+    Cada llamada produce estimadores independientes, incluso cuando se recibe un
+    preprocesador ya ajustado. Los parámetros usan las rutas públicas de sklearn
+    (preprocessor__..., regressor__regressor__...), sin traducirlas ni renombrarlas.
+    No aprende datos: fit pertenece al fold que controla el caller.
+    """
+    pipeline = TemporalTrainingPipeline(
+        steps=[
+            (
+                "preprocessor",
+                create_preprocessing_pipeline(variety_cfg)
+                if preprocessor is None
+                else clone(preprocessor),
+            ),
+            ("regressor", get_backend(model_type).factory()),
+        ],
+        weight_options={
+            "model_type": model_type,
+            "high_season_months": getattr(variety_cfg, "sample_weight_high_season_months", None),
+            "high_season_toggle": getattr(variety_cfg, "sample_weight_high_season", None),
+        },
+    )
+    if params:
+        pipeline.set_params(**params)
+    return pipeline
+
+
+def create_ensemble_pipeline(
+    model_type: str,
+    *,
+    preprocessor: Pipeline | None = None,
+    variety_cfg: VarietyConfig | None = None,
+    params: dict[str, Any] | None = None,
+    n_models: int = OOF_ENSEMBLE_K,
+    random_state: int = RANDOM_STATE,
+) -> OOFEnsembleRegressor:
+    """Compone el mismo pipeline completo para selección, outer CV y fit final."""
+    return OOFEnsembleRegressor(
+        base_pipeline=create_training_pipeline(
+            model_type,
+            preprocessor=preprocessor,
+            variety_cfg=variety_cfg,
+            params=params,
+        ),
+        n_models=n_models,
+        random_state=random_state,
     )

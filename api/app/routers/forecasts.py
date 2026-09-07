@@ -238,3 +238,18 @@ async def delete_forecast(
     await crud.forecast.delete_forecast(db, forecast_id)
     logger.info("Deleted forecast id=%d", forecast_id)
     return DeletedCountResponse(deleted=1, message=f"Pronóstico {forecast_id} eliminado")
+
+
+@router.get("/{forecast_id}/revisions")
+async def forecast_revisions(forecast_id: int, db: DbSession) -> dict:
+    """Emisiones previas a las ediciones; conservan el modelo y la banda originales."""
+    from sqlalchemy import select
+
+    from app.models.forecast import ForecastRevision
+
+    await crud.forecast.get_forecast_by_id(db, forecast_id)
+    result = await db.execute(select(ForecastRevision).where(
+        ForecastRevision.forecast_id == forecast_id
+    ).order_by(ForecastRevision.id))
+    return {"items": [{"id": row.id, "revised_at": row.revised_at,
+                       "snapshot": row.snapshot} for row in result.scalars()]}

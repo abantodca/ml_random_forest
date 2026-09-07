@@ -16,6 +16,10 @@ class VarietyInfo(BaseModel):
 
     name: str
     model_loaded: bool
+    model_approved: bool = False
+    model_name: str | None = None
+    model_run_id: str | None = None
+    loaded_version: str | None = None
     metrics: dict = Field(default_factory=dict)
     version: int | None = Field(default=None, description="Versión del modelo en el registry")
     best_params: dict = Field(
@@ -82,3 +86,34 @@ class CatalogsResponse(BaseModel):
             ]
         }
     )
+
+
+class GroupDiagnosticRow(BaseModel):
+    group: dict[str, str | int]
+    n: int
+    low_support: bool
+    mae: float
+    rmse: float
+    bias: float
+
+
+class GroupDiagnosticReport(BaseModel):
+    unit: str
+    period: str
+    min_rows: int
+    n_total: int
+    n_oof: int
+    n_unscored: int
+    groups: list[GroupDiagnosticRow]
+    interpretation: str
+
+
+class GroupDiagnosticsResponse(BaseModel):
+    schema_version: int = 1
+    variety: str
+    model_version: str
+    model_run_id: str
+    model_type: str
+    weight_policy: str | None = None
+    available: bool
+    report: GroupDiagnosticReport | None = None

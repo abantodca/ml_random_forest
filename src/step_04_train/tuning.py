@@ -33,7 +33,6 @@ import optuna
 import pandas as pd
 from optuna.exceptions import ExperimentalWarning
 from optuna.trial import TrialState
-from sklearn.base import clone
 from sklearn.metrics import mean_absolute_error, r2_score
 from sklearn.pipeline import Pipeline
 
@@ -49,30 +48,30 @@ from src.config import (  # noqa: E402  (filterwarnings debe ir antes)
     OOF_ENSEMBLE_K,
     OUTER_CV_FOLDS,
     RANDOM_STATE,
-    SAMPLE_WEIGHT_BINS,
-    SAMPLE_WEIGHT_CAP,
 )
+from src.pipeline import create_ensemble_pipeline, create_training_pipeline  # noqa: E402
 from src.step_04_train.cv_strategy import build_cv_splitters  # noqa: E402
+from src.step_04_train.ensemble_selection import select_ensemble_params  # noqa: E402
+from src.step_04_train.objective_scoring import score_predictions  # noqa: E402
 from src.step_04_train.oof_ensemble import OOFEnsembleRegressor  # noqa: E402
-from src.step_04_train.registry import get_backend  # noqa: E402
-from src.step_04_train.sample_weights import (  # noqa: E402
-    compute_inv_target_weights,
-    compute_sample_weights,
+from src.step_04_train.optuna_support import (  # noqa: E402
+    TrialSeedTPESampler,
+    optimize_study,
+    study_report,
 )
+from src.step_04_train.sample_weights import prepare_sample_weights  # noqa: E402
 from src.step_04_train.search_spaces import suggest_full_params  # noqa: E402
 from src.step_04_train.temporal_cv import recent_training_window  # noqa: E402
 from src.step_05_evaluate.baselines import (  # noqa: E402
     HierarchicalMedianRegressor,
     mae_skill_score,
 )
-from src.utils.sklearn_helpers import fit_with_optional_sample_weight  # noqa: E402
+from src.utils.sklearn_helpers import (  # noqa: E402
+    fit_with_optional_sample_weight,
+    predict_for_training_evaluation,
+)
 
 logger = logging.getLogger(__name__)
-
-
-def _build_model(model_type: str):
-    """Construye el regressor envuelto (TTR + base) para `model_type`."""
-    return get_backend(model_type).factory()
 
 
 def _make_study(
@@ -84,8 +83,9 @@ def _make_study(
     """TPE multivariado + MedianPruner opcional (ENABLE_PRUNER).
 
     El pruner poda trials cuyo MAE parcial (reportado por `_objective` tras cada
-    inner fold) queda peor que la mediana -> ahorra el resto de folds de los
-    trials malos. Con ENABLE_PRUNER=0 usa NopPruner (comportamiento historico).
+    inner fold) queda peor que la mediana. Solo se permite tras evaluar al menos
+    dos folds y si quedan folds pendientes; nunca descarta un trial ya completo.
+    Con ENABLE_PRUNER=0 usa NopPruner (comportamiento historico).
 
     `study_name` (opcional): si se pasa Y `OPTUNA_STORAGE_URL` esta seteado, el
     estudio PERSISTE en Postgres con ese nombre y RESUME (`load_if_exists`). Solo
@@ -99,14 +99,13 @@ def _make_study(
     """
     from src.config import (
         ENABLE_PRUNER,
+        OPTUNA_STARTUP_TRIALS,
         OPTUNA_STORAGE_URL,
         PRUNER_STARTUP_TRIALS,
         PRUNER_WARMUP_STEPS,
     )
 
-    sampler = optuna.samplers.TPESampler(
-        seed=seed, multivariate=True, warn_independent_sampling=False
-    )
+    sampler = TrialSeedTPESampler(seed=seed, n_startup_trials=OPTUNA_STARTUP_TRIALS)
     pruner = (
         optuna.pruners.MedianPruner(
             n_startup_trials=PRUNER_STARTUP_TRIALS,
@@ -142,54 +141,6 @@ def _make_study(
         with contextlib.suppress(Exception):
             study.enqueue_trial(warm_start_params, skip_if_exists=True)
     return study
-
-
-def _build_pipeline(preprocessor: Pipeline, model_type: str) -> Pipeline:
-    return Pipeline(
-        steps=[
-            ("preprocessor", clone(preprocessor)),
-            ("regressor", _build_model(model_type)),
-        ]
-    )
-
-
-def _fold_score(y_true, y_pred) -> float:
-    """Metrica que Optuna minimiza en cada inner fold (ver OPTUNA_OBJECTIVE_METRIC).
-
-    "mae" (default) reproduce EXACTAMENTE el comportamiento historico. Las otras
-    dos alinean el tuning con la metrica que decide el campeon (MAPE), porque el
-    optimo de MAE y el de MAPE no coinciden en un target derecho-sesgado.
-
-    Cualquier valor no reconocido cae a "mae" con warning: una env var mal escrita
-    NO debe cambiar en silencio el criterio de seleccion de hiperparametros.
-    """
-    from src.config import OPTUNA_OBJECTIVE_METRIC, TEMPORAL_MAPE_REL_FLOOR
-
-    metric = OPTUNA_OBJECTIVE_METRIC
-    if metric == "mae":
-        return float(mean_absolute_error(y_true, y_pred))
-
-    yt = np.asarray(y_true, dtype=float)
-    yp = np.asarray(y_pred, dtype=float)
-
-    if metric == "mae_log":
-        return float(
-            mean_absolute_error(np.log1p(np.clip(yt, 0.0, None)), np.log1p(np.clip(yp, 0.0, None)))
-        )
-
-    if metric == "mape":
-        from src.step_05_evaluate.metrics import mape_safe
-
-        med = float(np.nanmedian(np.abs(yt))) if len(yt) else 0.0
-        floor = max(1e-9, TEMPORAL_MAPE_REL_FLOOR * med)
-        score = mape_safe(yt, yp, min_denom=floor)
-        return float(score) if np.isfinite(score) else float("inf")
-
-    logger.warning(
-        "OPTUNA_OBJECTIVE_METRIC=%r no reconocido (validos: mae, mape, mae_log); usando 'mae'",
-        metric,
-    )
-    return float(mean_absolute_error(y_true, y_pred))
 
 
 def _objective(
@@ -231,47 +182,61 @@ def _objective(
     scores: list[float] = []
     gaps: list[float] = []
     fold_diagnostics: list[dict] = []
-    for step, (tr_i, te_i) in enumerate(inner_cv.split(X_train, strat_label_train)):
+    # Contar los splits reales: un splitter temporal puede producir menos folds
+    # de los solicitados según las fechas disponibles.
+    splits = list(inner_cv.split(X_train, strat_label_train))
+    for step, (tr_i, te_i) in enumerate(splits):
         Xt = X_train.iloc[tr_i]
         Xv = X_train.iloc[te_i]
         yt = y_train.iloc[tr_i]
         yv = y_train.iloc[te_i]
-        pipe_local = _build_pipeline(preprocessor, model_type)
+        pipe_local = create_training_pipeline(model_type, preprocessor=preprocessor, variety_cfg=variety_cfg)
         pipe_local.set_params(**params)
-        sw_fold = _maybe_sample_weights(
+        sw_fold = prepare_sample_weights(
             yt,
             use_sample_weights,
             logger,
             X=Xt,
+            model_type=model_type,
             high_season_months=getattr(variety_cfg, "sample_weight_high_season_months", None),
             high_season_toggle=getattr(variety_cfg, "sample_weight_high_season", None),
             emit_log=False,
         )
         fit_with_optional_sample_weight(pipe_local, Xt, yt, sample_weight=sw_fold)
-        val_mae = _fold_score(yv, pipe_local.predict(Xv))
+        val_mae = score_predictions(yv, pipe_local.predict(Xv))
         scores.append(val_mae)
         fitted_model = pipe_local["regressor"].regressor_
         best_iteration = getattr(fitted_model, "best_iteration_", None)
         if best_iteration is None:
             iteration_zero_based = getattr(fitted_model, "best_iteration", None)
             best_iteration = (iteration_zero_based + 1 if iteration_zero_based is not None else None)
-        estimator_limit = fitted_model.get_params().get("n_estimators")
+        training_diagnostics = getattr(pipe_local, "early_stopping_diagnostics_", {})
+        best_iteration = training_diagnostics.get("selected_iterations", best_iteration)
+        estimator_limit = training_diagnostics.get("estimator_limit", fitted_model.get_params().get("n_estimators"))
         n_features = getattr(fitted_model, "n_features_in_", None)
         fold_diagnostics.append({
             "n_train": len(Xt), "n_validation": len(Xv), "score": val_mae,
             "n_features": int(n_features) if n_features is not None else None,
             "best_iteration": int(best_iteration) if best_iteration is not None else None,
             "estimator_limit": estimator_limit,
+            "early_stopping": training_diagnostics,
             "near_estimator_limit": bool(best_iteration and estimator_limit
                                          and best_iteration >= 0.95 * estimator_limit),
         })
         trial.set_user_attr("inner_fold_diagnostics", fold_diagnostics)
-        trial.report(float(np.mean(scores)), step)
-        if trial.should_prune():
-            raise optuna.TrialPruned()
         if track_gap:
-            train_mae = _fold_score(yt, pipe_local.predict(Xt))
+            train_mae = score_predictions(yt, predict_for_training_evaluation(pipe_local, Xt))
             gaps.append(max(0.0, val_mae - train_mae))
+        # La señal parcial debe tener el mismo objetivo que el resultado final,
+        # incluidas las penalizaciones opcionales de dispersión y gap.
+        partial_score = float(np.mean(scores)) + OPTUNA_OBJECTIVE_STD_PENALTY * float(
+            np.std(scores)
+        )
+        if track_gap and gaps:
+            partial_score += OPTUNA_OBJECTIVE_GAP_PENALTY * float(np.mean(gaps))
+        trial.report(partial_score, step)
+        if 1 <= step < len(splits) - 1 and trial.should_prune():
+            raise optuna.TrialPruned()
     if not scores:
         raise ValueError("Inner CV no produjo folds; revisar fechas y tamaño del train")
     penalty = OPTUNA_OBJECTIVE_STD_PENALTY * float(np.std(scores))
@@ -306,11 +271,11 @@ def _data_fingerprint(
     digest.update(model_type.encode())
     # Los valores efectivos pueden cambiar vía entorno sin cambiar src/.
     # Solo se guardan sus hashes; no se incluyen credenciales ni conexiones.
-    prefixes = ("OPTUNA_OBJECTIVE", "OBJECTIVE_", "SAMPLE_WEIGHT", "ENABLE_",
+    prefixes = ("OPTUNA_OBJECTIVE", "OPTUNA_STARTUP", "OBJECTIVE_", "SAMPLE_WEIGHT", "ENABLE_",
                 "IMPUTER_", "EARLY_STOPPING_", "CV_", "OOF_", "ADAPT_",
                 "RARE_", "SKEW_", "TARGET_", "EXANTE_", "SEASON_", "MAPE_",
                 "TEMPORAL_", "NUMERIC_", "CATEGORICAL_", "MISSING_",
-                "RANDOM_STATE", "INNER_", "OUTER_", "N_ESTIMATORS")
+                "RANDOM_STATE", "INNER_", "OUTER_", "N_ESTIMATORS", "PRUNER_", "ENSEMBLE_")
     effective = sorted((name, value) for name, value in vars(cfg).items()
                        if name.startswith(prefixes))
     digest.update(repr(effective).encode())
@@ -373,83 +338,10 @@ class _OuterFoldResults:
     baseline_oof_pred: np.ndarray
 
 
-def _maybe_sample_weights(
-    y: pd.Series,
-    use_sample_weights: bool,
-    logger,
-    X: pd.DataFrame | None = None,
-    high_season_months: tuple | None = None,
-    high_season_toggle: bool | None = None,
-    emit_log: bool = True,
-) -> np.ndarray | None:
-    """Computa sample_weights por decil del target o devuelve None.
-
-    Capas opcionales (config-driven, se multiplican y renormalizan a media=1):
-      - `SAMPLE_WEIGHT_INV_Y` (Fase B.4): pesos ∝ 1/y (alineacion MAE->MAPE).
-      - boost de temporada alta (autopsia OOF 2026-06-11: peor 5% de errores
-        2-3x sobre-representado en ago-oct). Requiere `X` con la columna fecha.
-
-    `high_season_toggle` (VarietyConfig.sample_weight_high_season): activa/apaga
-    el boost POR VARIEDAD; None = env global SAMPLE_WEIGHT_HIGH_SEASON.
-    `high_season_months`: meses pico POR VARIEDAD. Si es None y el boost esta
-    activo, se DERIVAN de los datos (misma logica que las dummies TEMPORADA,
-    2026-07-01) en vez de caer al POP 8,9,10 — evita boostear los meses
-    equivocados en variedades con otro calendario.
-    """
-    if not use_sample_weights:
-        return None
-    from src.config import (
-        DATE_COLUMN,
-        SAMPLE_WEIGHT_HIGH_SEASON,
-        SAMPLE_WEIGHT_HIGH_SEASON_BOOST,
-        SAMPLE_WEIGHT_HIGH_SEASON_MONTHS,
-        SAMPLE_WEIGHT_INV_Y,
-        SAMPLE_WEIGHT_INV_Y_CAP,
-    )
-
-    high_season_on = (
-        high_season_toggle if high_season_toggle is not None else SAMPLE_WEIGHT_HIGH_SEASON
-    )
-
-    sw = compute_sample_weights(
-        y,
-        n_bins=SAMPLE_WEIGHT_BINS,
-        weight_cap=SAMPLE_WEIGHT_CAP,
-    )
-    extra_tags = ""
-    if SAMPLE_WEIGHT_INV_Y:
-        sw = sw * compute_inv_target_weights(y, weight_cap=SAMPLE_WEIGHT_INV_Y_CAP)
-        sw = sw * (len(sw) / sw.sum())
-        extra_tags += f" | inv_y ON (cap={SAMPLE_WEIGHT_INV_Y_CAP})"
-    if high_season_on and X is not None and DATE_COLUMN in X.columns:
-        meses_pico = high_season_months
-        if meses_pico is None:
-            from src.step_03_features.feature_engineering import FeatureGenerator
-
-            alta_d, _ = FeatureGenerator._derive_season_months(X[DATE_COLUMN], y)
-            meses_pico = alta_d if alta_d is not None else SAMPLE_WEIGHT_HIGH_SEASON_MONTHS
-        months = pd.to_datetime(X[DATE_COLUMN], errors="coerce").dt.month
-        boost = np.where(
-            months.isin(meses_pico).to_numpy(),
-            SAMPLE_WEIGHT_HIGH_SEASON_BOOST,
-            1.0,
-        )
-        sw = sw * boost
-        sw = sw * (len(sw) / sw.sum())
-        extra_tags += (
-            f" | high_season ON (meses={list(meses_pico)} x{SAMPLE_WEIGHT_HIGH_SEASON_BOOST})"
-        )
-    if emit_log:
-        logger.info(
-            f"Sample weights ON | n_bins={SAMPLE_WEIGHT_BINS} | "
-            f"cap={SAMPLE_WEIGHT_CAP}{extra_tags} | "
-            f"min={sw.min():.3f} max={sw.max():.3f} mean={sw.mean():.3f}"
-        )
-    return sw
-
-
 def _run_outer_cv_loop(
     *,
+    study_callback=None,
+    rerank_top_k=1,
     X: pd.DataFrame,
     y: pd.Series,
     preprocessor: Pipeline,
@@ -518,11 +410,12 @@ def _run_outer_cv_loop(
                 f"train_rows={rows_before}->{len(X_tr)} | "
                 f"cutoff_test={reference_date.date()}"
             )
-        sw_tr = _maybe_sample_weights(
+        sw_tr = prepare_sample_weights(
             y_tr,
             use_sample_weights,
             logger,
             X=X_tr,
+            model_type=model_type,
             high_season_months=getattr(variety_cfg, "sample_weight_high_season_months", None),
             high_season_toggle=getattr(variety_cfg, "sample_weight_high_season", None),
             emit_log=False,
@@ -545,27 +438,27 @@ def _run_outer_cv_loop(
                 use_sample_weights=use_sample_weights,
                 variety_cfg=variety_cfg,
                 strat_label_train=strat_fold,
-                n_rows=n,
+                n_rows=len(X_fold),
             )
 
-        study.optimize(
-            fold_objective,
-            n_trials=n_trials,
-            show_progress_bar=False,
-            gc_after_trial=True,
-            catch=(Exception,),
-        )
+        optimize_study(study, fold_objective, n_trials,
+                       label=f"outer-{fold_idx}", callback=study_callback)
 
-        best_pipeline = _build_pipeline(preprocessor, model_type)
-        best_pipeline.set_params(**study.best_params)
-        evaluated_pipeline = OOFEnsembleRegressor(
-            base_pipeline=best_pipeline, n_models=OOF_ENSEMBLE_K, random_state=random_state,
+        fold_params = select_ensemble_params(
+            study, X_tr, y_tr, preprocessor, inner_cv, model_type,
+            top_k=rerank_top_k, random_state=random_state, strat_label=strat_tr,
+            variety_cfg=variety_cfg, use_sample_weights=use_sample_weights,
+            label=f"outer-{fold_idx}", callback=study_callback,
+        )
+        evaluated_pipeline = create_ensemble_pipeline(
+            model_type, preprocessor=preprocessor, variety_cfg=variety_cfg, params=fold_params,
+            n_models=OOF_ENSEMBLE_K, random_state=random_state,
         ).fit(X_tr, y_tr, sample_weight=sw_tr)
 
         y_pred_te = evaluated_pipeline.predict(X_te)
         mae_test = float(mean_absolute_error(y_te, y_pred_te))
         r2_test = float(r2_score(y_te, y_pred_te))
-        y_pred_tr = evaluated_pipeline.predict(X_tr)
+        y_pred_tr = predict_for_training_evaluation(evaluated_pipeline, X_tr)
         mae_train = float(mean_absolute_error(y_tr, y_pred_tr))
 
         baseline = HierarchicalMedianRegressor().fit(X_tr, y_tr)
@@ -577,7 +470,7 @@ def _run_outer_cv_loop(
         res.gap.append(mae_test - mae_train)
         res.r2.append(r2_test)
         res.baseline_mae.append(baseline_mae)
-        res.best_params.append(dict(study.best_params))
+        res.best_params.append(fold_params)
         res.oof_pred[test_idx] = y_pred_te
         res.oof_fold[test_idx] = fold_idx
         res.baseline_oof_pred[test_idx] = baseline_pred
@@ -719,16 +612,17 @@ def _temporal_honesty_check(
                     window_days=window_days,
                     reference_date=pd.to_datetime(X_te[DATE_COLUMN]).min(),
                 )
-            sw_tr = _maybe_sample_weights(
+            sw_tr = prepare_sample_weights(
                 y_tr,
                 use_sample_weights,
                 logger,
                 X=X_tr,
+                model_type=model_type,
                 high_season_months=getattr(variety_cfg, "sample_weight_high_season_months", None),
                 high_season_toggle=getattr(variety_cfg, "sample_weight_high_season", None),
                 emit_log=False,
             )
-            pipe = _build_pipeline(preprocessor, model_type)
+            pipe = create_training_pipeline(model_type, preprocessor=preprocessor, variety_cfg=variety_cfg)
             pipe.set_params(**best_params)
             fit_with_optional_sample_weight(pipe, X_tr, y_tr, sample_weight=sw_tr)
             y_pred = pipe.predict(X_te)
@@ -828,6 +722,8 @@ def _temporal_honesty_check(
 
 def _pick_final_params(
     *,
+    study_callback=None,
+    rerank_top_k=1,
     fold_results: _OuterFoldResults,
     X: pd.DataFrame,
     y: pd.Series,
@@ -878,8 +774,16 @@ def _pick_final_params(
     )
     if n_remaining == 0:
         logger.info("Ronda final ya completa (resume): usando best_params persistidos.")
-        return final_study.best_params
-    final_study.optimize(
+        if study_callback is not None:
+            study_callback("final", study_report(final_study))
+        return select_ensemble_params(
+        final_study, X, y, preprocessor, inner_cv, model_type,
+        top_k=rerank_top_k, random_state=random_state, strat_label=strat_label,
+        variety_cfg=variety_cfg, use_sample_weights=use_sample_weights,
+        label="final", callback=study_callback,
+    )
+    optimize_study(
+        final_study,
         lambda trial: _objective(
             trial,
             X,
@@ -893,15 +797,19 @@ def _pick_final_params(
             n_rows=len(y),
         ),
         n_trials=n_remaining,
-        show_progress_bar=False,
-        gc_after_trial=True,
-        catch=(Exception,),
+        label="final", callback=study_callback,
     )
-    return final_study.best_params
+    return select_ensemble_params(
+            final_study, X, y, preprocessor, inner_cv, model_type,
+            top_k=rerank_top_k, random_state=random_state, strat_label=strat_label,
+            variety_cfg=variety_cfg, use_sample_weights=use_sample_weights,
+            label="final", callback=study_callback,
+        )
 
 
 def _fit_final_ensemble(
     *,
+    variety_cfg=None,
     preprocessor: Pipeline,
     model_type: str,
     best_params: dict[str, object],
@@ -913,12 +821,9 @@ def _fit_final_ensemble(
     logger,
 ) -> OOFEnsembleRegressor:
     """Wrap del pipeline tuneado en OOFEnsembleRegressor + fit sobre todo X."""
-    base_pipeline = _build_pipeline(preprocessor, model_type)
-    base_pipeline.set_params(**best_params)
-    ensemble = OOFEnsembleRegressor(
-        base_pipeline=base_pipeline,
-        n_models=OOF_ENSEMBLE_K,
-        random_state=random_state,
+    ensemble = create_ensemble_pipeline(
+        model_type, preprocessor=preprocessor, variety_cfg=variety_cfg, params=best_params,
+        n_models=OOF_ENSEMBLE_K, random_state=random_state,
     )
     ensemble.fit(X, y, sample_weight=sample_weights)
     logger.info(
@@ -997,7 +902,7 @@ def _log_cv_plan(
     )
     if plan.strategy.startswith("temporal_"):
         logger.info(
-            f"CV temporal | outer={plan.strategy} | inner=purged_date | gap_periods configurado"
+            f"CV temporal | outer={plan.strategy} | inner={type(plan.inner_cv).__name__}"
         )
     elif plan.strat_label is not None:
         logger.info(
@@ -1067,10 +972,11 @@ def perform_nested_cv(
     inner_folds: int | None = None,
     random_state: int = RANDOM_STATE,
     skip_final_tuning: bool = False,
-    inner_cv_n_jobs: int = -1,
     use_sample_weights: bool = True,
     logger=logger,
     variety_cfg=None,
+    study_callback=None,
+    rerank_top_k=None,
 ) -> tuple[Pipeline, dict[str, object], dict[str, float], dict[str, np.ndarray]]:
     """Orquestador thin de Nested CV. La logica vive en helpers privados.
 
@@ -1083,13 +989,6 @@ def perform_nested_cv(
                         params del outer fold MEDIANO por MAE_test (el argmin
                         premiaba al fold con mas suerte; ver _pick_final_params).
                         Ahorra ~1/(outer_folds+1) del tiempo total.
-    inner_cv_n_jobs : VESTIGIAL. Ya no aplica: el inner CV se hace manual
-                      (fold a fold) para soportar sample_weight. Aceptamos
-                      el flag para no romper la CLI/settings. La paralelizacion
-                      real ahora es por variedad (`--parallel-varieties`).
-    variety_cfg : VarietyConfig | None (P0.2). Hoy solo aporta los meses
-                  pico por variedad al boost de sample weights; el resto
-                  de overrides viaja dentro del `preprocessor` ya construido.
 
     Returns
     -------
@@ -1123,15 +1022,21 @@ def perform_nested_cv(
         X, y, cv_plan.strat_label, variety_cfg, logger
     )
 
+    from src.config import ENSEMBLE_RERANK_TOP_K
+
+    rerank_top_k = ENSEMBLE_RERANK_TOP_K if rerank_top_k is None else rerank_top_k
+    if rerank_top_k < 1:
+        raise ValueError("ENSEMBLE_RERANK_TOP_K debe ser >= 1")
+
     from src.step_04_train.warm_start import build_warm_start_params
 
     warm_start_params = build_warm_start_params(
-        getattr(variety_cfg, "variety", None), model_type, logger
+        getattr(variety_cfg, "variety", None), model_type, logger, n_rows=len(y_final)
     )
 
     final_study_name = _final_study_name(
         X_final, y_final, model_type, variety_cfg,
-        training_contract=(random_state, use_sample_weights,
+        training_contract=(random_state, use_sample_weights, rerank_top_k,
                            sorted(preprocessor.get_params(deep=True).items()),
                            type(cv_plan.inner_cv).__name__,
                            sorted(vars(cv_plan.inner_cv).items())),
@@ -1141,6 +1046,8 @@ def perform_nested_cv(
     t0 = time.perf_counter()
 
     fold_results = _run_outer_cv_loop(
+        study_callback=study_callback,
+        rerank_top_k=rerank_top_k,
         X=X,
         y=y,
         preprocessor=preprocessor,
@@ -1160,6 +1067,14 @@ def perform_nested_cv(
     )
     nested_metrics = _aggregate_nested_metrics(fold_results)
     nested_metrics["evaluation_ensemble_k"] = float(OOF_ENSEMBLE_K)
+
+    evaluated = fold_results.oof_fold > 0
+    test_counts = [int((fold_results.oof_fold == fold).sum())
+                   for fold in np.unique(fold_results.oof_fold[evaluated])]
+    nested_metrics["temporal_min_test_rows"] = float(min(test_counts, default=0))
+    nested_metrics["temporal_supported_folds"] = float(sum(n >= 30 for n in test_counts))
+    nested_metrics["temporal_annual_validation"] = float(cv_plan.strategy == "temporal_year")
+
     active_outer_strategy = effective_outer_strategy or CV_OUTER_STRATEGY
     if active_outer_strategy == "temporal_year":
         nested_metrics.update(_temporal_metrics_from_nested_oof(fold_results, y))
@@ -1175,6 +1090,8 @@ def perform_nested_cv(
     )
 
     best_params = _pick_final_params(
+        study_callback=study_callback,
+        rerank_top_k=rerank_top_k,
         fold_results=fold_results,
         X=X_final,
         y=y_final,
@@ -1206,16 +1123,18 @@ def perform_nested_cv(
             )
         )
 
-    sample_weights = _maybe_sample_weights(
+    sample_weights = prepare_sample_weights(
         y_final,
         use_sample_weights,
         logger,
         X=X_final,
+        model_type=model_type,
         high_season_months=getattr(variety_cfg, "sample_weight_high_season_months", None),
         high_season_toggle=getattr(variety_cfg, "sample_weight_high_season", None),
     )
 
     final_pipeline = _fit_final_ensemble(
+        variety_cfg=variety_cfg,
         preprocessor=preprocessor,
         model_type=model_type,
         best_params=best_params,

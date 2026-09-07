@@ -48,3 +48,12 @@ export function resolveMetric(metrics: Record<string, unknown>, candidates: read
   }
   return null;
 }
+
+
+/** Los valores obligatorios de negocio no admiten fallbacks silenciosos. */
+export function requireNumber(value: unknown, field: string, minimum = 0): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < minimum) {
+    throw new Error(`Respuesta inválida: ${field} debe ser un número finito >= ${minimum}`);
+  }
+  return value;
+}

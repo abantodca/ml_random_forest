@@ -1,13 +1,4 @@
-"""Candidato experimental: componente lineal + ML sobre residuos.
-
-No pretende ser un modelo de efectos mixtos inferencial. Es un híbrido
-aditivo reproducible: Ridge captura nivel/tendencias suaves y
-HistGradientBoosting aprende la estructura no lineal que queda en los
-residuos. Solo entra al registry de backends con
-``ENABLE_EXPERIMENTAL_MIXED_BACKEND=1`` y queda sujeto a los mismos folds,
-baseline y quality gates que XGB/LGB.
-"""
-
+"""Compatibilidad de pickles históricos; no es un backend entrenable."""
 from __future__ import annotations
 
 import numpy as np
@@ -19,7 +10,6 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.utils.validation import check_is_fitted
 
 from src.config import RANDOM_STATE
-from src.step_04_train.target_transform import wrap_with_log_target
 
 
 class ResidualHybridRegressor(RegressorMixin, BaseEstimator):
@@ -71,8 +61,3 @@ class ResidualHybridRegressor(RegressorMixin, BaseEstimator):
             self.linear_.predict(X) + self.residual_.predict(X),
             dtype=float,
         )
-
-
-def get_mixed_model(**overrides):
-    """Factory compatible con el target transform y el pipeline existentes."""
-    return wrap_with_log_target(ResidualHybridRegressor(**overrides))

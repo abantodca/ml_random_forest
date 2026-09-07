@@ -20,6 +20,7 @@ from src.config import ARTIFACTS_DIR, TEMPORAL_MAPE_REL_FLOOR
 from src.step_05_evaluate.metrics import calculate_regression_metrics
 from src.step_06_track.business_validation import BusinessValidation
 from src.utils.logger import json_scalar
+from src.utils.sklearn_helpers import predict_for_training_evaluation
 
 
 def full_dataset_metrics(
@@ -43,7 +44,7 @@ def full_dataset_metrics(
     "Aplicacion Total" del dashboard, NO para decidir despliegue.
     """
     try:
-        pred_h_full = np.asarray(final_pipeline.predict(X), dtype=float)
+        pred_h_full = np.asarray(predict_for_training_evaluation(final_pipeline, X), dtype=float)
     except Exception:
         if logger is not None:
             logger.warning(

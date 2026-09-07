@@ -53,6 +53,8 @@ def _result(name, mape, temporal_mape):
             "temporal_baseline_skill_mae": 0.2,
             "temporal_n_folds": 3.0,
             "temporal_validation_nested": 1.0,
+            "temporal_min_test_rows": 100.0,
+            "temporal_annual_validation": 1.0,
         },
         {},
         name,

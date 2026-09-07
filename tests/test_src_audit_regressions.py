@@ -7,10 +7,11 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from src import config
+from src.pipeline import create_training_pipeline
 from src.step_01_load.data_loader import _filter_valid_target_rows, _normalize_columns
 from src.step_02_clean.imputers import CustomKNNImputer
 from src.step_04_train.temporal_cv import PurgedDateSplit, TemporalYearSplit
-from src.step_04_train.tuning import _build_pipeline, _data_fingerprint
+from src.step_04_train.tuning import _data_fingerprint
 from src.step_05_evaluate.champion import ModelResult, select_champion
 from src.step_05_evaluate.conformal_bands import build_conformal_metadata
 from src.step_05_evaluate.metrics import calculate_regression_metrics, mape_safe
@@ -41,8 +42,8 @@ def test_imputation_retains_a_column_empty_in_the_training_fold():
 
 def test_preprocessors_do_not_share_fitted_state_between_trials():
     source = Pipeline([("scale", StandardScaler())])
-    first = _build_pipeline(source, "lgb")["preprocessor"]
-    second = _build_pipeline(source, "lgb")["preprocessor"]
+    first = create_training_pipeline("lgb", preprocessor=source)["preprocessor"]
+    second = create_training_pipeline("lgb", preprocessor=source)["preprocessor"]
     first.fit(pd.DataFrame({"x": [1.0, 2.0]}))
     assert not hasattr(source["scale"], "mean_")
     assert not hasattr(second["scale"], "mean_")
@@ -103,7 +104,8 @@ def test_calibration_backtest_does_not_split_one_date():
     assert metadata is not None
     assert metadata["backtest_n"] == 0
     assert metadata["coverage_guarantee"] == "not_estimated"
-    assert np.isnan(metadata["backtest_coverage"])
+    assert metadata["backtest_coverage"] is None
+    assert metadata["coverage_status"] == "insufficient_history"
 
 
 @pytest.mark.parametrize("metric", [mape_safe, calculate_regression_metrics])

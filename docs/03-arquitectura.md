@@ -354,3 +354,63 @@ causa.
 
 *Para profundidad de cada decisión: `../README.md` (#305 Decisiones técnicas con
 respaldo estadístico) y los [ADR](adr/).*
+
+## Composición de pipelines ML
+
+`src/pipeline/build_pipeline.py` es el punto de composición de estimadores. Su API
+pública se importa desde `src.pipeline`; las clases de cada fase conservan sus
+módulos `step_XX_*` para mantener compatibles los artefactos serializados.
+
+```mermaid
+flowchart TD
+    P[create_preprocessing_pipeline] --> T[create_training_pipeline]
+    T --> E[create_ensemble_pipeline]
+    P --> C[Categorías raras → historial anual → limpieza → features → varianza]
+    T --> M[TemporalTrainingPipeline: preprocessor + regressor con target transformado]
+    E --> K[OOFEnsembleRegressor: K pipelines independientes]
+    I[Optuna inner / diagnóstico temporal] --> T
+    O[Outer CV / selección de candidatos / ajuste final] --> E
+```
+
+Cada fábrica construye estimadores sin ajustar. El preprocesador recibido se clona;
+cada fold aprende sus propias categorías, lags, imputación y límites. Los nombres
+`preprocessor__...` y `regressor__regressor__...` permanecen estables para Optuna,
+warm-start y `set_params`. Las opciones por variedad y las semillas se propagan
+igual en selección, evaluación y ajuste final.
+
+Ejemplo de composición con los parámetros ya elegidos dentro del CV:
+
+```python
+from src.pipeline import create_ensemble_pipeline
+from src.variety_config import for_variety
+
+model = create_ensemble_pipeline(
+    "xgb",
+    variety_cfg=for_variety("POP"),
+    params=best_params,
+    n_models=5,
+    random_state=42,
+)
+model.fit(X_train, y_train, sample_weight=weights_train)
+predictions = model.predict(X_test)
+```
+
+El flujo oficial sigue entrando por `main.py`: decide folds y presupuestos antes
+del fit. Carga, evaluación de negocio, reportes, MLflow y promoción permanecen en
+`orchestration/`: tienen entradas y efectos distintos de un transformador sklearn.
+Así, clonar o ajustar un modelo no dispara cargas, publicaciones ni promociones.
+
+### Políticas numéricas independientes del tuning
+
+El orquestador `tuning.py` consume dos funciones públicas:
+
+- `objective_scoring.score_predictions`: calcula el objetivo del fold según la
+  configuración (MAE, MAE logarítmico o MAPE con su piso de denominador).
+- `sample_weights.prepare_sample_weights`: prepara pesos de entrenamiento, combinando
+  densidad, inverso del target y temporada según la configuración y la variedad.
+
+`ensemble_selection.py` usa las mismas funciones, con logger propio.
+`temporal_pipeline.py` importa los pesos directamente de `sample_weights.py` para
+recalcularlos exclusivamente sobre el subtrain de calibración. Ninguno necesita
+importar el orquestador Optuna para evaluar candidatos o ajustar un modelo.
+Las clases conservan el estado aprendido; estas políticas permanecen como funciones.

@@ -73,6 +73,9 @@ def train_variety(
     set_experiment(experiment_name)
     logger.info(f"[{variety}] MLflow experiment: '{experiment_name}'")
 
+    from uuid import uuid4
+
+    execution_id = uuid4().hex
     t_var = time.perf_counter()
     results, failures = _run_model_loop(
         variety=variety,
@@ -192,10 +195,22 @@ def train_variety(
         champion_decision=champion_decision,
         results=results,
     )
+    summary["execution_id"] = execution_id
+    (ARTIFACTS_DIR / "executions" / execution_id).mkdir(parents=True, exist_ok=True)
+    dump_json_artifact(
+        ARTIFACTS_DIR / "executions" / execution_id / f"variety_summary_{variety}.json",
+        summary,
+    )
     dump_json_artifact(
         ARTIFACTS_DIR / f"variety_summary_{variety}.json",
         summary,
     )
+    # Adjuntar solo después de escribir el resumen final de esta invocación.
+    for result in results:
+        if result.mlflow_run_id:
+            mlflow.tracking.MlflowClient().log_dict(
+                result.mlflow_run_id, summary, f"champion/variety_summary_{variety}.json"
+            )
     return summary
 
 
@@ -365,6 +380,7 @@ def _build_summary(
 ) -> dict:
     """Construye el diccionario `variety_summary_<NAME>.json`."""
     return {
+        "status": "failed" if not results else "partial" if failures else "complete",
         "variety": variety,
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "experiment": experiment_name,
@@ -405,7 +421,10 @@ def _load_variety_inputs(variety: str):
     con las que vio el pipeline.
     """
     cfg = for_variety(variety)
-    X, y = load_data(sheet=variety, rare_min_count=cfg.rare_min_count)
+    # Igual que en training: agrupar categorías pertenece al preprocesador de
+    # cada modelo, no a una segunda limpieza antes de evaluar/exportar.
+    X, y = load_data(sheet=variety, rare_min_count=cfg.rare_min_count,
+                     collapse_rare_categories=False)
     business_cols = load_business_columns(sheet=variety)
     return X, y, business_cols
 
@@ -495,7 +514,8 @@ def _tag_champion(
     try:
         client = mlflow.tracking.MlflowClient()
         _set_champion_tags(client, champion, champion_decision)
-        _tag_drift_summary(client, champion, variety, logger)
+        dataset_sha = client.get_run(champion.mlflow_run_id).data.tags.get("dataset_sha256", "missing")
+        _tag_drift_summary(client, champion, variety, logger, dataset_sha=dataset_sha)
         _tag_loser_runs(client, champion, results)
         artifacts = _champion_artifacts(
             variety,
@@ -503,6 +523,7 @@ def _tag_champion(
             winner_report_path,
             winner_excel_path,
             logger,
+            dataset_sha=dataset_sha,
         )
         _attach_comparison_artifacts(client, results, artifacts)
     except Exception:
@@ -535,22 +556,21 @@ def _champion_artifacts(
     winner_report_path: str | None,
     winner_excel_path: str | None,
     logger,
+    *, dataset_sha: str | None = None,
 ) -> list[tuple[str, str]]:
     decision_path = dump_json_artifact(
         ARTIFACTS_DIR / f"champion_{variety}.json",
         champion_decision,
     )
-    summary_path = ARTIFACTS_DIR / f"variety_summary_{variety}.json"
     candidates: list[tuple[str | None, str]] = [
         (str(decision_path), "champion"),
         (winner_report_path, "winner_dashboard"),
         (winner_excel_path, "winner_dashboard"),
-        (str(summary_path) if summary_path.exists() else None, "champion"),
     ]
     try:
         from src.diagnostics.eda import find_latest_eda_sidecar
 
-        sidecar = find_latest_eda_sidecar(variety)
+        sidecar = find_latest_eda_sidecar(variety, dataset_sha256=dataset_sha)
         if sidecar is not None:
             candidates.append((str(sidecar), "eda"))
             eda_html = sidecar.with_suffix(".html")
@@ -573,7 +593,8 @@ def _attach_comparison_artifacts(
             client.log_artifact(result.mlflow_run_id, path, artifact_path=subdir)
 
 
-def _tag_drift_summary(client, champion: ModelResult, variety: str, logger) -> None:
+def _tag_drift_summary(client, champion: ModelResult, variety: str, logger,
+                       *, dataset_sha: str | None = None) -> None:
     """Capa de tags de drift/EDA sobre el run campeon.
 
     Si existe un EDA sidecar reciente, captura el peor PSI y count de
@@ -586,7 +607,9 @@ def _tag_drift_summary(client, champion: ModelResult, variety: str, logger) -> N
             find_latest_eda_sidecar,
         )
 
-        sidecar = find_latest_eda_sidecar(variety)
+        sidecar = find_latest_eda_sidecar(variety, dataset_sha256=dataset_sha)
+        client.set_tag(champion.mlflow_run_id, "eda_status",
+                       "matched_dataset" if sidecar is not None else "pending_dataset_match")
         if sidecar is not None:
             for k, v in extract_drift_summary(sidecar).items():
                 if v:

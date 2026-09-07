@@ -97,3 +97,24 @@ test('heatmap text meets 4.5:1 against every color stop',()=>{
  const ink=luminance('#0B1220');
  for(const [,hex] of f.data[0].colorscale as [number,string][]) assert.ok((luminance(hex)+.05)/(ink+.05)>=4.5);
 });
+
+test('ambiguous daily observations are excluded independently of input order', async()=>{
+ const original=globalThis.fetch;
+ let observations=[{...observation,id:1,kg_jr_h:8},{...observation,id:2,kg_jr_h:12}];
+ globalThis.fetch=async input=>Response.json(String(input).includes('/history/')?{items:observations,total:2}:{items:[rawForecast()],total:1});
+ try {
+  const first=await buildAccuracy('A');observations=observations.reverse();const second=await buildAccuracy('A');
+  assert.deepEqual(first.points,[]);assert.deepEqual(second.points,[]);
+  assert.equal(first.ambiguous,1);assert.equal(second.ambiguous,1);
+ }finally{globalThis.fetch=original;}
+});
+
+test('PATCH represents explicit clearing and prediction parsing preserves provenance', async()=>{
+ const {buildForecastPatch}=await import('../src/services/payloadBuilder');
+ const {parsePrediction}=await import('../src/schemas/models');
+ const payload=buildForecastPatch({fecha:'2026-02-02',kgHa:1000,dpc:10,ha:1,diaCosecha:1,formato:'GRANEL',fundo:'LN',indusPct:null,pBaya:null,horasEfectivas:null,externalId:''});
+ for(const field of ['%INDUS','P/BAYA','HORAS_EFECTIVAS','EXTERNAL_ID']) assert.equal(payload[field],null);
+ assert.throws(()=>parsePrediction({},'POP',payload),/kghora_pred/);
+ const prediction=parsePrediction({kghora_pred:3,model_version:'2',model_run_id:'run',uncertainty_method:'empirical_temporal_backtest',uncertainty_scope:'scope'},'POP',payload);
+ assert.equal(prediction.modelVersion,'2');assert.equal(prediction.modelRunId,'run');assert.equal(prediction.uncertaintyScope,'scope');
+});

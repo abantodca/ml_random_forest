@@ -1,3 +1,4 @@
+import { GroupDiagnostics } from '@/components/GroupDiagnostics';
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Banner, CardGrid, Metric, PageHeader, SectionTitle, TechnicalDetails } from '@/components/layout/primitives';
@@ -47,6 +48,7 @@ export function ModelsPage() {
       </>},
       {id:'diagnostics',label:'Residuos e incertidumbre',render:()=> <>
         <SectionTitle>Diagnóstico del pronóstico</SectionTitle>
+        <GroupDiagnostics variety={selected.name} version={selected.version} />
         <p>Los residuos de cosechas reales se examinan en Seguimiento. Su población se mantiene separada de la evaluación de entrenamiento.</p>
         <Link className="btn mt-3" to={`/seguimiento?variety=${encodeURIComponent(selected.name)}`}>Residuos y segmentos de esta variedad</Link>
         <SectionTitle>Calibración y explicabilidad</SectionTitle>
@@ -55,7 +57,7 @@ export function ModelsPage() {
       </>},
       {id:'trace',label:'Trazabilidad',render:()=> <>
         <SectionTitle>Contrato disponible</SectionTitle>
-        <p>{selected.name} · modelo {selected.modelType} · versión {selected.version ?? 'no disponible'}. Run, dataset, commit, promoción y restricciones no expuestos como campos tipados; no se infieren.</p>
+        <p>{selected.name} · modelo {selected.modelType} · versión {selected.version ?? 'no disponible'}. Run: {selected.modelRunId ?? 'no disponible'} · aprobación: {selected.modelApproved ? 'aprobado' : 'sin aprobación'} · versión cargada: {selected.loadedVersion ?? 'no cargada'}. Dataset y commit no expuestos; no se infieren.</p>
         <DataTable rows={rows} rowKey={r=>r.key} caption="Métricas originales del registro; conservar nombre y protocolo al exportar" columns={[{key:'key',header:'Métrica original',render:r=>r.key},{key:'value',header:'Valor',render:r=>r.value}]} />
         <TechnicalDetails title="Hiperparámetros registrados"><DataTable rows={[...detail.params.regRows,...detail.params.prepRows]} rowKey={r=>r.hiperparametro} columns={[{key:'key',header:'Parámetro',render:r=>r.hiperparametro},{key:'value',header:'Valor',render:r=>r.valor}]} /></TechnicalDetails>
       </>},

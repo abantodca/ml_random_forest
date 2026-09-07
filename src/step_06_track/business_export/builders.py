@@ -83,7 +83,10 @@ def build_predictions_df(
     df["KG/JR_real"] = kg_jr_real
     df["KG/JR_estimado"] = kg_jr_pred
 
-    finite_mask = np.isfinite(y_h_pred) & np.isfinite(h_ef) & np.isfinite(kg_jr_real)
+    from src.step_06_track.business_validation import business_validity
+
+    valid_business, _ = business_validity(h_ef, kg_jr_real)
+    finite_mask = valid_business & np.isfinite(y_h_pred) & np.isfinite(kg_jr_pred)
 
     if conformal_residuals is not None:
         from src.step_05_evaluate.statistical_tests import conformal_intervals

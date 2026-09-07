@@ -55,7 +55,7 @@ async function fetchDetail(name: string, signal?: AbortSignal): Promise<VarietyV
     });
     const vm = parseVariety(data, name);
     // La variedad ya se sabe disponible: el detalle no puede degradar ese hecho.
-    return vm.modelLoaded ? vm : { ...vm, modelLoaded: true };
+    return vm;
   } catch (error) {
     if (!isApiError(error)) throw error;
     logger.warn('No se pudo obtener el detalle de la variedad %s: %s', name, errorMessage(error));

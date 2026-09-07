@@ -22,7 +22,7 @@ def candidate(monkeypatch):
     metrics = dict(business_oof_mape=5., business_oof_r2=.9, nested_cv_gap_mean=.1,
                    nested_cv_mae_mean=1., baseline_skill_mae=.5, temporal_mape_oof=5.,
                    temporal_baseline_skill_mae=.5, temporal_n_folds=3.,
-                   temporal_validation_nested=1.)
+                   temporal_min_test_rows=100., temporal_annual_validation=1., temporal_validation_nested=1.)
     run = NS(info=NS(status="FINISHED", lifecycle_stage="active"), data=NS(tags=tags, metrics=metrics))
     client = Mock()
     client.get_model_version.return_value = NS(version="2", run_id="run2", source="models:/test")
@@ -93,3 +93,13 @@ def test_remote_promotion_cannot_use_process_local_lock(monkeypatch):
     monkeypatch.delenv("PROMOTION_LOCK_TABLE", raising=False)
     with pytest.raises(RuntimeError), promotion_lock("model", "https://remote"):
         pass
+
+
+@pytest.mark.parametrize("metric,value", [("temporal_min_test_rows", 5.),
+                                          ("temporal_min_test_rows", 29.),
+                                          ("temporal_annual_validation", 0.)])
+def test_tiny_or_nonannual_folds_cannot_accredit_promotion(candidate, metric, value):
+    client, run = candidate
+    run.data.metrics[metric] = value
+    with pytest.raises(ValueError):
+        promotion.validate_candidate(client, registered_model_name("POP"), "2")

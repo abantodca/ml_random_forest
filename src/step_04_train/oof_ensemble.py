@@ -98,6 +98,20 @@ class OOFEnsembleRegressor(BaseEstimator, RegressorMixin):
     def predict(self, X) -> np.ndarray:
         return self._stacked_preds(X).mean(axis=1)
 
+    def predict_training(self, X) -> np.ndarray:
+        """Promedia evaluación causal de filas vistas e inferencia de no vistas."""
+        return self.predict_training_with_std(X)[0]
+
+    def predict_training_with_std(self, X) -> tuple[np.ndarray, np.ndarray]:
+        """Dispersión entre miembros sobre la misma evaluación histórica."""
+        from src.utils.sklearn_helpers import predict_for_training_evaluation
+
+        preds = np.column_stack([
+            predict_for_training_evaluation(model, X) for model in self.models_
+        ])
+        std = preds.std(axis=1, ddof=1) if preds.shape[1] > 1 else np.zeros(len(preds))
+        return preds.mean(axis=1), std
+
     def predict_with_std(self, X) -> tuple[np.ndarray, np.ndarray]:
         """Devuelve (mean, std) de las K predicciones.
 

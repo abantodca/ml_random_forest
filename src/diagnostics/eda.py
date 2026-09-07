@@ -46,6 +46,7 @@ from src.config import (
     REPORTS_DIR,
     SKEW_THRESHOLD,
     TARGET,
+    TRAINING_FILE,
     init_dirs,
 )
 from src.diagnostics.categorical import (
@@ -54,6 +55,7 @@ from src.diagnostics.categorical import (
 )
 from src.diagnostics.distributions import VariableProfile, profile_all_numeric
 from src.diagnostics.html_renderer import render_eda_html, write_eda_html
+from src.diagnostics.local_variation import local_variation_html, local_variation_report
 from src.diagnostics.multivariate import (
     compute_mutual_information,
     compute_vif,
@@ -123,6 +125,8 @@ def _write_eda_sidecar(
     drift_reports,
     cat_report,
     findings,
+    local_variation=None,
+    dataset_sha256=None,
 ) -> None:
     """Emite JSON con todos los stats crudos del EDA.
 
@@ -133,8 +137,10 @@ def _write_eda_sidecar(
     """
     payload = {
         "variety": variety,
+        "dataset_sha256": dataset_sha256,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "quality": _json_safe(quality),
+        "local_variation": _json_safe(local_variation),
         "numeric_profiles": [_json_safe(p) for p in var_profiles],
         "target_temporal": _json_safe(target_temporal),
         "categorical": _json_safe(cat_report) if cat_report is not None else None,
@@ -153,7 +159,8 @@ def _write_eda_sidecar(
     )
 
 
-def find_latest_eda_sidecar(variety: str, reports_dir: Path | None = None) -> Path | None:
+def find_latest_eda_sidecar(variety: str, reports_dir: Path | None = None,
+                            *, dataset_sha256: str | None = None) -> Path | None:
     """Devuelve el path del JSON sidecar mas reciente para una variedad.
 
     Busca en `reports/EDA_<variety>_<ts>.json`. None si no hay ninguno.
@@ -167,7 +174,18 @@ def find_latest_eda_sidecar(variety: str, reports_dir: Path | None = None) -> Pa
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    return candidates[0] if candidates else None
+    from src.diagnostics.run_metadata import _dataset_hash
+
+    expected = dataset_sha256 if dataset_sha256 is not None else _dataset_hash(TRAINING_FILE)
+    for candidate in candidates:
+        try:
+            payload = json.loads(candidate.read_text())
+        except (OSError, ValueError):
+            continue
+        if (expected != "missing" and payload.get("dataset_sha256") == expected
+                and payload.get("variety") == variety):
+            return candidate
+    return None
 
 
 def extract_drift_summary(sidecar_path: Path) -> dict:
@@ -363,7 +381,12 @@ def run_eda(variety: str, out_dir: Path | None = None, *, log_to_mlflow: bool = 
     out_path = out_dir / f"EDA_{variety}_{ts}.html"
 
     logger.info(f"[EDA/{variety}] cargando data raw...")
+    from src.diagnostics.run_metadata import _dataset_hash
+
+    dataset_sha256 = _dataset_hash(TRAINING_FILE)
     X, y = load_data(sheet=variety, collapse_rare_categories=False)
+    if _dataset_hash(TRAINING_FILE) != dataset_sha256:
+        raise RuntimeError("El dataset cambió durante la carga del EDA")
     df = X.copy()
     df[TARGET] = y.values
     if DATE_COLUMN in df.columns:
@@ -464,6 +487,8 @@ def run_eda(variety: str, out_dir: Path | None = None, *, log_to_mlflow: bool = 
         out_path=out_path,
     )
 
+    variation = local_variation_report(df)
+    html = html.replace("</body>", local_variation_html(variation) + "</body>")
     write_eda_html(html, out_path)
     logger.info(f"[EDA/{variety}] HTML generado: {out_path}")
 
@@ -480,6 +505,8 @@ def run_eda(variety: str, out_dir: Path | None = None, *, log_to_mlflow: bool = 
         drift_reports=drift_reports,
         cat_report=cat_report,
         findings=findings,
+        local_variation=variation,
+        dataset_sha256=dataset_sha256,
     )
     logger.info(f"[EDA/{variety}] JSON sidecar: {json_path}")
 

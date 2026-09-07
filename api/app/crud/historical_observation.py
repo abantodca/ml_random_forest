@@ -29,7 +29,7 @@ async def list_history(
     rows = (
         (
             await db.execute(
-                base.order_by(HistoricalObservation.fecha.desc()).offset(offset).limit(limit)
+                base.order_by(HistoricalObservation.fecha.desc(), HistoricalObservation.id.desc()).offset(offset).limit(limit)
             )
         )
         .scalars()

@@ -3,7 +3,7 @@
 import { toIsoDate } from '@/core/format';
 import type { GridRow } from '@/services/gridSchema';
 
-export type ApiPayload = Record<string, string | number>;
+export type ApiPayload = Record<string, string | number | null>;
 
 interface ForecastPayloadInput {
   fecha: string | Date;
@@ -63,4 +63,12 @@ export function rowToRecord(row: GridRow): ApiPayload {
     horasEfectivas: row.HORAS_EFECTIVAS,
     externalId: row.EXTERNAL_ID,
   });
+}
+
+
+/** En PATCH, null borra un opcional; omitirlo conserva su valor anterior. */
+export function buildForecastPatch(input: ForecastPayloadInput): ApiPayload {
+  return {...buildForecastPayload(input), '%INDUS': input.indusPct ?? null,
+    'P/BAYA': input.pBaya ?? null, HORAS_EFECTIVAS: input.horasEfectivas ?? null,
+    EXTERNAL_ID: input.externalId?.trim() || null};
 }

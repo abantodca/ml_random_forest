@@ -15,6 +15,7 @@ import { useDeleteForecast, useForecastList } from '@/hooks/useForecasts';
 import type { ForecastRecord } from '@/schemas/models';
 import { useHistoryStore } from '@/store/historyStore';
 import { EditForecastForm } from './EditForecastForm';
+import { ForecastRevisions } from './ForecastRevisions';
 
 const TODAS = 'Todas';
 /** El formato se muestra tal cual: una etiqueta legible vale mas que un icono. */
@@ -179,7 +180,11 @@ function DetailPanel({ item }: { item: ForecastRecord }) {
     ['KGJN Pred', fmt(item.kgjnPred, 4)],
     ['Límite inferior API', fmt(item.kghoraLo, 4)],
     ['Límite superior API', fmt(item.kghoraHi, 4)],
-    ['Versión de emisión', 'No disponible'],
+    ['Versión de emisión', item.modelVersion ?? 'No disponible'],
+    ['Modelo', item.modelName ?? 'No disponible'],
+    ['Run de emisión', item.modelRunId ?? 'No disponible'],
+    ['Método de banda', item.uncertaintyMethod ?? 'No disponible'],
+    ['Alcance de banda', item.uncertaintyScope ?? 'No disponible'],
   ];
 
   return (
@@ -195,6 +200,7 @@ function DetailPanel({ item }: { item: ForecastRecord }) {
       <Caption>
         Creado: {item.createdAt} · Actualizado: {item.updatedAt}
       </Caption>
+      <ForecastRevisions id={item.id} updatedAt={item.updatedAt} />
     </Expander>
   );
 }

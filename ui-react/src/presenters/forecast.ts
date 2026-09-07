@@ -15,6 +15,10 @@ import type { GridRow } from '@/services/gridSchema';
 import { rowToRecord } from '@/services/payloadBuilder';
 
 export interface PredRow {
+  modelVersion?: string | null;
+  modelRunId?: string | null;
+  uncertaintyMethod?: string | null;
+  uncertaintyScope?: string | null;
   id: number;
   variedad: string;
   fecha: string;
@@ -85,6 +89,10 @@ export async function executeBatch(
         formato: item.formato,
         kgHa: item.kgHa,
         kghoraPred: item.kghoraPred,
+        modelVersion: item.modelVersion,
+        modelRunId: item.modelRunId,
+        uncertaintyMethod: item.uncertaintyMethod,
+        uncertaintyScope: item.uncertaintyScope,
         kghoraLo: item.kghoraLo,
         kghoraHi: item.kghoraHi,
         horasEfectivas: item.horasEfectivas,

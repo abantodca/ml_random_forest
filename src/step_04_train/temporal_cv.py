@@ -154,12 +154,16 @@ class PurgedDateSplit(BaseCrossValidator):
         gap_periods: int = 1,
         min_train_periods: int = 30,
         min_test_periods: int = 10,
+        min_train_fraction: float = 0.5,
     ) -> None:
         self.n_splits = n_splits
         self.date_col = date_col
         self.gap_periods = gap_periods
         self.min_train_periods = min_train_periods
         self.min_test_periods = min_test_periods
+        self.min_train_fraction = min_train_fraction
+        if not 0 <= min_train_fraction < 1:
+            raise ValueError("min_train_fraction debe estar en [0, 1)")
         if n_splits < 1 or min_train_periods < 1 or min_test_periods < 1:
             raise ValueError("n_splits y períodos mínimos deben ser >= 1")
         if gap_periods < 0:
@@ -176,7 +180,10 @@ class PurgedDateSplit(BaseCrossValidator):
     def _boundaries(self, X: pd.DataFrame) -> list[tuple[int, int, int]]:
         dates = self._dates(X)
         unique_dates = np.unique(dates)
-        available = len(unique_dates) - self.min_train_periods - self.gap_periods
+        minimum_train = max(
+            self.min_train_periods, int(np.ceil(len(unique_dates) * self.min_train_fraction))
+        )
+        available = len(unique_dates) - minimum_train - self.gap_periods
         k = min(self.n_splits, max(0, available // self.min_test_periods))
         if k <= 0:
             return []
@@ -210,3 +217,22 @@ class PurgedDateSplit(BaseCrossValidator):
     def _iter_test_indices(self, X=None, y=None, groups=None):
         for _, test_idx in self.split(X, y, groups):
             yield test_idx
+
+
+class AnnualInnerSplit(TemporalYearSplit):
+    """Selección por años cerrados; fallback solo descriptivo si falta historia."""
+
+    def __init__(self, n_splits: int = 3):
+        super().__init__(n_splits=n_splits, min_train_years=1)
+
+    def split(self, X, y=None, groups=None):
+        if super().get_n_splits(X) > 0:
+            yield from super().split(X, y, groups)
+        else:
+            yield from PurgedDateSplit(n_splits=self.n_splits).split(X, y, groups)
+
+    def get_n_splits(self, X=None, y=None, groups=None):
+        if X is None:
+            return self.n_splits
+        count = super().get_n_splits(X)
+        return count or PurgedDateSplit(n_splits=self.n_splits).get_n_splits(X)

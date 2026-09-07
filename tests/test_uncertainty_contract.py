@@ -33,11 +33,12 @@ def test_legacy_prediction_is_preserved_without_uncalibrated_band(metadata, pred
 
 
 def test_temporal_calibration_reaches_serving_with_cold_start_adjustment(predict_with_halfwidths):
-    n = 120
+    n = 180
     metadata = build_conformal_metadata(
         np.full(n, 3.0), np.full(n, 2.0),
         pd.Series(["F1"] * n), pd.Series(["A"] * n),
-        dates=pd.Series(pd.date_range("2024-01-01", periods=n)),
+        dates=pd.Series(list(pd.date_range("2023-01-01", periods=120))
+                        + list(pd.date_range("2024-01-01", periods=60))),
         temporal_nested=True,
     )
     assert metadata is not None
@@ -59,3 +60,24 @@ def test_non_temporal_residuals_cannot_publish_calibration():
         np.ones(120), np.zeros(120), pd.Series(["F1"] * 120),
         pd.Series(["A"] * 120), temporal_nested=False,
     ) is None
+
+
+@pytest.mark.parametrize("status", ["below_target", "insufficient_history"])
+def test_failed_coverage_does_not_publish_band(status, predict_with_halfwidths):
+    model = SimpleNamespace(
+        predict=Mock(return_value=np.array([3.])),
+        conformal_={"coverage_guarantee": "empirical_temporal_backtest",
+                    "coverage_status": status, "q_global": 10.},
+    )
+    predictions, widths = predict_with_halfwidths(
+        model, pd.DataFrame({"FUNDO": ["A"], "FORMATO": ["G"]}))
+    np.testing.assert_array_equal(predictions, [3.])
+    assert widths is None
+
+
+def test_legacy_coverage_without_full_cascade_is_not_accredited(predict_with_halfwidths):
+    model = SimpleNamespace(predict=lambda X: np.ones(len(X)), conformal_={
+        "coverage_guarantee": "empirical_temporal_backtest", "q_global": 2.,
+    })
+    _, widths = predict_with_halfwidths(model, pd.DataFrame({"FUNDO": ["A"]}))
+    assert widths is None

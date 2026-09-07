@@ -77,6 +77,27 @@ def leaves_bounds(model_type: str, max_depth: int, leaves_cap: int) -> tuple[int
     return lo, max(lo, min(ceiling, leaves_cap))
 
 
+LEAF_FRACTION = "search__leaf_fraction"
+
+
+def materialize_params(params: dict, model_type: str, n_rows: int | None = None) -> dict:
+    """Convierte coordenadas de búsqueda a parámetros sklearn serializables."""
+    out = dict(params)
+    if LEAF_FRACTION in out:
+        fraction = out.pop(LEAF_FRACTION)
+        _, cap, _ = caps_for_n(n_rows)
+        lo, hi = leaves_bounds(model_type, int(out["regressor__regressor__max_depth"]), cap)
+        key = "num_leaves" if model_type == "lgb" else "max_leaves"
+        out[f"regressor__regressor__{key}"] = lo + int(round(fraction * (hi - lo)))
+    return out
+
+
+def _suggest_leaves(trial, lo: int, hi: int) -> int:
+    # Distribución estable: TPE puede aprender conjuntamente profundidad/ancho.
+    fraction = trial.suggest_float(LEAF_FRACTION, 0.0, 1.0)
+    return lo + int(round(fraction * (hi - lo)))
+
+
 def suggest_preprocessor_params(trial: optuna.Trial) -> dict[str, object]:
     """Hiperparametros del preprocesador que tambien tuneamos.
 
@@ -182,9 +203,7 @@ def suggest_xgb_params(trial: optuna.Trial, n_rows: int | None = None) -> dict[s
             trial, "regressor__regressor__reg_lambda", 25.0
         ),
         "regressor__regressor__grow_policy": grow_policy,
-        "regressor__regressor__max_leaves": trial.suggest_int(
-            "regressor__regressor__max_leaves", leaves_lo, max_leaves_max
-        ),
+        "regressor__regressor__max_leaves": _suggest_leaves(trial, leaves_lo, max_leaves_max),
     }
     return params
 
@@ -219,9 +238,7 @@ def suggest_lgb_params(trial: optuna.Trial, n_rows: int | None = None) -> dict[s
     leaves_lo, num_leaves_max = leaves_bounds("lgb", max_depth, leaves_cap)
     return {
         "regressor__regressor__max_depth": max_depth,
-        "regressor__regressor__num_leaves": trial.suggest_int(
-            "regressor__regressor__num_leaves", leaves_lo, num_leaves_max
-        ),
+        "regressor__regressor__num_leaves": _suggest_leaves(trial, leaves_lo, num_leaves_max),
         "regressor__regressor__learning_rate": trial.suggest_float(
             "regressor__regressor__learning_rate",
             1e-2,
@@ -254,31 +271,6 @@ def suggest_lgb_params(trial: optuna.Trial, n_rows: int | None = None) -> dict[s
         ),
         "regressor__regressor__path_smooth": trial.suggest_float(
             "regressor__regressor__path_smooth", 0.0, 2.0
-        ),
-    }
-
-
-def suggest_mixed_params(
-    trial: optuna.Trial,
-    n_rows: int | None = None,
-) -> dict[str, object]:
-    """Espacio conservador del híbrido Ridge + boosting residual."""
-    min_leaf_high = max(20, min(100, (n_rows or 1000) // 10))
-    return {
-        "regressor__regressor__linear_alpha": trial.suggest_float(
-            "regressor__regressor__linear_alpha", 0.1, 100.0, log=True
-        ),
-        "regressor__regressor__learning_rate": trial.suggest_float(
-            "regressor__regressor__learning_rate", 0.01, 0.15, log=True
-        ),
-        "regressor__regressor__max_leaf_nodes": trial.suggest_int(
-            "regressor__regressor__max_leaf_nodes", 7, 31
-        ),
-        "regressor__regressor__min_samples_leaf": trial.suggest_int(
-            "regressor__regressor__min_samples_leaf", 10, min_leaf_high
-        ),
-        "regressor__regressor__l2_regularization": trial.suggest_float(
-            "regressor__regressor__l2_regularization", 0.01, 20.0, log=True
         ),
     }
 

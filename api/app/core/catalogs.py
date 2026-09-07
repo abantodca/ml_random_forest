@@ -24,6 +24,7 @@ class Formato(StrEnum):
     """Presentación del producto. Catálogo cerrado."""
 
     CLAMSHELL_44 = "CLAMSHELL 4.4 OZ"
+    CLAMSHELL_6 = "CLAMSHELL 6 OZ"
     CLAMSHELL_11 = "CLAMSHELL 11 OZ"
     CLAMSHELL_18 = "CLAMSHELL 18 OZ"
     GRANEL = "GRANEL"

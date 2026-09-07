@@ -34,11 +34,11 @@ export function useVarietyNames(): string[] {
   return useMemo(() => data.map((variety) => variety.name), [data]);
 }
 
-/** Nombres de las variedades cuyo modelo esta efectivamente cargado. */
+/** Nombres de las variedades con versión aprobada (la API puede cargarla bajo demanda). */
 export function useLoadedVarietyNames(): string[] {
   const { data } = useVarieties();
   return useMemo(
-    () => data.filter((variety) => variety.modelLoaded).map((variety) => variety.name),
+    () => data.filter((variety) => variety.modelApproved).map((variety) => variety.name),
     [data],
   );
 }

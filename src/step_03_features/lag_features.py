@@ -1125,3 +1125,39 @@ class LagFeatureTransformer(BaseEstimator, TransformerMixin):
         base: list[str] = list(input_features) if input_features is not None else []
         base = [c for c in base if c != TARGET]
         return base + lag_output_columns(self._flags())
+
+
+class ClosedYearLagTransformer(LagFeatureTransformer):
+    """Nuevos fits: cada año usa únicamente historial de años ya cerrados.
+
+    Se mantiene LagFeatureTransformer para cargar artefactos anteriores sin
+    cambiar sus predicciones. Los años son calendario, no campañas inferidas.
+    """
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        if not hasattr(self, "history_"):
+            raise RuntimeError("ClosedYearLagTransformer requiere fit")
+        self._validate_input(X)
+        years = pd.to_datetime(X[DATE_COLUMN], errors="raise").dt.year
+        if years.isna().any():
+            raise ValueError("Historial anual requiere fechas válidas")
+        history_years = pd.to_datetime(self.history_[DATE_COLUMN]).dt.year
+        chunks = []
+        for year in sorted(years.unique()):
+            positions = np.flatnonzero(years.to_numpy() == year)
+            past = self.history_.loc[history_years < year]
+            first_seen = pd.to_datetime(past[DATE_COLUMN]).groupby(past["FUNDO"]).min().to_dict()
+            chunk = _frozen_history_features(
+                X.iloc[positions], past, self._flags(), first_seen,
+            )
+            chunk.index = positions
+            chunks.append(chunk)
+        if not chunks:
+            return _frozen_history_features(X, self.history_.iloc[:0], self._flags(), {})
+        out = pd.concat(chunks).sort_index()
+        out.index = X.index
+        return out
+
+    def fit_transform(self, X: pd.DataFrame, y=None, **fit_params) -> pd.DataFrame:
+        self.fit(X, y)
+        return self.transform(X)

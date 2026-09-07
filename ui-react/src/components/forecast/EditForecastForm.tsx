@@ -14,7 +14,7 @@ import { today } from '@/core/format';
 import { useUpdateForecast } from '@/hooks/useForecasts';
 import { useCatalogs } from '@/hooks/useVarieties';
 import type { ForecastRecord } from '@/schemas/models';
-import { buildForecastPayload } from '@/services/payloadBuilder';
+import { buildForecastPatch } from '@/services/payloadBuilder';
 
 interface FormState {
   fecha: string;
@@ -54,7 +54,7 @@ export function EditForecastForm({ item, onDone }: { item: ForecastRecord; onDon
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
-    const payload = buildForecastPayload({
+    const payload = buildForecastPatch({
       fecha: form.fecha,
       kgHa: form.kgHa ?? 0,
       dpc: form.dpc ?? 0,

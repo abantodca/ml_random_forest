@@ -17,7 +17,7 @@ export function DashboardPage() {
   const [formato, setFormato] = useState('Todos');
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
-  const {filtered,reading,daily,risk,eligible,matched,excluded,coverage,realMean,context} = useMemo(() => buildExecutiveVM(live.points,live.reports,{variety,fundo,formato,from,to}), [live.points,live.reports,variety,fundo,formato,from,to]);
+  const {filtered,reading,daily,risk,eligible,matched,excluded,ambiguous,coverage,realMean,context} = useMemo(() => buildExecutiveVM(live.points,live.reports,{variety,fundo,formato,from,to}), [live.points,live.reports,variety,fundo,formato,from,to]);
   const figure = useMemo(() => buildPredVsRealLine(daily.map(p=>p.date),daily.map(p=>p.pred),daily.map(p=>p.real)),[daily]);
   return <>
     <PageHeader title="Resumen ejecutivo" subtitle="Evidencia del pronóstico, cobertura y excepciones que requieren revisión." actions={<Link className="btn" to="/modelos">Validación del modelo</Link>} />
@@ -40,7 +40,7 @@ export function DashboardPage() {
       <Metric label="Productividad real media" value={fmt(realMean)} unit="kg/jornal-hora" foot={`Misma población de ${filtered.length} pares; sin ponderación por exposición.`} />
       <Metric label="Error absoluto" value={filtered.length ? fmt(reading.mae) : '—'} unit="kg/jornal-hora" foot="MAE del periodo y filtros seleccionados." />
       <Metric label="Sesgo" value={filtered.length ? fmtSigned(reading.bias) : '—'} unit="kg/jornal-hora" foot="Proyectado menos real; positivo = sobreestimación." />
-      <Metric label="Cobertura de reales · catálogo" value={fmtPct(coverage)} foot={`${matched}/${eligible} claves elegibles en consultas cargadas, antes de filtros; ${excluded} emisiones/revisiones excluidas por corte.`} />
+      <Metric label="Cobertura de reales · catálogo" value={fmtPct(coverage)} foot={`${matched}/${eligible} claves elegibles en consultas cargadas, antes de filtros; ${excluded} emisiones/revisiones excluidas por corte; ${ambiguous} claves ambiguas excluidas.`} />
     </CardGrid></div>
     <SectionTitle>Tendencia de la población seleccionada</SectionTitle>
     <Plot figure={figure} ariaLabel="Productividad diaria media proyectada y real" context={context} />

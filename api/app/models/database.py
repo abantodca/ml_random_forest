@@ -125,6 +125,11 @@ async def init_db(database_url: str) -> None:
 
         async with _engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            # Migración aditiva e idempotente: los históricos conservan NULL.
+            for column in ('model_name','model_version','model_run_id','confidence','uncertainty_method','uncertainty_scope',):
+                await conn.execute(text(f"ALTER TABLE forecasts ADD COLUMN IF NOT EXISTS {column} VARCHAR(500)"))
+            for column in ("kghora_std", "kghora_lo", "kghora_hi"):
+                await conn.execute(text(f"ALTER TABLE forecasts ADD COLUMN IF NOT EXISTS {column} DOUBLE PRECISION"))
             for _col, _ddl_type in (
                 ("dpc", "DOUBLE PRECISION"),
                 ("indus_pct", "DOUBLE PRECISION"),

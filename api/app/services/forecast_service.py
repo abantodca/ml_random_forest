@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from functools import partial
 from typing import Any, TypeVar
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,6 +32,7 @@ from app.schemas import (
     PredictionBatchResponse,
     PredictionResponse,
 )
+from app.schemas.forecast import PredictionMetadata
 from app.services.drift_service import DriftService
 from app.services.feature_pipeline import FeaturePipeline
 from app.services.mlflow_service import MLflowService
@@ -86,10 +86,13 @@ class ForecastService:
            respuesta sin persistirlo.
         4. Persiste el pronóstico (incluye KGJN_PRED si hay HORAS_EFECTIVAS).
         """
-        preds, stds, drift_reports, _ = await self._predict(variety, [forecast_data])
+        preds, stds, drift_reports, _, lineage = await self._predict(variety, [forecast_data])
         kghora_pred = preds[0]
 
-        forecast = await crud.forecast.create_forecast(db, variety, forecast_data, kghora_pred)
+        forecast = await crud.forecast.create_forecast(
+            db, variety, forecast_data, kghora_pred,
+            metadata=self._prediction_metadata(kghora_pred, stds[0] if stds else None, lineage),
+        )
 
         logger.info(
             "Forecast created: id=%d variety=%s kghora=%.4f",
@@ -108,12 +111,14 @@ class ForecastService:
         forecasts_data: list[ForecastCreate],
     ) -> ForecastListResponse:
         """Predice batch + persiste + adjunta drift por fila + drift agregado."""
-        kghora_preds, stds, drift_reports, batch_drift_dict = await self._predict(
+        kghora_preds, stds, drift_reports, batch_drift_dict, lineage = await self._predict(
             variety,
             forecasts_data,
         )
         forecasts = await crud.forecast.create_forecasts_batch(
-            db, variety, forecasts_data, kghora_preds
+            db, variety, forecasts_data, kghora_preds,
+            metadata=[self._prediction_metadata(p, stds[i] if stds else None, lineage)
+                      for i, p in enumerate(kghora_preds)],
         )
 
         items: list[ForecastResponse] = []
@@ -155,7 +160,7 @@ class ForecastService:
           - Re-predecir sobre inputs reales en la descomposición de error
             (`error_modelo = predict(real) − real`).
         """
-        preds, stds, drift_reports, _ = await self._predict(variety, [forecast_data])
+        preds, stds, drift_reports, _, lineage = await self._predict(variety, [forecast_data])
         kghora = preds[0]
         kgjn = crud.forecast.calc_kgjn(kghora, forecast_data.horas_efectivas)
 
@@ -169,6 +174,9 @@ class ForecastService:
 
         response = PredictionResponse(
             variety=variety,
+            model_name=lineage.get("model_name"),
+            model_version=lineage.get("model_version"),
+            model_run_id=lineage.get("model_run_id"),
             kghora_pred=kghora,
             kgjn_pred=kgjn,
             drift=drift,
@@ -181,7 +189,7 @@ class ForecastService:
         forecasts_data: list[ForecastCreate],
     ) -> PredictionBatchResponse:
         """Predice un lote en memoria con una sola llamada al modelo."""
-        preds, stds, drift_reports, batch_drift_dict = await self._predict(
+        preds, stds, drift_reports, batch_drift_dict, lineage = await self._predict(
             variety,
             forecasts_data,
         )
@@ -190,6 +198,9 @@ class ForecastService:
         for idx, (forecast_data, kghora) in enumerate(zip(forecasts_data, preds, strict=True)):
             response = PredictionResponse(
                 variety=variety,
+                model_name=lineage.get("model_name"),
+                model_version=lineage.get("model_version"),
+                model_run_id=lineage.get("model_run_id"),
                 kghora_pred=kghora,
                 kgjn_pred=crud.forecast.calc_kgjn(
                     kghora,
@@ -232,8 +243,10 @@ class ForecastService:
         """
         existing = await crud.forecast.get_forecast_by_id(db, forecast_id)
         changes = forecast_update.model_dump(exclude_unset=True)
-        model_changed = bool(self._MODEL_INPUT_FIELDS.intersection(changes))
+        model_changed = any(getattr(existing, field) != changes[field]
+                            for field in self._MODEL_INPUT_FIELDS.intersection(changes))
 
+        lineage = None
         pred: float | None = None
         std: float | None = None
         drift_dict: dict[str, Any] | None = None
@@ -241,7 +254,7 @@ class ForecastService:
             merged = {field: getattr(existing, field) for field in ForecastCreate.model_fields}
             merged.update(changes)
             forecast_data = ForecastCreate.model_validate(merged)
-            preds, stds, drift_reports, _ = await self._predict(
+            preds, stds, drift_reports, _, lineage = await self._predict(
                 existing.variety,
                 [forecast_data],
             )
@@ -254,6 +267,7 @@ class ForecastService:
             forecast_id,
             forecast_update,
             kghora_pred=pred,
+            metadata=self._prediction_metadata(pred, std, lineage) if pred is not None else None,
         )
         response = ForecastResponse.model_validate(updated)
         if model_changed:
@@ -270,6 +284,7 @@ class ForecastService:
         list[float] | None,
         list[dict[str, Any] | None],
         dict[str, Any] | None,
+        dict[str, str],
     ]:
         """Construye el DataFrame raw (9 columnas), predice y calcula drift.
 
@@ -290,21 +305,18 @@ class ForecastService:
         deja el resto del flujo intacto.
         """
         features_df = self._features.build_features(forecasts_data)
-        preds, stds = await self._mlflow.predict_with_std(variety, features_df)
+        preds, stds, snapshot = await self._mlflow.predict_with_context(variety, features_df)
         self._validate_predictions(variety, preds, stds, len(forecasts_data))
-
-        loop = asyncio.get_running_loop()
-        row_drifts = await loop.run_in_executor(None, self._drift.compute, variety, features_df)
-        batch_drift = await loop.run_in_executor(
-            None,
-            partial(
-                self._drift.compute_batch,
-                variety,
-                features_df,
-                per_row_reports=row_drifts,
-            ),
+        row_drifts, batch_drift = await asyncio.get_running_loop().run_in_executor(
+            None, self._drift.compute_snapshot, variety, features_df, snapshot,
         )
-        return preds, stds, row_drifts, batch_drift
+        return preds, stds, row_drifts, batch_drift, snapshot.metadata()
+
+    @classmethod
+    def _prediction_metadata(cls, pred, width, lineage) -> dict:
+        response = PredictionResponse(variety="", kghora_pred=pred, **(lineage or {}))
+        cls._attach_uncertainty(response, pred, width)
+        return response.model_dump(include=set(PredictionMetadata.model_fields))
 
     @staticmethod
     def _validate_predictions(

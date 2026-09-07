@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import ForecastNotFoundError
 from app.models import Forecast
+from app.models.forecast import ForecastRevision
 from app.schemas import ForecastCreate, ForecastUpdate
 
 logger = logging.getLogger(__name__)
@@ -85,7 +86,7 @@ async def get_forecasts(
     count_query = select(func.count()).select_from(query.subquery())
     total = (await db.execute(count_query)).scalar_one()
 
-    query = query.order_by(Forecast.created_at.desc()).offset(offset).limit(limit)
+    query = query.order_by(Forecast.created_at.desc(), Forecast.id.desc()).offset(offset).limit(limit)
     result = await db.execute(query)
     return list(result.scalars().all()), total
 
@@ -95,12 +96,14 @@ async def create_forecast(
     variety: str,
     forecast_data: ForecastCreate,
     kghora_pred: float,
+    metadata: dict | None = None,
 ) -> Forecast:
     db_forecast = Forecast(
         variety=variety.upper(),
         kghora_pred=kghora_pred,
         kgjn_pred=calc_kgjn(kghora_pred, forecast_data.horas_efectivas),
         **_to_orm_kwargs(forecast_data),
+        **(metadata or {}),
     )
     db.add(db_forecast)
     await db.commit()
@@ -113,6 +116,7 @@ async def create_forecasts_batch(
     variety: str,
     forecasts_data: list[ForecastCreate],
     kghora_preds: list[float],
+    metadata: list[dict] | None = None,
 ) -> list[Forecast]:
     db_forecasts = [
         Forecast(
@@ -120,8 +124,9 @@ async def create_forecasts_batch(
             kghora_pred=kghora_pred,
             kgjn_pred=calc_kgjn(kghora_pred, forecast_data.horas_efectivas),
             **_to_orm_kwargs(forecast_data),
+            **(metadata[idx] if metadata is not None else {}),
         )
-        for forecast_data, kghora_pred in zip(forecasts_data, kghora_preds, strict=True)
+        for idx, (forecast_data, kghora_pred) in enumerate(zip(forecasts_data, kghora_preds, strict=True))
     ]
 
     db.add_all(db_forecasts)
@@ -140,13 +145,21 @@ async def update_forecast(
     forecast_update: ForecastUpdate,
     *,
     kghora_pred: float | None = None,
+    metadata: dict | None = None,
 ) -> Forecast:
     forecast = await get_forecast_by_id(db, forecast_id)
 
+    previous = {column.name: getattr(forecast, column.name) for column in Forecast.__table__.columns}
+    previous = {key: value.isoformat() if isinstance(value, (date, datetime)) else value
+                for key, value in previous.items()}
+    db.add(ForecastRevision(forecast_id=forecast.id, snapshot=previous))
     update_data = forecast_update.model_dump(exclude_unset=True)
     for key, value in update_data.items():
         setattr(forecast, key, value)
 
+    if metadata is not None:
+        for key, value in metadata.items():
+            setattr(forecast, key, value)
     if kghora_pred is not None:
         forecast.kghora_pred = kghora_pred
     if forecast.kghora_pred is not None:

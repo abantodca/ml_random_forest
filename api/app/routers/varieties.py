@@ -25,6 +25,7 @@ from app.core import (
 )
 from app.dependencies import MLflow, ValidatedVariety
 from app.schemas import CatalogsResponse, VarietyInfo, VarietyList
+from app.schemas.variety import GroupDiagnosticsResponse
 
 router = APIRouter(prefix="/varieties", tags=["varieties"])
 
@@ -103,6 +104,10 @@ def get_variety_info(
     return VarietyInfo(
         name=variety,
         model_loaded=mlflow.is_loaded(variety),
+        model_approved=bool(info),
+        model_name=info.get("model_name"),
+        model_run_id=info.get("model_run_id"),
+        loaded_version=info.get("loaded_version"),
         metrics=info.get("metrics", {}),
         version=info.get("version"),
         best_params=best_params,
@@ -145,3 +150,9 @@ def get_variety_dashboard(
             detail=f"Reporte de '{variety}' no disponible en MLflow.",
         ) from exc
     return HTMLResponse(content=html, status_code=200)
+
+
+@router.get("/{variety}/diagnostics", response_model=GroupDiagnosticsResponse)
+def get_group_diagnostics(variety: ValidatedVariety, mlflow: MLflow):
+    """Diagnóstico OOF de la versión aprobada, separado de seguimiento operativo."""
+    return GroupDiagnosticsResponse.model_validate(mlflow.get_group_diagnostics(variety))

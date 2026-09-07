@@ -138,6 +138,7 @@ export interface AccuracyReport {
   excluded: number;
   matched: number;
   history: number;
+  ambiguous: number;
 }
 
 /** Conservative cut: issued and last updated before target calendar day.
@@ -165,7 +166,15 @@ export async function buildAccuracy(
     offset += page.items.length;
   }
   const history = await listHistory(variety, 5000, signal);
-  const realMap = new Map(history.map(obs => [matchKey(obs.fundo, obs.formato, obs.fecha), obs]));
+  const realMap = new Map<string, HistoricalObservation>();
+  const ambiguous = new Set<string>();
+  for (const obs of history) {
+    const key = matchKey(obs.fundo, obs.formato, obs.fecha);
+    if (realMap.has(key)) ambiguous.add(key);
+    realMap.set(key, obs);
+  }
+  // No seleccionar una observación por orden ni inventar promedios de razones.
+  ambiguous.forEach(key => realMap.delete(key));
   const latest = new Map<string, ForecastRecord>();
   const eligible = forecasts.filter(isProspective);
   for (const forecast of eligible) {
@@ -183,7 +192,7 @@ export async function buildAccuracy(
     variety, fundo: forecast.fundo, formato: forecast.formato, fecha: isoDate(forecast.fecha),
     predOriginal: forecast.kghoraPred, real: observation.kgJrH, predOnReal: predOnReal[index],
   })).sort((a,b) => a.fecha.localeCompare(b.fecha));
-  return {points, forecasts: forecasts.length, eligible: latest.size, excluded: forecasts.length - eligible.length, matched: matched.length, history: history.length};
+  return {points, forecasts: forecasts.length, eligible: latest.size, excluded: forecasts.length - eligible.length, matched: matched.length, history: history.length, ambiguous: [...latest.keys()].filter(key => ambiguous.has(key)).length};
 }
 
 const matchKey = (fundo: string, formato: string, fecha: string): string =>

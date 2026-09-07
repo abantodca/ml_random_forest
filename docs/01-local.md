@@ -36,6 +36,83 @@ Un candidato requiere tuning no-smoke, `PRODUCT_MODE=nowcasting` y gates verdes;
 `pending`. `REGISTRY_STAGE=Production` solicita promoción explícita y sigue sujeto a los gates.
 No es necesario promover nada para completar esta guía.
 
+El tuning combina TPE multivariado con `MedianPruner`. Solo permite podar después de
+evaluar al menos dos folds internos y cuando quedan folds pendientes; un ensayo que ya
+evaluó todos sus folds se conserva completo. Los períodos temporales pueden producir
+menos folds de los solicitados, por lo que esta regla usa las particiones reales.
+El perfil smoke tiene cinco ensayos por fold externo y dos folds internos: verifica el
+flujo, pero no ejercita la poda ni demuestra una mejora de precisión. La poda se cubre
+con las pruebas de `tests/test_tuning_contract.py`, incluidas en `task check`.
+Los cambios de tuning solo afectan a nuevos entrenamientos; los modelos registrados
+conservan sus predicciones y métricas hasta entrenar y aprobar una nueva versión.
+
+Los nuevos fits de LGB/XGB reservan el último año del train para elegir las iteraciones,
+ajustan el preprocesador y el cap del target solo con el subtrain, y después reajustan
+el pipeline con todo el train permitido y el número de árboles seleccionado, sin escalarlo.
+Esto se aplica tanto a la evaluación externa como al ensemble final. Los wrappers antiguos
+se conservan para cargar modelos existentes; `EARLY_STOPPING_REFIT_FULL` controla únicamente
+su ruta legacy, no el nuevo fit de `TemporalTrainingPipeline`.
+
+El inner temporal evalúa años completos y entrena con años anteriores. Si no hay dos
+años, usa particiones por fechas como fallback descriptivo, reservando al menos el
+50 % de fechas para el primer train (`TEMPORAL_CV_MIN_TRAIN_FRACTION=0.5`). Un
+outer sin evaluación anual o con algún test de menos de 30 filas no acredita promoción. El perfil `dev` usa 30 ensayos
+finales, con 10 de arranque por defecto (`OPTUNA_STARTUP_TRIALS`); smoke conserva 5/3.
+TPE usa grupos para las ramas condicionales y una coordenada de ancho normalizada; los
+parámetros guardados del modelo siguen usando `num_leaves`/`max_leaves` convencionales.
+El warm-start convierte los parámetros históricos a esa coordenada y aplica los límites
+reales del train final, incluidas las ramas de preprocesamiento.
+
+Cada run guarda `tuning/outer-1.json`, los demás folds y `tuning/final.json`: estados,
+parámetros, tiempos, scores e información de early stopping. El presupuesto cuenta intentos;
+los JSON distinguen COMPLETE, PRUNED y FAIL. La reanudación secuencial deriva el RNG de la
+semilla y del número de ensayo para continuar la secuencia sin repetir el arranque; una
+búsqueda distribuida no garantiza el mismo orden de observación del historial.
+Estos cambios de protocolo requieren un entrenamiento nuevo para comparar calidad y no
+convierten el smoke en evidencia suficiente para promover un modelo.
+
+La operación confirmada usa campañas cerradas y reentrenamiento anual: el historial
+queda congelado hasta el siguiente entrenamiento. No se incorporan etiquetas de la
+campaña abierta a los lags de fit ni al backtest. Cada fila de los nuevos fits usa
+`ClosedYearLagTransformer` con etiquetas de años estrictamente anteriores; si no
+hay historia, conserva los valores de ausencia. Los períodos del splitter y del reporte se identifican
+como años calendario; no se infieren límites agronómicos de campaña.
+
+Los nuevos modelos guardan las predicciones sobre las features exactas de su fit,
+identificadas por contenido e índice de fila. `predict_training` las usa exclusivamente
+para métricas históricas y gap; cada miembro del ensemble distingue sus filas vistas de
+las no vistas. Copias, reordenamientos que conservan los índices y serialización mantienen
+esa evaluación. `predict` y los artefactos anteriores conservan su comportamiento. Este
+MAE sigue siendo de entrenamiento, no OOF. Las métricas históricas nuevas no son
+intercambiables con las anteriores que reconstruían lags desde el historial. El Excel
+usa la misma evaluación histórica y recarga categorías raw sin reagruparlas antes
+del preprocesador, para conservar la identidad de las filas y la coherencia de métricas.
+
+`dev`, `prod` y `prod_xl` reevalúan los dos mejores candidatos completos con el ensemble
+dentro del inner CV (`ENSEMBLE_RERANK_TOP_K=2`). El outer-test nunca elige entre candidatos.
+La misma selección se aplica a la ronda final, también al reanudar. Los resultados,
+fallos y tiempos quedan en `tuning/outer-N-selection.json` y `tuning/final-selection.json`.
+Esto añade fits; `ENSEMBLE_RERANK_TOP_K=1` conserva la selección individual. Smoke usa un
+candidato, y las pruebas ejecutan la ruta de dos candidatos con ambos backends reales.
+
+`diagnostics/groups_oof.json` registra MAE, RMSE, sesgo y soporte por año/fundo/formato en
+KG/JR_H. Marca grupos con menos de 30 filas y cambios de signo del sesgo con soporte
+suficiente. Es diagnóstico descriptivo, no una prueba de significancia ni una calibración
+aprendida del test. Cada fit también registra duración y proximidad al límite de árboles;
+el techo de 1.200 permanece igual y FUNDO×FORMATO sigue activo.
+
+Los nuevos entrenamientos de XGBoost aplican por defecto un balance moderado por
+FUNDO: multiplican los pesos existentes por `clip(sqrt(N / (G * n_fundo)), 0.5, 2)`
+y normalizan a media uno. Las frecuencias se calculan solo con el train de cada
+fold, también en el subtrain de early stopping; LightGBM conserva sus pesos.
+La política queda guardada en el pipeline. Los modelos ya registrados mantienen
+sus predicciones. `use_sample_weights=False` sigue desactivando todos los pesos.
+La receta se aplica a las variedades entrenadas con XGBoost; su mejora se ha
+medido únicamente en POP y debe evaluarse por variedad antes de promover.
+Véase [balance por fundo](balance-fundo-2026-09-07.md): mejoró global y LN en POP,
+pero empeoró C6 y ligeramente el global de 2026. La adopción de esta receta no
+elimina los gates de calidad ni equivale a promover modelos.
+
 La misma receta de imagen se usa después en AWS. Solo promover el mismo digest garantiza el
 mismo binario; dos builds separados no lo garantizan. Un smoke local no valida IAM, red o cuotas AWS.
 
@@ -1331,3 +1408,128 @@ Copia el nombre impreso a `S3_DATA_BUCKET` en `.env` y establece
 `S3_DATA_KEY=BD_HISTORICO_ACUMULADO.xlsx`. Ejecuta `task train VARIETIES=POP TUNING=smoke`.
 Después elimina ambas claves para volver al Excel montado. Esta prueba valida la entrada S3;
 no sustituye el smoke de Batch ni su evidencia de versión de objeto y digest de imagen.
+
+## Diagnóstico activo de condiciones similares
+
+El EDA incluye por defecto `local_variation` en el JSON y una tabla de variación
+entre condiciones similares en el HTML. Usa las X numéricas disponibles, fundo,
+formato y año calendario; no usa Y para elegir vecinos. Requiere tres vecinos como
+mínimo, toma los cinco más próximos incluyendo todos los empates del borde y excluye
+la propia fila. Reordenar observaciones idénticas no cambia el diagnóstico. Cada variable debe diferir
+como máximo en 25 % del IQR anual (rango anual si IQR=0), y la fecha en 30 días.
+Son tolerancias descriptivas, no umbrales agronómicos validados. No se agrupan
+campañas distintas ni se imputan filas incompletas para inventar cercanía.
+
+Muestra soporte, IQR de Y entre vecinos y diferencia absoluta frente a su mediana,
+en KG/JR_H. Falta de vecinos no significa ausencia de variación. No identifica el
+efecto causal de personas ni modifica etiquetas, pesos o predicciones. No consumir
+este diagnóstico del histórico completo como calibración de un backtest.
+
+Se retiraron los experimentos SAMPLE_WEIGHT_STRENGTH, OPTUNA_OBJECTIVE_GROUP_BLEND,
+OPTUNA_OBJECTIVE_GROUP_MIN_ROWS y CONFORMAL_BY_FORMAT, incluidos sus tests exclusivos.
+El smoke anterior no justificó activarlos para ambos modelos. Se mantienen el tuning
+vigente y las bandas por fundo. No dejar esas variables retiradas en el entorno.
+
+## Correcciones de la auditoría del 7 de septiembre
+
+Un backend fallido produce estado parcial/fallido y salida no cero, también en paralelo.
+Los artefactos individuales incluyen el run_id; la versión visible se obtiene del máximo
+histórico, con paginación y runs borrados. Cada resumen tiene copia en
+`artifacts/executions/<execution_id>/` y se adjunta a MLflow después de finalizar el
+registro. `variety_summary_<variedad>.json` sigue disponible como último resumen.
+
+Las métricas y el Excel de negocio comparten la máscara `0 < H-EF <= 24` y
+`KG/JR > 0`, ambos finitos. Se distinguen datos business inválidos de filas sin OOF
+por falta de historia. El veredicto del HTML describe error; no autoriza despliegue.
+
+El EDA guarda el SHA del Excel y la variedad. Solo se adjunta si coincide con el dataset
+del run; `eda_status=pending_dataset_match` indica que hace falta regenerarlo.
+Se retiraron el backend experimental mixed y `--inner-cv-n-jobs`. La clase serializable
+`ResidualHybridRegressor` permanece solo para cargar posibles artefactos históricos.
+
+Las bandas se evalúan con la misma cascada del servicio: cuantiles por fundo, fallback
+global y ajuste de combinaciones nuevas. Cada año usa residuos OOF de años anteriores.
+Se registran cobertura y soporte por año/fundo/formato. El servicio solo muestra bandas
+con `coverage_status=passed`; una banda antigua sin esta evaluación, con cobertura
+insuficiente o sin historia no se publica. La predicción central permanece disponible.
+El umbral de soporte es operativo, no demuestra por sí solo estabilidad estadística.
+Las bandas globales descriptivas del Excel no son equivalentes a esta banda de serving.
+
+### Comparar dos modelos de campañas distintas
+
+Si los hashes del dataset/contrato OOF difieren, la promoción sigue bloqueada salvo
+evidencia común independiente. El comando carga los dos pipelines congelados,
+verifica sus hashes y evalúa solamente años posteriores al último año de entrenamiento
+de ambos. Requiere al menos 30 observaciones válidas; para acreditar promoción, cada
+año evaluado debe tener ese soporte. No se puede usar la campaña con que se ajustó
+el candidato. Si aún no existe una campaña posterior cerrada, esta ruta queda pendiente.
+
+Ejecutar dentro del trainer de la guía, con los identificadores y el Excel correspondiente:
+
+```bash
+docker compose run --rm --no-deps --entrypoint python trainer \
+  -m src.orchestration.common_evaluation \
+  --candidate-run ID_CANDIDATO --incumbent-run ID_ACTUAL \
+  --variety POP --data data/training/DB-HISTORICA.xlsx \
+  --output artifacts/comparacion-comun.json
+```
+
+Revisar el JSON. Añadir `--publish` al mismo comando adjunta esa evidencia al candidato,
+sin promoverlo. La política recalcula las métricas pareadas y exige mejora conjunta de
+MAPE/R², además de los gates habituales. Este flujo compara modelos ya congelados;
+no sustituye un backtest de recetas reentrenadas ni fabrica un holdout retrospectivo.
+
+## Refactorización de composición
+
+Las fábricas de preprocesamiento, modelo temporal y ensemble están en `src.pipeline`.
+Optuna, outer CV, selección de candidatos y fit final usan esa composición común.
+No cambian los algoritmos, el orden de transformaciones, los nombres de parámetros
+ni las rutas de las clases serializadas. El detalle y un ejemplo están en
+[Composición de pipelines ML](03-arquitectura.md#composición-de-pipelines-ml).
+
+`tests/test_pipeline_composition.py` compara la composición anterior con la actual
+para ambos backends, incluidos predicción, evaluación de entrenamiento, clonación
+y serialización. Ejecutar también `task check` y `task local:smoke` según esta guía.
+Una refactorización estructural no corrige por sí sola la regresión de LN observada
+en la auditoría: conservar las métricas anteriores es el resultado esperado.
+
+Validación del 2026-09-07: 259 pruebas aprobadas, Ruff y mypy sin errores.
+El smoke `cfceee10-7a14-48d6-938a-2f008385f62d` completó ambos backends y verificó
+sus artefactos remotos. Frente al smoke anterior, los hiperparámetros, arrays OOF,
+predicciones de entrenamiento y las 9.990 predicciones de inferencia por backend
+fueron exactamente iguales (diferencia máxima 0). También se conservan las 19.980
+predicciones de los artefactos históricos anteriores a la auditoría.
+La evidencia temporal está en `/tmp/pipeline-refactor/`; los resultados del smoke,
+en `/tmp/ml-pruning-validation/artifacts-refactor/` y `reports-refactor/`.
+
+La extracción posterior de pesos y objetivo también se validó en Docker: **265 pruebas
+aprobadas**, incluidos fits reales con pesos en LGB/XGB que comprueban que no se carga
+`src.step_04_train.tuning`. La comparación con las funciones previas produjo igualdad
+exacta en 48 combinaciones de pesos y las cuatro rutas del objetivo (incluido fallback).
+Los logs de esta validación están en `/tmp/tuning-decoupling/`. No modifica las fórmulas,
+las opciones activas ni la disponibilidad temporal de los datos.
+
+## Contratos de integración y prueba aislada (2026-09-07)
+
+La API conserva la versión y el run usados en cada emisión, junto con bandas, método y
+alcance de incertidumbre. `GET /api/forecasts/{id}/revisions` devuelve las emisiones anteriores
+conservadas al editar. Cambiar solamente horas o ID externo conserva el modelo de la emisión;
+cambiar una feature recalcula con el modelo aprobado y registra el estado anterior.
+Vaciar un campo opcional mediante PATCH requiere `null`; omitirlo conserva su valor.
+
+Al iniciar, PostgreSQL recibe columnas nuevas mediante una migración aditiva e idempotente
+y la tabla de revisiones. No se inventan bandas o linaje para registros antiguos.
+La aprobación se comprueba al predecir: un modelo revocado deja de servirse aunque estuviera
+cargado. Predicción y drift corresponden al mismo modelo.
+
+`GET /api/varieties/{variety}/diagnostics` expone el diagnóstico OOF por grupo del run aprobado.
+Modelos antiguos sin ese artefacto devuelven `available: false`. Sus MAE/RMSE no equivalen al
+MAPE de Seguimiento. Seguimiento excluye y cuenta claves `FUNDO × FORMATO × FECHA` con
+varias observaciones reales; no selecciona una por orden ni promedia objetivos distintos.
+
+Para probar una versión sin aprobarla para uso normal, configure una API y base aisladas con
+`EXPERIMENT_PREFIX=integration-local-` y registre únicamente bajo ese prefijo. El smoke de
+entrenamiento habitual sigue sin registrar modelos. Un artefacto real enviado a S3 contiene
+información de entrenamiento y requiere el destino y autorización correspondientes.
+La prueba de esta sesión utiliza `integration-local-POP`, no `rnd-forest-POP`.
+Véase [validación de integración local](validacion-integracion-local-2026-09-07.md).

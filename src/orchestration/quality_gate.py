@@ -188,6 +188,10 @@ def _improves_deployed_champion(champion: ModelResult, variety: str, logger) -> 
         return False
 
     if not _runs_have_comparable_provenance(candidate_run, incumbent_run):
+        from src.orchestration.common_evaluation import common_evaluation_improves
+
+        if common_evaluation_improves(client, candidate_run, incumbent_run):
+            return True
         _log_incomparable_runs(candidate_run, incumbent_run, variety, logger)
         return False
 
@@ -427,6 +431,8 @@ def _passes_temporal_quality(champion: ModelResult, variety: str, logger) -> boo
         and temporal_folds is not None
         and float(temporal_folds) >= limits.min_folds
         and temporal_nested == 1.0
+        and valid_metric(champion.metrics.get("temporal_min_test_rows"), minimum=30)
+        and valid_metric(champion.metrics.get("temporal_annual_validation"), minimum=1, maximum=1)
     )
     if not evidence_ok:
         logger.warning(

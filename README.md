@@ -143,7 +143,7 @@ python main.py --tuning prod --varieties POP,JUPITER,VENTURA
 # todas las hojas presentes en data/training/DB-HISTORICA.xlsx
 python main.py --tuning prod --varieties all
 
-# multi-variety EN PARALELO (procesos independientes; auto-ajusta inner_cv_n_jobs)
+# multi-variety EN PARALELO (procesos independientes; auto-ajusta MODEL_N_JOBS)
 python main.py --tuning prod --varieties all --parallel-varieties 4
 
 # overrides finos del presupuesto Optuna
@@ -217,20 +217,12 @@ se interpreta como diagnóstico de drift temporal, no como estimación independi
 generalización. Los umbrales temporales pueden declararse por
 variedad en `VARIETY_OVERRIDES`; si no existen, aplican los globales.
 
-Existe un tercer candidato híbrido experimental, desactivado por defecto. Para
-evaluarlo localmente sin registrar ni promover:
-
-```bash
-ENABLE_EXPERIMENTAL_MIXED_BACKEND=1 \
-REGISTER_ENABLED=0 \
-python main.py --tuning dev --varieties POP --no-register
-```
-
-Sin esa variable, `BACKEND_REGISTRY` conserva únicamente XGB y LGB.
+Los backends de entrenamiento disponibles son XGBoost y LightGBM.
+La clase híbrida histórica se conserva solo para cargar artefactos anteriores.
 
 ### Salidas
 
-Versionadas por run (`xgb_v3`, `lgb_v7`, …) para conservar historial sin
+Identificadas por versión y run_id (`xgb_v3_<run_id>`, `lgb_v7_<run_id>`, …) para conservar historial sin
 sobrescribir entre re-entrenamientos:
 
 - `artifacts/final_pipeline_<variety>_<run_name>.joblib` — pipeline (preprocesador + `OOFEnsembleRegressor`) listo para `joblib.load(...)` y `predict(...)`.
@@ -385,10 +377,12 @@ Además de las 6 numéricas raw, 2 categóricas one-hot y 13 cíclicas/temporale
 el pipeline genera dos bloques de features derivadas:
 
 **Lag features** (`step_03_features/lag_features.py`, ~31 columnas, calculadas **dentro** del
-`sklearn.Pipeline` como paso 0 vía `LagFeatureTransformer` — nunca en `data_loader.py`, para que cada
+`sklearn.Pipeline` como paso 0 vía `ClosedYearLagTransformer` en nuevos fits — nunca en `data_loader.py`, para que cada
 fold de CV compute lags solo desde su propio slice de train; ver [ADR-007](docs/adr/ADR-007-lags-dentro-del-pipeline.md)):
 
-- **Rolling por grupo × variable × ventana** (24 cols): mediana de las N obs anteriores con `shift(1)` para excluir la fila actual.
+- **Rolling por grupo × variable × ventana** (24 cols): mediana de las últimas N observaciones del historial de años anteriores.
+  El fit y la inferencia anual excluyen las etiquetas del mismo año; `LagFeatureTransformer`
+  conserva el comportamiento de los artefactos legacy.
   - Grupos: `FUNDO+FORMATO` (FF), `FUNDO` (F), `FORMATO` (FMT) — cascada de densidad.
   - Variables: `KG_JR_H` (target) y `KG/HA`.
   - Ventanas: 7d, 14d, 30d, 90d.
@@ -430,7 +424,7 @@ Los folds dependen del historial disponible y del preset; no se prometen cinco v
 ### Anti-overfitting / estabilidad
 
 - **`TransformedTargetRegressor`** (`target_transform.py`): aplica `log1p(min(y, p99.5))` en el espacio de y antes de fittear el modelo y `expm1` al predecir. CV-safe porque el cap se calcula DENTRO de cada fold sobre `y_train`. Estabiliza varianza y aplasta ~0.5% de outliers extremos sin tocar `y_test` del scoring.
-- **Sample weights** (`tuning.compute_sample_weights`): pesos inversos a la densidad del target con bins de IGUAL ANCHO (no qcut), cap=5× + `sqrt` para saturar la cola larga (max post-norm ~2.8 vs ~8 sin sqrt), normalizados a media=1. Compensa el sesgo "regresión a la media" de los árboles dando más peso a deciles raros sin amplificar outliers.
+- **Sample weights** (`sample_weights.compute_sample_weights`): pesos inversos a la densidad del target con bins de IGUAL ANCHO (no qcut), cap=5× + `sqrt` para saturar la cola larga (max post-norm ~2.8 vs ~8 sin sqrt), normalizados a media=1. Compensa el sesgo "regresión a la media" de los árboles dando más peso a deciles raros sin amplificar outliers.
 - **`OOFEnsembleRegressor`** (`oof_ensemble.py`): refit final = K=5 pipelines clonados, cada uno entrenado en `(K−1)/K` del dataset según un `KFold`; `predict()` promedia las K predicciones. Su efecto sobre varianza debe medirse; agrega costo en cada outer fold y en el refit final. `K=1` degenera al modo legacy bit-for-bit.
 
 ### Validación en unidad de negocio
@@ -521,6 +515,14 @@ están en `.env.example`, no acá.
 
 **Sample weights y estacionalidad** (`sample_weights.py`, `variety_config.py`)
 
+Los nuevos fits de **XGBoost** añaden balance por FUNDO a los pesos existentes:
+`clip(sqrt(N / (G * n_fundo)), 0.5, 2)`, seguido de normalización a media uno.
+Se calcula con el train de cada partición y se recalcula en el subtrain de early
+stopping. LightGBM conserva su política anterior. No requiere activar un flag.
+La validación en POP mejoró MAPE global y LN, con regresión en C6; otras variedades
+requieren su propia evaluación. [Resultados y decisión](docs/balance-fundo-2026-09-07.md).
+
+
 | Var | Default | Efecto |
 |---|---|---|
 | `SAMPLE_WEIGHT_INV_Y` / `SAMPLE_WEIGHT_INV_Y_CAP` | `0` / `5.0` | Peso inverso al target, con tope. |
@@ -597,7 +599,7 @@ pipeline. El prefijo `step_` existe porque un módulo Python no puede empezar co
 | MLflow run | Tags clave (`r2_mean`, `mae_test_mean`, `mae_train_mean`, `overfit_gap`, `composite_score`) → filtros directos en la UI. |
 | MLflow artifacts | `best_params_*.json` versionado por run_name (sin overwrite entre re-entrenamientos). |
 | MLflow signature | `infer_signature` con muestra de X/y; ints casteados a float64 para no romper schema enforcement con NaN en inferencia. |
-| Multi-variety | `--parallel-varieties N`: procesos independientes con cache cleanup natural; auto-ajusta `inner_cv_n_jobs = cores // N` para evitar oversubscription. |
+| Multi-variety | `--parallel-varieties N`: procesos independientes con cache cleanup natural; auto-ajusta `MODEL_N_JOBS = cores // N` para evitar oversubscription. |
 | Cache cleanup | Entre variedades: `gc.collect()`, `plt.close('all')`, `mlflow.end_run()` defensivo (`orchestration/cleanup.py`). |
 | Skip-final-tuning | Cuando se omite la ronda final, usa el `best_params` del **mejor** outer fold (argmin MAE_test), no el último. |
 | Stratified adaptativo | Cascada `FUNDO_FORMATO → FUNDO → FORMATO → KFold` con colapso de clases raras a `RARE`. |

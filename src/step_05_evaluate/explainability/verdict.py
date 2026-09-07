@@ -12,8 +12,8 @@ class Verdict:
     """Veredicto del modelo en formato presentable.
 
     icon      : emoji para badge (✅ / 🟢 / ⚠ / 🚫)
-    title     : titulo corto para el hero (e.g. "Listo para producción")
-    headline  : 1 frase de cabecera (e.g. "Modelo apto para uso operacional")
+    title     : titulo corto para el hero (e.g. "Error OOF bajo")
+    headline  : 1 frase de cabecera (resultado descriptivo de la evaluación)
     body      : 1-2 frases con la recomendacion accionable
     color_key : 'green' | 'green-2' | 'amber' | 'red' (para CSS class)
 
@@ -31,23 +31,23 @@ class Verdict:
 _VERDICTS: dict[str, Verdict] = {
     "alta_confianza": Verdict(
         icon="✅",
-        title="Listo para producción",
-        headline="Modelo apto para integrarse al flujo operacional.",
+        title="Error OOF bajo",
+        headline="Buen resultado descriptivo en la evaluación disponible.",
         body=(
             "Los errores son consistentes y la diferencia entre lo que el "
             "modelo aprendió y lo que predice en datos nuevos es mínima. "
-            "Recomendamos desplegarlo y monitorear mensualmente."
+            "La habilitación operativa requiere superar la política de calidad y promoción."
         ),
         color_key="green",
     ),
     "confianza_aceptable": Verdict(
         icon="🟢",
-        title="Apto con monitoreo",
-        headline="Modelo útil para producción con seguimiento cercano.",
+        title="Error OOF moderado",
+        headline="Resultado descriptivo que requiere evaluación operativa.",
         body=(
             "Los errores están dentro de límites aceptables. Recomendamos "
-            "usarlo como apoyo a las decisiones operativas y revisar las "
-            "métricas mensualmente para detectar deterioro."
+            "revisar el soporte temporal, el baseline y las "
+            "métricas antes de decidir su uso."
         ),
         color_key="green-2",
     ),

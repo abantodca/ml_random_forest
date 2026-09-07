@@ -33,6 +33,7 @@ import numpy as np
 import pandas as pd
 
 from src.step_05_evaluate.metrics import calculate_regression_metrics
+from src.utils.sklearn_helpers import predict_for_training_evaluation
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +47,8 @@ class BusinessValidation:
     metrics_oof : metricas OOF en KG/JR (honestas, gerencial-grade).
     metrics_insample : metricas in-sample en KG/JR (sesgadas, sanity check).
     n_oof, n_insample : tamano de muestra usado en cada caso.
-    n_dropped_business : filas descartadas por NaN en H-EF o KG/JR.
+    n_dropped_business : filas con H-EF/KG/JR no finitos o fuera del rango válido.
+    n_without_oof : filas sin predicción OOF, contadas independientemente.
     kg_jr_real_oof, kg_jr_pred_oof : arrays alineados (para graficar).
     """
 
@@ -55,6 +57,8 @@ class BusinessValidation:
     n_oof: int = 0
     n_insample: int = 0
     n_dropped_business: int = 0
+    n_without_oof: int = 0
+    invalid_business_reasons: dict[str, int] = field(default_factory=dict)
     kg_jr_real_oof: np.ndarray | None = None
     kg_jr_pred_oof: np.ndarray | None = None
     kg_jr_real_insample: np.ndarray | None = None
@@ -71,10 +75,25 @@ class BusinessValidation:
         flat["business_n_oof"] = float(self.n_oof)
         flat["business_n_insample"] = float(self.n_insample)
         flat["business_n_dropped"] = float(self.n_dropped_business)
+        flat["business_n_without_oof"] = float(self.n_without_oof)
+        for key, value in self.invalid_business_reasons.items():
+            flat[f"business_{key}"] = float(value)
         return flat
 
     def is_empty(self) -> bool:
         return not self.metrics_oof and not self.metrics_insample
+
+
+def business_validity(h_ef, kg_jr_real) -> tuple[np.ndarray, dict[str, int]]:
+    """Máscara compartida: datos business válidos, independiente del OOF."""
+    hours, target = np.asarray(h_ef, dtype=float), np.asarray(kg_jr_real, dtype=float)
+    if hours.ndim != 1 or target.shape != hours.shape:
+        raise ValueError("H-EF y KG/JR deben ser vectores alineados")
+    invalid_hours = ~np.isfinite(hours) | (hours <= 0) | (hours > 24)
+    invalid_target = ~np.isfinite(target) | (target <= 0)
+    return ~(invalid_hours | invalid_target), {
+        "invalid_hours": int(invalid_hours.sum()), "invalid_kg_jr": int(invalid_target.sum())
+    }
 
 
 def _align_and_clean(
@@ -94,7 +113,8 @@ def _align_and_clean(
         raise ValueError("Predicciones, H-EF y KG/JR deben ser vectores alineados")
 
     kg_jr_pred = y_pred_h * h_ef
-    mask = np.isfinite(kg_jr_pred) & np.isfinite(kg_jr_real)
+    valid, _ = business_validity(h_ef, kg_jr_real)
+    mask = valid & np.isfinite(y_pred_h) & np.isfinite(kg_jr_pred)
     n_dropped = int((~mask).sum())
     return kg_jr_pred[mask], kg_jr_real[mask], mask, n_dropped
 
@@ -126,7 +146,7 @@ def validate_against_business_unit(
     h_ef = business_cols[h_ef_col].to_numpy(dtype=float)
     kg_jr = business_cols[target_col_real].to_numpy(dtype=float)
 
-    kg_jr_pred_oof, kg_jr_real_oof, mask_oof, n_drop_oof = _align_and_clean(
+    kg_jr_pred_oof, kg_jr_real_oof, mask_oof, _ = _align_and_clean(
         oof["y_pred"], h_ef, kg_jr
     )
     if kg_jr_pred_oof.size > 0:
@@ -137,7 +157,7 @@ def validate_against_business_unit(
         result.oof_mask = mask_oof
 
     try:
-        y_pred_h_full = final_pipeline.predict(X_full)
+        y_pred_h_full = predict_for_training_evaluation(final_pipeline, X_full)
     except Exception:
         logger.warning(
             "business_validation: final_pipeline.predict(X_full) fallo; "
@@ -156,5 +176,8 @@ def validate_against_business_unit(
             result.kg_jr_real_insample = kg_jr_real_in
             result.kg_jr_pred_insample = kg_jr_pred_in
 
-    result.n_dropped_business = n_drop_oof
+    valid, reasons = business_validity(h_ef, kg_jr)
+    result.n_dropped_business = int((~valid).sum())
+    result.n_without_oof = int((~np.isfinite(oof["y_pred"])).sum())
+    result.invalid_business_reasons = reasons
     return result

@@ -23,6 +23,7 @@ import hashlib
 import math
 import time
 
+import mlflow
 import numpy as np
 import pandas as pd
 
@@ -41,7 +42,7 @@ from src.orchestration._run_outputs import (
     full_dataset_metrics,
     persist_pipeline_and_oof_locally,
 )
-from src.pipeline.build_pipeline import create_preprocessing_pipeline
+from src.pipeline import create_preprocessing_pipeline
 from src.step_01_load.data_loader import load_business_columns, load_data
 from src.step_04_train.tuning import perform_nested_cv
 from src.step_05_evaluate.champion import ModelResult
@@ -122,6 +123,8 @@ def train_model(
 
     with safe_start_run(run_name=run_name) as run:
         set_initial_run_tags(variety, model_type, version, args)
+        # El contador visible no es identidad: dos invocaciones pueden compartirlo.
+        run_name = f"{model_type}_v{version}_{run.info.run_id}"
         log_run_metadata_and_params(
             variety=variety,
             model_type=model_type,
@@ -133,6 +136,8 @@ def train_model(
 
         log.info("[3/6] Nested CV con Optuna...")
         final_pipeline, best_params, nested_metrics, oof = perform_nested_cv(
+            study_callback=lambda label, report: mlflow.log_dict(report, f"tuning/{label}.json"),
+            rerank_top_k=1 if args.tuning == "smoke" else None,
             X=X,
             y=y,
             preprocessor=preprocessor,
@@ -142,10 +147,17 @@ def train_model(
             outer_folds=eff["outer_folds"],
             inner_folds=eff["inner_folds"],
             skip_final_tuning=eff["skip_final_tuning"],
-            inner_cv_n_jobs=eff.get("inner_cv_n_jobs", -1),
             logger=logger,
             variety_cfg=variety_cfg,
         )
+
+        mlflow.log_param("sample_weight_policy",
+                         "density_fundo_sqrt_v1" if model_type == "xgb" else "density_v1")
+
+        from src.step_05_evaluate.group_audit import grouped_oof_report
+
+        mlflow.log_dict(grouped_oof_report(X, oof["y_true"], oof["y_pred"]),
+                        "diagnostics/groups_oof.json")
 
         evaluation_hash = hashlib.sha256(b"temporal-ensemble-evaluation-v1")
         evaluation_hash.update(pd.util.hash_pandas_object(X, index=False).values.tobytes())
@@ -157,6 +169,9 @@ def train_model(
                       "nested_temporal_ensemble"
                       if nested_metrics.get("temporal_validation_nested") == 1.0
                       else "nested_non_temporal_ensemble"),
+                  "training_evaluation": "fit_features_member_aware",
+                  "history_policy": "closed_year_fit_and_predict",
+                  "training_last_date": str(pd.to_datetime(X["FECHA"]).max()),
                   "evaluation_ensemble_k": str(nested_metrics["evaluation_ensemble_k"])})
 
         try:
@@ -201,7 +216,6 @@ def train_model(
         log.info("[4/6] MLflow logging...")
         log_nested_cv_summary(nested_metrics)
         log_params(best_params)
-
         business_validation = run_business_validation(
             oof=oof,
             final_pipeline=final_pipeline,

@@ -113,26 +113,29 @@ def set_experiment(experiment_name: str) -> None:
 def next_run_version(experiment_name: str, model_type: str) -> int:
     """Devuelve la siguiente version (1-indexed) para el (experimento, modelo).
 
-    Cuenta los runs existentes con tag `model_type=<model_type>` en el
-    experimento dado y devuelve `n + 1`. Permite que cada entrenamiento
-    de la misma variedad+modelo aparezca con un run_name versionado
-    (e.g. `xgb_v1`, `xgb_v2`, ...) en lugar de timestamps.
-
-    Si el experimento no existe o el backend no soporta search, devuelve 1.
+    Lee el máximo tag de versión, incluidos runs borrados y todas las páginas.
+    El contador es descriptivo: los artefactos usan además el run_id único.
+    Un experimento inexistente empieza en 1; los errores del backend se propagan.
     """
-    try:
-        client = mlflow.tracking.MlflowClient()
-        exp = client.get_experiment_by_name(experiment_name)
-        if exp is None:
-            return 1
-        runs = client.search_runs(
-            [exp.experiment_id],
-            filter_string=f"tags.model_type = '{model_type}'",
-            max_results=1000,
-        )
-        return len(runs) + 1
-    except Exception:
+    from mlflow.entities import ViewType
+
+    client = mlflow.tracking.MlflowClient()
+    exp = client.get_experiment_by_name(experiment_name)
+    if exp is None:
         return 1
+    maximum, token = 0, None
+    while True:
+        runs = client.search_runs(
+            [exp.experiment_id], filter_string=f"tags.model_type = '{model_type}'",
+            run_view_type=ViewType.ALL, max_results=1000, page_token=token,
+        )
+        for run in runs:
+            value = run.data.tags.get("version", "").removeprefix("v")
+            if value.isdigit():
+                maximum = max(maximum, int(value))
+        token = getattr(runs, "token", None)
+        if not token:
+            return maximum + 1
 
 
 def log_metrics(metrics: dict[str, float]) -> None:

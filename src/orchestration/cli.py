@@ -110,16 +110,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--inner-cv-n-jobs",
-        type=int,
-        default=-1,
-        help=(
-            "n_jobs para cross_val_score interno. -1 = todos los cores. "
-            "Si --parallel-varieties > 1, se ajusta automaticamente para "
-            "evitar oversubscription."
-        ),
-    )
-    parser.add_argument(
         "--eda",
         action="store_true",
         help=(

@@ -148,6 +148,27 @@ class DriftService:
             )
             return None
 
+    def compute_snapshot(self, variety, features_df, snapshot):
+        """Predicción y drift comparten el mismo objeto, sin volver a consultar alias."""
+        try:
+            key = snapshot.model_run_id
+            with self._baseline_lock:
+                cached = self._cache.get(variety)
+                baseline = cached[1] if cached and cached[0] == key else None
+                if baseline is None:
+                    baseline = self._extractor.extract(variety, key, snapshot.target)
+                    if baseline is not None:
+                        self._cache[variety] = (key, baseline)
+            if baseline is None:
+                return [None] * len(features_df), None
+            rows = [self._row_report(baseline, row) for _, row in features_df.iterrows()]
+            batch = (self._batch_report(baseline, features_df, rows)
+                     if len(features_df) >= MIN_BATCH_FOR_DISTRIBUTION_TESTS else None)
+            return rows, batch
+        except Exception as exc:
+            logger.warning("Drift del modelo servido no disponible: %s", exc)
+            return [None] * len(features_df), None
+
     def _get_baseline(self, variety: str) -> VarietyBaseline | None:
         version_info = self._mlflow_service.get_latest_version_info(variety)
         if not version_info:

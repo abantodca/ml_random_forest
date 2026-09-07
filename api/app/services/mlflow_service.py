@@ -13,6 +13,7 @@ Ciclo de vida de un modelo:
 import asyncio
 import logging
 import threading
+from dataclasses import dataclass
 from typing import Any, TypedDict
 
 import httpx
@@ -40,6 +41,21 @@ class ModelVersionInfo(TypedDict):
     params: dict
 
 
+@dataclass(frozen=True)
+class ServingSnapshot:
+    """Identidad y objeto fijados para toda una solicitud de inferencia."""
+
+    model: Any
+    target: Any
+    model_name: str
+    model_version: str
+    model_run_id: str
+
+    def metadata(self) -> dict[str, str]:
+        return {key: getattr(self, key) for key in
+                ("model_name", "model_version", "model_run_id")}
+
+
 class MLflowService:
     """
     Servicio para interactuar con MLflow y gestionar modelos de ML.
@@ -56,7 +72,7 @@ class MLflowService:
     def __init__(
         self,
         tracking_uri: str,
-        experiment_prefix: str = "rnd-forest",
+        experiment_prefix: str = "rnd-forest-",
         preload: bool = True,
     ):
         """
@@ -138,7 +154,8 @@ class MLflowService:
             for model in registered_models:
                 if model.name.startswith(self.experiment_prefix):
                     variety = model.name[len(self.experiment_prefix) :]
-                    available.append(variety)
+                    if self.get_latest_version_info(variety) is not None:
+                        available.append(variety)
 
             return sorted(available)
         except Exception as exc:
@@ -185,7 +202,7 @@ class MLflowService:
         models_info = []
         summary = {"loaded": 0, "updated": 0, "unchanged": 0, "failed": 0}
 
-        for variety in available:
+        for variety in sorted(set(available) | set(self._model_cache)):
             try:
                 info = await loop.run_in_executor(None, self._reload_single_variety, variety)
                 models_info.append(info)
@@ -273,14 +290,7 @@ class MLflowService:
         variedades distintas; el lock solo protege el read-modify-write del
         cache.
         """
-        with self._cache_lock:
-            cached = self._info_cache.get(variety)
-        if cached is not None:
-            return cached
-
-        info = self._fetch_model_info(variety)
-        with self._cache_lock:
-            return self._info_cache.setdefault(variety, info)
+        return self._fetch_model_info(variety)
 
     def get_winner_dashboard_html(self, variety: str) -> str:
         """Devuelve el HTML del reporte gerencial `Winner_<VARIETY>.html`.
@@ -329,25 +339,44 @@ class MLflowService:
             self._dashboard_cache[variety] = (run_id, html)
         return html
 
-    def _get_or_load(self, variety: str) -> Any:
-        """Obtiene modelo del cache o lo carga si no existe.
+    def _invalidate(self, variety: str) -> None:
+        with self._cache_lock:
+            self._model_cache.pop(variety, None)
+            self._model_versions.pop(variety, None)
+            self._info_cache.pop(variety, None)
+            self._dashboard_cache.pop(variety, None)
 
-        El lookup + carga condicional + relectura van bajo el lock para que un
-        reload concurrente (otro thread) no deje ver un cache a medio
-        actualizar. La consulta de versión a MLflow dentro de
-        `_load_model_if_new_version` ocurre con el lock tomado; es aceptable
-        porque el costo dominante (descarga del modelo) ya estaba serializado
-        de facto y evita doble descarga de la misma variedad.
+    def get_snapshot(self, variety: str) -> ServingSnapshot:
+        """Resuelve aprobación por solicitud; una caída de registry bloquea el serving.
+
+        Un fallo transitorio no borra la caché, pero tampoco autoriza servirla.
+        Una revocación confirmada sí la invalida. El objeto retornado permanece
+        fijado aunque otra solicitud recargue una versión posterior.
         """
         with self._cache_lock:
-            if variety not in self._model_cache:
-                self._load_model_if_new_version(variety)
-
-            model = self._model_cache.get(variety)
-            if model is None:
+            try:
+                info = self.get_latest_version_info(variety, strict=True)
+            except Exception as exc:
+                raise ModelNotAvailableError(variety) from exc
+            if info is None:
+                self._invalidate(variety)
                 raise ModelNotAvailableError(variety)
+            self._load_version_if_needed(variety, info["version"])
+            model = self._model_cache[variety]
+            impl = getattr(model, "_model_impl", None)
+            target = getattr(impl, "sklearn_model", model)
+            return ServingSnapshot(model, target, f"{self.experiment_prefix}{variety}",
+                                   info["version"], info["run_id"])
 
-            return model
+    def _get_or_load(self, variety: str) -> Any:
+        return self.get_snapshot(variety).model
+
+    async def predict_with_context(self, variety: str, df: pd.DataFrame):
+        def predict():
+            snapshot = self.get_snapshot(variety)
+            preds, widths = predict_with_halfwidths(snapshot.target, df)
+            return list(map(float, preds)), None if widths is None else list(map(float, widths)), snapshot
+        return await asyncio.get_running_loop().run_in_executor(None, predict)
 
     def _fetch_latest_run(self, variety: str) -> tuple[Any, Any] | None:
         """Consulta la versión aprobada (`champion`) y su run.
@@ -365,7 +394,9 @@ class MLflowService:
             try:
                 approved = client.get_model_version_by_alias(model_name, alias)
                 break
-            except mlflow.exceptions.MlflowException:
+            except mlflow.exceptions.MlflowException as exc:
+                if exc.error_code != "RESOURCE_DOES_NOT_EXIST":
+                    raise
                 continue
         if approved is None:
             return None
@@ -375,7 +406,7 @@ class MLflowService:
         run = client.get_run(approved.run_id)
         return approved, run
 
-    def get_latest_version_info(self, variety: str) -> ModelVersionInfo | None:
+    def get_latest_version_info(self, variety: str, *, strict: bool = False) -> ModelVersionInfo | None:
         """Versión aprobada + run_id + params en una sola consulta a MLflow.
 
         Público porque colaboradores externos (p. ej. `DriftService`)
@@ -422,6 +453,8 @@ class MLflowService:
                 params=params,
             )
         except Exception as exc:
+            if strict:
+                raise
             logger.warning(
                 "Error consultando versión/params para '%s': %s",
                 variety,
@@ -497,8 +530,9 @@ class MLflowService:
         Raises:
             ModelNotAvailableError: Si falla la carga desde MLflow
         """
-        version_info = self.get_latest_version_info(variety)
+        version_info = self.get_latest_version_info(variety, strict=True)
         if not version_info:
+            self._invalidate(variety)
             return {
                 "variety": variety,
                 "version": "N/A",
@@ -562,7 +596,35 @@ class MLflowService:
             version = None
         return {
             "version": version,
+            "model_name": f"{self.experiment_prefix}{variety}",
+            "model_run_id": info["run_id"],
+            "loaded_version": self._model_versions.get(variety),
             "model_type": params.get("model_type"),
             "metrics": {k: v for k, v in params["metrics"].items() if v is not None},
             "best_params": params.get("best_params", {}),
         }
+
+
+    def get_group_diagnostics(self, variety: str) -> dict:
+        import json
+        import tempfile
+        from pathlib import Path
+
+        info = self.get_latest_version_info(variety, strict=True)
+        if info is None:
+            raise ModelNotAvailableError(variety)
+        client = mlflow.tracking.MlflowClient()
+        run = client.get_run(info["run_id"])
+        response = {"variety": variety, "model_version": info["version"],
+                    "model_run_id": info["run_id"],
+                    "model_type": info["params"].get("model_type", "unknown"),
+                    "weight_policy": run.data.params.get("sample_weight_policy"),
+                    "available": False, "report": None}
+        entries = client.list_artifacts(info["run_id"], "diagnostics")
+        if not any(item.path == "diagnostics/groups_oof.json" for item in entries):
+            return response
+        with tempfile.TemporaryDirectory(prefix="group-diagnostics-") as directory:
+            path = client.download_artifacts(info["run_id"], "diagnostics/groups_oof.json", directory)
+            response["report"] = json.loads(Path(path).read_text())
+        response["available"] = True
+        return response

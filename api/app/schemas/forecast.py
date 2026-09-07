@@ -241,7 +241,21 @@ class DriftReport(BaseModel):
     per_feature: list[DriftPerFeature] = Field(default_factory=list)
 
 
-class ForecastResponse(BaseModel):
+class PredictionMetadata(BaseModel):
+    """Identidad y banda originales de una emisión; None para históricos legacy."""
+
+    model_name: str | None = None
+    model_version: str | None = None
+    model_run_id: str | None = None
+    kghora_std: float | None = None
+    kghora_lo: float | None = None
+    kghora_hi: float | None = None
+    confidence: Literal["alta", "media", "baja"] | None = None
+    uncertainty_method: Literal["empirical_temporal_backtest"] | None = None
+    uncertainty_scope: str | None = None
+
+
+class ForecastResponse(PredictionMetadata):
     """Schema de respuesta con todos los datos del pronostico."""
 
     id: int
@@ -262,17 +276,11 @@ class ForecastResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     drift: DriftReport | None = None
-    kghora_std: float | None = None
-    kghora_lo: float | None = None
-    kghora_hi: float | None = None
-    confidence: Literal["alta", "media", "baja"] | None = None
-    uncertainty_method: Literal["empirical_temporal_backtest"] | None = None
-    uncertainty_scope: str | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
 
-class PredictionResponse(BaseModel):
+class PredictionResponse(PredictionMetadata):
     """Resultado de una predicción dry-run (NO se persiste en la DB).
 
     Usado por `POST /forecasts/{variety}/predict` para casos donde el cliente
@@ -284,12 +292,6 @@ class PredictionResponse(BaseModel):
     kghora_pred: float
     kgjn_pred: float | None = None
     drift: DriftReport | None = None
-    kghora_std: float | None = None
-    kghora_lo: float | None = None
-    kghora_hi: float | None = None
-    confidence: Literal["alta", "media", "baja"] | None = None
-    uncertainty_method: Literal["empirical_temporal_backtest"] | None = None
-    uncertainty_scope: str | None = None
 
 
 class BatchFeatureDrift(BaseModel):

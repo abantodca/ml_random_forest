@@ -19,6 +19,7 @@ from src.step_06_track.business_export.builders import (
     build_subgroup_summary,
 )
 from src.step_06_track.business_export.formatting import apply_formatting
+from src.utils.sklearn_helpers import predict_for_training_evaluation
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +64,13 @@ def export_business_excel(
     y_h_pred_full = np.full(len(X_raw), np.nan)
     y_h_std_full: np.ndarray | None = None
     try:
-        if hasattr(final_pipeline, "predict_with_std"):
+        if hasattr(final_pipeline, "predict_training_with_std"):
+            y_h_pred_full, y_h_std_full = final_pipeline.predict_training_with_std(X_raw)
+            if y_h_std_full is not None and not np.any(y_h_std_full > 0):
+                y_h_std_full = None
+        elif hasattr(final_pipeline, "predict_training"):
+            y_h_pred_full = predict_for_training_evaluation(final_pipeline, X_raw)
+        elif hasattr(final_pipeline, "predict_with_std"):
             y_h_pred_full, y_h_std_full = final_pipeline.predict_with_std(X_raw)
             if y_h_std_full is not None and not np.any(y_h_std_full > 0):
                 y_h_std_full = None

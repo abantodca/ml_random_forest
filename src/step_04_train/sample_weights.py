@@ -15,6 +15,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from src.config import SAMPLE_WEIGHT_BINS, SAMPLE_WEIGHT_CAP
+
 
 def _renormalize_mean1(weights: np.ndarray) -> np.ndarray:
     """Escala los pesos a media=1 para que el peso total no altere la escala
@@ -100,3 +102,93 @@ def compute_inv_target_weights(
     weights[valid] = ref / y_arr[valid]
     weights = np.asarray(np.clip(weights, 1.0 / weight_cap, weight_cap), dtype=float)
     return _renormalize_mean1(weights)
+
+
+def prepare_sample_weights(
+    y: pd.Series,
+    use_sample_weights: bool,
+    logger,
+    X: pd.DataFrame | None = None,
+    high_season_months: tuple | None = None,
+    high_season_toggle: bool | None = None,
+    emit_log: bool = True,
+    model_type: str | None = None,
+) -> np.ndarray | None:
+    """Computa sample_weights por densidad del target o devuelve None.
+
+    XGBoost añade balance por FUNDO calculado exclusivamente con X del train.
+    Sin FUNDO, sin pesos o sin backend explícito se conserva la política anterior.
+
+    Capas opcionales (config-driven, se multiplican y renormalizan a media=1):
+      - `SAMPLE_WEIGHT_INV_Y` (Fase B.4): pesos ∝ 1/y (alineacion MAE->MAPE).
+      - boost de temporada alta (autopsia OOF 2026-06-11: peor 5% de errores
+        2-3x sobre-representado en ago-oct). Requiere `X` con la columna fecha.
+
+    `high_season_toggle` (VarietyConfig.sample_weight_high_season): activa/apaga
+    el boost POR VARIEDAD; None = env global SAMPLE_WEIGHT_HIGH_SEASON.
+    `high_season_months`: meses pico POR VARIEDAD. Si es None y el boost esta
+    activo, se DERIVAN de los datos (misma logica que las dummies TEMPORADA,
+    2026-07-01) en vez de caer al POP 8,9,10 — evita boostear los meses
+    equivocados en variedades con otro calendario.
+    """
+    if not use_sample_weights:
+        return None
+    from src.config import (
+        DATE_COLUMN,
+        SAMPLE_WEIGHT_HIGH_SEASON,
+        SAMPLE_WEIGHT_HIGH_SEASON_BOOST,
+        SAMPLE_WEIGHT_HIGH_SEASON_MONTHS,
+        SAMPLE_WEIGHT_INV_Y,
+        SAMPLE_WEIGHT_INV_Y_CAP,
+    )
+
+    high_season_on = (
+        high_season_toggle if high_season_toggle is not None else SAMPLE_WEIGHT_HIGH_SEASON
+    )
+
+    sw = compute_sample_weights(
+        y,
+        n_bins=SAMPLE_WEIGHT_BINS,
+        weight_cap=SAMPLE_WEIGHT_CAP,
+    )
+    extra_tags = ""
+    if SAMPLE_WEIGHT_INV_Y:
+        sw = sw * compute_inv_target_weights(y, weight_cap=SAMPLE_WEIGHT_INV_Y_CAP)
+        sw = sw * (len(sw) / sw.sum())
+        extra_tags += f" | inv_y ON (cap={SAMPLE_WEIGHT_INV_Y_CAP})"
+    if high_season_on and X is not None and DATE_COLUMN in X.columns:
+        meses_pico = high_season_months
+        if meses_pico is None:
+            from src.step_03_features.feature_engineering import FeatureGenerator
+
+            alta_d, _ = FeatureGenerator._derive_season_months(X[DATE_COLUMN], y)
+            meses_pico = alta_d if alta_d is not None else SAMPLE_WEIGHT_HIGH_SEASON_MONTHS
+        months = pd.to_datetime(X[DATE_COLUMN], errors="coerce").dt.month
+        boost = np.where(
+            months.isin(meses_pico).to_numpy(),
+            SAMPLE_WEIGHT_HIGH_SEASON_BOOST,
+            1.0,
+        )
+        sw = sw * boost
+        sw = sw * (len(sw) / sw.sum())
+        extra_tags += (
+            f" | high_season ON (meses={list(meses_pico)} x{SAMPLE_WEIGHT_HIGH_SEASON_BOOST})"
+        )
+    # Balance conservador solo para XGBoost: frecuencias del train actual.
+    # Los artefactos antiguos sin model_type conservan su política de pesos.
+    if model_type == "xgb" and X is not None and "FUNDO" in X.columns and len(X):
+        if len(X) != len(sw):
+            raise ValueError("X e y deben tener el mismo número de filas para balancear FUNDO")
+        groups = X["FUNDO"].astype(object).fillna("__missing__")
+        counts = groups.value_counts()
+        factor = np.sqrt(len(X) / (len(counts) * groups.map(counts).to_numpy()))
+        factor = np.clip(factor, 0.5, 2.0)
+        sw = _renormalize_mean1(sw * factor)
+        extra_tags += " | fundo balance ON (sqrt inverse frequency, factor=0.5..2)"
+    if emit_log:
+        logger.info(
+            f"Sample weights ON | n_bins={SAMPLE_WEIGHT_BINS} | "
+            f"cap={SAMPLE_WEIGHT_CAP}{extra_tags} | "
+            f"min={sw.min():.3f} max={sw.max():.3f} mean={sw.mean():.3f}"
+        )
+    return sw

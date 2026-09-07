@@ -29,7 +29,7 @@ function SinglePrediction({ rows }: { rows: readonly PredRow[] }) {
     <p className="caption">{row.variedad} · {row.fundo} · {row.formato} · {row.fecha}</p>
     <p className="metric-value">{fmt(row.kghoraPred)} <span className="unit">kg/jornal-hora</span></p>
     {validBand ? <IntervalBar point={row.kghoraPred} lower={lo} upper={hi} format={v => fmt(v)} ariaLabel={`Límites entregados: ${fmt(lo)} a ${fmt(hi)} kg/jornal-hora`} /> : <p>Intervalo no disponible.</p>}
-    <FigureNote>Límites de la respuesta del servicio. Método y cobertura nominal no disponibles en este contrato; no se infieren del MAE. Versión de emisión no disponible.</FigureNote>
+    <FigureNote>Método: {row.uncertaintyMethod ?? "no disponible"}. {row.uncertaintyScope ?? "Cobertura no disponible."} Versión de emisión: {row.modelVersion ?? "no disponible"}. Run: {row.modelRunId ?? "no disponible"}.</FigureNote>
     <label className="mt-3 block text-sm">Horas del escenario por jornal
       <input className="input ml-2 w-24" type="number" min="0.5" max="24" step="0.5" value={hours} disabled={row.horasEfectivas !== null}
         onChange={e => {const v = Number(e.target.value); if (v > 0 && v <= 24) setScenarioHours(v);}} />

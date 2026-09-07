@@ -61,7 +61,11 @@ def validate_candidate(client, model_name: str, version: str, *, strict_lineage:
     if incumbent is not None and str(incumbent.version) != str(version):
         previous = client.get_run(incumbent.run_id)
         if not _runs_have_comparable_provenance(run, previous):
-            raise ValueError("Datasets/ventanas de evaluación no comparables")
+            from src.orchestration.common_evaluation import common_evaluation_improves
+
+            if not common_evaluation_improves(client, run, previous):
+                raise ValueError("Falta evaluación común independiente que acredite mejora")
+            return candidate, run, incumbent
         if previous.data.metrics.get("temporal_validation_nested") != 1.0:
             raise ValueError("Incumbent sin evaluación nested temporal")
         pair = _MetricPair.from_mapping(previous.data.metrics,

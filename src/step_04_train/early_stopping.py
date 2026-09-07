@@ -174,6 +174,8 @@ class EarlyStoppingLGBMRegressor(LGBMRegressor):
     """LGBMRegressor que corta arboles con early stopping interno."""
 
     def fit(self, X, y, sample_weight=None, **kwargs):
+        if kwargs.pop("skip_internal_early_stopping", False):
+            return super().fit(X, y, sample_weight=sample_weight, **kwargs)
         n_rows = len(np.asarray(y))
         if n_rows < EARLY_STOPPING_MIN_ROWS:
             return super().fit(X, y, sample_weight=sample_weight, **kwargs)
@@ -218,6 +220,9 @@ class EarlyStoppingXGBRegressor(XGBRegressor):
     """
 
     def fit(self, X, y, sample_weight=None, **kwargs):
+        if kwargs.pop("skip_internal_early_stopping", False):
+            self.early_stopping_rounds = None
+            return super().fit(X, y, sample_weight=sample_weight, **kwargs)
         n_rows = len(np.asarray(y))
         if n_rows < EARLY_STOPPING_MIN_ROWS:
             self.early_stopping_rounds = None

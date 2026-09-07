@@ -78,13 +78,14 @@ def build_cv_splitters(
 
     Inner sigue la intención del outer:
         - outer stratified -> inner stratified/KFold, para compatibilidad.
-        - outer temporal -> PurgedDateSplit, para que Optuna tampoco vea futuro.
+        - outer temporal -> años cerrados; fechas solo si no hay dos años.
     """
     import math
 
     from src.config import (
         CV_OUTER_STRATEGY,
         TEMPORAL_CV_GAP_PERIODS,
+        TEMPORAL_CV_MIN_TRAIN_FRACTION,
         TEMPORAL_CV_MIN_TRAIN_YEARS,
     )
 
@@ -108,6 +109,7 @@ def build_cv_splitters(
             outer_cv = PurgedDateSplit(
                 n_splits=outer_folds,
                 gap_periods=TEMPORAL_CV_GAP_PERIODS,
+                min_train_fraction=TEMPORAL_CV_MIN_TRAIN_FRACTION,
             )
             strat_strategy = "temporal_date_fallback"
     else:
@@ -123,12 +125,9 @@ def build_cv_splitters(
         )
 
     if strategy == "temporal_year":
-        from src.step_04_train.temporal_cv import PurgedDateSplit
+        from src.step_04_train.temporal_cv import AnnualInnerSplit
 
-        inner_cv = PurgedDateSplit(
-            n_splits=inner_folds,
-            gap_periods=TEMPORAL_CV_GAP_PERIODS,
-        )
+        inner_cv = AnnualInnerSplit(n_splits=inner_folds)
     else:
         inner_splitter_cls = StratifiedKFold if strat_label is not None else KFold
         inner_cv = inner_splitter_cls(

@@ -35,7 +35,7 @@ def fit_with_optional_sample_weight(
 
     El namespace `regressor__sample_weight` asume que el ultimo step del
     Pipeline se llama 'regressor' (convencion en build_pipeline.py /
-    tuning._build_pipeline). Si el estimador NO es un Pipeline (p.ej.
+    src.pipeline.create_training_pipeline). Si el estimador NO es un Pipeline (p.ej.
     OOFEnsembleRegressor), se pasa `sample_weight` directamente.
     """
     if sample_weight is not None:
@@ -56,6 +56,12 @@ def index_or_none(arr: np.ndarray | None, idx: np.ndarray) -> np.ndarray | None:
     if arr is None:
         return None
     return arr[idx]
+
+
+def predict_for_training_evaluation(estimator, X):
+    """Usar features de fit para métricas históricas; fallback legacy explícito."""
+    method = getattr(estimator, "predict_training", None)
+    return method(X) if method is not None else estimator.predict(X)
 
 
 def dump_json_artifact(

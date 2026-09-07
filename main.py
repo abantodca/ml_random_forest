@@ -140,15 +140,11 @@ def _resolve_parallelism(args, settings: dict) -> int:
     subprocesos lo heredan. Un override explicito de MODEL_N_JOBS se respeta.
     """
     parallel = max(1, int(args.parallel_varieties))
-    inner_n_jobs = args.inner_cv_n_jobs
     if parallel > 1:
         cores = os.cpu_count() or 4
         per_variety = max(1, cores // parallel)
-        if inner_n_jobs == -1:
-            inner_n_jobs = per_variety
         if "MODEL_N_JOBS" not in os.environ:
             os.environ["MODEL_N_JOBS"] = str(per_variety)
-    settings["inner_cv_n_jobs"] = inner_n_jobs
     return parallel
 
 
@@ -243,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     logger.info(f"Inicio | tuning={args.tuning} | models={models} | varieties={varieties}")
     logger.info(
         f"Paralelismo: variedades={parallel} | "
-        f"inner_cv_n_jobs={settings['inner_cv_n_jobs']} | cores={os.cpu_count()}"
+        f"MODEL_N_JOBS={os.environ.get('MODEL_N_JOBS', '-1')} | cores={os.cpu_count()}"
     )
     logger.info(f"MLflow tracking URI: {MLFLOW_TRACKING_URI}")
     logger.info("=" * 78)

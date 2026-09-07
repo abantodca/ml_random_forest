@@ -46,7 +46,7 @@ class VarietyConfig:
           dummies TEMPORADA_ALTA/BAJA en FeatureGenerator
           (default literal POP: jun-oct / dic-abr).
       sample_weight_high_season_months:
-          boost de temporada alta en tuning._maybe_sample_weights
+          boost de temporada alta en sample_weights.prepare_sample_weights
           (default: env SAMPLE_WEIGHT_HIGH_SEASON_MONTHS, hoy "8,9,10").
       sample_weight_high_season:
           toggle POR VARIEDAD del boost de temporada alta. None = usa el env

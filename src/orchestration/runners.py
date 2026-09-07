@@ -5,7 +5,7 @@ para que `ProcessPoolExecutor` lo pueda picklear).
 
 Trade-off: paralelo libera memoria al terminar el subproceso (cleanup
 trivial), pero usa ~N veces la memoria pico. En t3.large (8 GB) con 4
-variedades en paralelo se ajusta `inner_cv_n_jobs` para evitar
+variedades en paralelo se ajusta `MODEL_N_JOBS` para evitar
 oversubscription de CPU.
 """
 
@@ -51,6 +51,8 @@ def run_sequential(
         logger.info(f"==> START variedad {variety}")
         try:
             aggregate[variety] = train_variety(variety, models, args, settings, logger=logger)
+            if aggregate[variety].get("model_types_failed") or not aggregate[variety].get("champion"):
+                failed.append(variety)
             logger.info(f"==> DONE  variedad {variety}")
         except Exception as exc:
             logger.exception(f"Variedad {variety} FALLO globalmente")
@@ -74,7 +76,7 @@ def run_parallel(
     failed: list[str] = []
 
     logger.info(
-        f"PARALELO | {n_workers} workers | inner_cv_n_jobs={settings.get('inner_cv_n_jobs')}"
+        f"PARALELO | {n_workers} workers"
     )
     logger.info(
         "Cada variedad corre en un PROCESO independiente. Logs van a "
@@ -90,6 +92,8 @@ def run_parallel(
             variety = futures[fut]
             try:
                 aggregate[variety] = fut.result()
+                if aggregate[variety].get("model_types_failed") or not aggregate[variety].get("champion"):
+                    failed.append(variety)
                 logger.info(f"==> DONE  variedad {variety}")
             except Exception as exc:
                 logger.exception(f"Variedad {variety} FALLO en worker")

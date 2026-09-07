@@ -45,6 +45,7 @@ def build_conformal_metadata(
     alpha: float = 0.10,
     *,
     temporal_nested: bool = False,
+    _evaluate: bool = True,
 ) -> dict[str, object] | None:
     """Construye la metadata de bandas a partir del OOF del nested CV.
 
@@ -99,16 +100,6 @@ def build_conformal_metadata(
             n_recent = max(MIN_RECENT, round(RECENT_FRACTION * len(ordered_pos)))
             recent_mask = date_values >= date_values[ordered_pos[-n_recent]]
 
-            split = max(20, round(0.70 * len(ordered_pos)))
-            if split < len(ordered_pos):
-                cutoff = date_values[ordered_pos[split]]
-                early = date_values < cutoff
-                late = date_values >= cutoff
-                if early.sum() >= 20 and late.any():
-                    q_early = _q(abs_res[early])
-                    recent_validation = abs_res[late]
-                    backtest_coverage = float(np.mean(recent_validation <= q_early))
-                    backtest_n = int(len(recent_validation))
 
     q_global_all = _q(abs_res)
     q_global_recent = _q(abs_res[recent_mask]) if recent_mask.any() else q_global_all
@@ -132,7 +123,7 @@ def build_conformal_metadata(
     counts = ff_keys.value_counts()
     known_ff = sorted(counts[counts >= MIN_FF_KNOWN].index.tolist())
 
-    return {
+    metadata: dict[str, object] = {
         "alpha": alpha,
         "calibration_period_start": period_start,
         "calibration_period_end": period_end,
@@ -154,3 +145,63 @@ def build_conformal_metadata(
             "empirical_temporal_backtest" if backtest_n > 0 else "not_estimated"
         ),
     }
+
+    if _evaluate:
+        metadata.update(_cascade_backtest(yt, yp, fundo, formato, dates, alpha))
+    return metadata
+
+
+def conformal_halfwidths(metadata: dict, frame: pd.DataFrame, n: int) -> np.ndarray:
+    """Misma cascada para el backtest y el serving; no consulta etiquetas."""
+    if len(frame) != n:
+        raise ValueError("Grupos y predicciones deben estar alineados")
+    fundos = frame["FUNDO"].astype(str) if "FUNDO" in frame else pd.Series([""] * n)
+    formatos = frame["FORMATO"].astype(str) if "FORMATO" in frame else pd.Series([""] * n)
+    known = set(metadata.get("known_ff", []))
+    values = []
+    for fundo, formato in zip(fundos, formatos, strict=True):
+        q = metadata.get("q_by_fundo", {}).get(fundo, metadata["q_global"])
+        if known and f"{fundo}__{formato}" not in known:
+            q *= metadata.get("cold_factor", 2.)
+        values.append(q)
+    return np.asarray(values, dtype=float)
+
+
+def _cascade_backtest(yt, yp, fundo, formato, dates, alpha):
+    """Calibra en años anteriores y evalúa la cascada completa en el siguiente."""
+    result = {"coverage_status": "insufficient_history", "coverage_by_group": [],
+              "backtest_n": 0, "backtest_coverage": None,
+              "coverage_guarantee": "not_estimated"}
+    if dates is None:
+        return result
+    dates = pd.to_datetime(dates.reset_index(drop=True), errors="coerce")
+    years = dates.dt.year.to_numpy()
+    valid = np.isfinite(yt) & np.isfinite(yp) & dates.notna().to_numpy()
+    frame = pd.DataFrame({"FUNDO": np.asarray(fundo), "FORMATO": np.asarray(formato)})
+    coverage, group_rows = [], []
+    for year in sorted(np.unique(years[valid])):
+        train, test = valid & (years < year), valid & (years == year)
+        if train.sum() < 100 or test.sum() < 30:
+            continue
+        previous = build_conformal_metadata(
+            yt[train], yp[train], frame.loc[train, "FUNDO"], frame.loc[train, "FORMATO"],
+            dates.loc[train], alpha, temporal_nested=True, _evaluate=False,
+        )
+        widths = conformal_halfwidths(previous, frame.loc[test], int(test.sum()))
+        covered = np.abs(yt[test] - yp[test]) <= widths
+        coverage.extend(covered.tolist())
+        evaluated = frame.loc[test].reset_index(drop=True)
+        evaluated["covered"], evaluated["width"] = covered, 2 * widths
+        for (f, fmt), group in evaluated.groupby(["FUNDO", "FORMATO"], dropna=False):
+            group_rows.append({"year": int(year), "FUNDO": str(f), "FORMATO": str(fmt),
+                               "n": len(group), "low_support": len(group) < 30,
+                               "coverage": float(group.covered.mean()),
+                               "mean_width": float(group.width.mean())})
+    if coverage:
+        overall = float(np.mean(coverage))
+        passed = overall >= 1 - alpha and all(
+            g["coverage"] >= 1 - alpha for g in group_rows if not g["low_support"])
+        result.update(coverage_status="passed" if passed else "below_target",
+                      backtest_n=len(coverage), backtest_coverage=overall,
+                      coverage_by_group=group_rows, coverage_guarantee="empirical_temporal_backtest")
+    return result

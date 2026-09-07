@@ -19,6 +19,7 @@ import {
   asString,
   asStringOrNull,
   resolveMetric,
+  requireNumber,
 } from './primitives';
 
 export type Confidence = 'alta' | 'media' | 'baja';
@@ -38,6 +39,9 @@ const asConfidence = (value: unknown): Confidence | null =>
 /* ────────────────────────────── Variedades ────────────────────────────── */
 
 export interface VarietyViewModel {
+  readonly modelApproved?: boolean;
+  readonly modelRunId?: string | null;
+  readonly loadedVersion?: string | null;
   readonly name: string;
   readonly modelLoaded: boolean;
   readonly metrics: Record<string, unknown>;
@@ -58,6 +62,9 @@ export function parseVariety(raw: unknown, fallbackName: string): VarietyViewMod
   return Object.freeze({
     name: asString(data.name, fallbackName) || fallbackName,
     modelLoaded: asBool(data.model_loaded, false),
+    modelApproved: asBool(data.model_approved, data.version != null),
+    modelRunId: asStringOrNull(data.model_run_id),
+    loadedVersion: asStringOrNull(data.loaded_version),
     metrics,
     version: asIntOrNull(data.version),
     bestParams,
@@ -238,6 +245,12 @@ export function driftDisplayValue(feature: DriftPerFeature): string {
 /* ────────────────────────────── Pronosticos ───────────────────────────── */
 
 export interface ForecastRecord {
+  readonly modelName?: string | null;
+  readonly modelVersion?: string | null;
+  readonly modelRunId?: string | null;
+  readonly uncertaintyMethod?: string | null;
+  readonly uncertaintyScope?: string | null;
+
   readonly id: number;
   readonly variety: string;
   readonly fecha: string;
@@ -278,8 +291,13 @@ export function parseForecast(raw: unknown): ForecastRecord {
     formato: asString(data.formato, 'FRESCO') || 'FRESCO',
     fundo: asString(data.fundo),
     horasEfectivas: asNumberOrNull(data.horas_efectivas),
-    kghoraPred: asNumber(data.kghora_pred),
+    kghoraPred: requireNumber(data.kghora_pred, 'kghora_pred'),
     kgjnPred: asNumberOrNull(data.kgjn_pred),
+    modelName: asStringOrNull(data.model_name),
+    modelVersion: asStringOrNull(data.model_version),
+    modelRunId: asStringOrNull(data.model_run_id),
+    uncertaintyMethod: asStringOrNull(data.uncertainty_method),
+    uncertaintyScope: asStringOrNull(data.uncertainty_scope),
     kghoraStd: asNumberOrNull(data.kghora_std),
     kghoraLo: asNumberOrNull(data.kghora_lo),
     kghoraHi: asNumberOrNull(data.kghora_hi),
@@ -312,6 +330,12 @@ export function parseForecastList(raw: unknown): ForecastListResult {
 }
 
 export interface PredictionResult {
+  readonly modelName?: string | null;
+  readonly modelVersion?: string | null;
+  readonly modelRunId?: string | null;
+  readonly uncertaintyMethod?: string | null;
+  readonly uncertaintyScope?: string | null;
+
   readonly variety: string;
   readonly kghora: number;
   readonly kgjn: number | null;
@@ -331,8 +355,13 @@ export function parsePrediction(
   const data = asRecord(raw);
   return Object.freeze({
     variety: asString(data.variety, variety) || variety,
-    kghora: asNumber(data.kghora_pred),
+    kghora: requireNumber(data.kghora_pred, 'kghora_pred'),
     kgjn: asNumberOrNull(data.kgjn_pred),
+    modelName: asStringOrNull(data.model_name),
+    modelVersion: asStringOrNull(data.model_version),
+    modelRunId: asStringOrNull(data.model_run_id),
+    uncertaintyMethod: asStringOrNull(data.uncertainty_method),
+    uncertaintyScope: asStringOrNull(data.uncertainty_scope),
     kghoraStd: asNumberOrNull(data.kghora_std),
     kghoraLo: asNumberOrNull(data.kghora_lo),
     kghoraHi: asNumberOrNull(data.kghora_hi),

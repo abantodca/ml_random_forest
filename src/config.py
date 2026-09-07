@@ -136,6 +136,8 @@ ADAPT_FOLDS_ROWS_PER_OUTER: int = int(os.environ.get("ADAPT_FOLDS_ROWS_PER_OUTER
 ADAPT_FOLDS_ROWS_PER_INNER: int = int(os.environ.get("ADAPT_FOLDS_ROWS_PER_INNER", "150"))
 
 ENABLE_PRUNER: bool = bool(int(os.environ.get("ENABLE_PRUNER", "1")))
+OPTUNA_STARTUP_TRIALS: int = int(os.environ.get("OPTUNA_STARTUP_TRIALS", "10"))
+TEMPORAL_CV_MIN_TRAIN_FRACTION: float = float(os.environ.get("TEMPORAL_CV_MIN_TRAIN_FRACTION", "0.5"))
 PRUNER_STARTUP_TRIALS: int = int(os.environ.get("PRUNER_STARTUP_TRIALS", "8"))
 PRUNER_WARMUP_STEPS: int = int(os.environ.get("PRUNER_WARMUP_STEPS", "1"))
 
@@ -143,7 +145,7 @@ OPTUNA_STORAGE_URL: str = os.environ.get("OPTUNA_STORAGE_URL", "")
 
 TUNING_PROFILES: dict[str, dict[str, int]] = {
     "smoke": {"n_trials": 5, "final_trials": 3, "outer_folds": 2, "inner_folds": 2},
-    "dev": {"n_trials": 20, "final_trials": 10, "outer_folds": 3, "inner_folds": 3},
+    "dev": {"n_trials": 20, "final_trials": 30, "outer_folds": 3, "inner_folds": 3},
     "prod": {"n_trials": 60, "final_trials": 30, "outer_folds": 5, "inner_folds": 3},
     "prod_xl": {"n_trials": 100, "final_trials": 50, "outer_folds": 6, "inner_folds": 3},
 }
@@ -162,12 +164,18 @@ EARLY_STOPPING_REFIT_FULL: bool = _env_bool("EARLY_STOPPING_REFIT_FULL", False)
 N_ESTIMATORS_MAX: int = 1200
 
 OOF_ENSEMBLE_K: int = 5
+ENSEMBLE_RERANK_TOP_K: int = int(os.environ.get("ENSEMBLE_RERANK_TOP_K", "2"))
+GROUP_DIAGNOSTICS_MIN_ROWS: int = 30
 
 OPTUNA_OBJECTIVE_STD_PENALTY: float = float(os.environ.get("OPTUNA_OBJECTIVE_STD_PENALTY", "0.0"))
 OPTUNA_OBJECTIVE_GAP_PENALTY: float = float(os.environ.get("OPTUNA_OBJECTIVE_GAP_PENALTY", "0.0"))
 
 SAMPLE_WEIGHT_BINS: int = 10
 SAMPLE_WEIGHT_CAP: float = 5.0
+
+for _value in (OPTUNA_OBJECTIVE_STD_PENALTY, OPTUNA_OBJECTIVE_GAP_PENALTY):
+    if not 0.0 <= _value < float("inf"):
+        raise ValueError("Las penalizaciones del objetivo deben ser finitas y >= 0")
 
 OPTUNA_OBJECTIVE_METRIC: str = os.environ.get("OPTUNA_OBJECTIVE_METRIC", "mae").strip().lower()
 

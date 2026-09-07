@@ -133,7 +133,7 @@ export function TrackingPage() {
         <label>Hasta<input type="date" className="input block" value={to} onChange={e => setTo(e.target.value)} /></label>
       </div>
       <p className="caption mt-3">Actualización: {dataUpdatedAt ? new Date(dataUpdatedAt).toLocaleString('es-CO') : 'Pendiente'}. Corte conservador: emisión y última revisión anteriores al día objetivo. No se reconstruyen versiones históricas sobrescritas.</p>
-      {report ? <p className="caption">{report.matched}/{report.eligible} claves elegibles con real; {report.excluded} emisiones/revisiones excluidas; {report.forecasts} pronósticos cargados. Fuente: históricos persistidos. Versión de emisión no disponible.</p> : null}
+      {report ? <p className="caption">{report.matched}/{report.eligible} claves elegibles con real; {report.excluded} emisiones/revisiones excluidas; {report.forecasts} pronósticos cargados. {report.ambiguous} claves excluidas por múltiples reales. Fuente: emisiones e históricos persistidos.</p> : null}
       {isError ? <Banner variant="danger" message="No se pudo completar la consulta. Si aparecen datos previos, no están actualizados." /> : null}
       <label className="block mt-3 text-sm"><input type="checkbox" checked={retrospective} onChange={e => setRetrospective(e.target.checked)} /> Calcular sensibilidad retrospectiva con modelo actual (no causal)</label>
       {isFetching ? <Spinner text="Comparando proyectado vs real..." /> : null}

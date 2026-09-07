@@ -21,21 +21,21 @@ Decisiones de ROBUSTEZ y SEGURIDAD (lo que lo hace seguro):
   - Solo siembra si el campeon previo es del MISMO backend (signature-check
     por una clave exclusiva del espacio). Evita meter params de lgb en un
     estudio xgb (y viceversa).
-  - Clipa max_depth / num_leaves|max_leaves a la grilla VIGENTE
-    (TREE_MAX_DEPTH / TREE_MAX_LEAVES): si los topes cambiaron, la siembra
-    nunca queda fuera de rango (VENTURA d8/l54 -> d7/l40, etc.).
+  - Ajusta profundidad y hojas a los límites vigentes para el tamaño de
+    entrenamiento y convierte las hojas a la coordenada normalizada de búsqueda.
   - Filtra a claves del search space (descarta metadata: git commit, sha,
     n_rows, perfil de tuning...).
   - Normaliza cada valor contra la distribucion vigente de su clave (MLflow
     devuelve strings, y un campeon reconciliado guardo los bools como '1.0';
-    sembrar eso tal cual aborta el trial de la siembra, ver _coerce_space).
+    sembrar eso tal cual puede invalidar el trial; _ValidatedSeed lo normaliza).
   - Toggle por env `WARM_START_FROM_REGISTRY` (default ON) para apagarlo sin
     rebuild si hiciera falta.
 """
 
 from __future__ import annotations
 
-from typing import SupportsFloat, cast
+import math
+from typing import Any, cast
 
 from src import config
 from src.utils.model_registry import SERVING_ALIASES, registered_model_name
@@ -72,99 +72,58 @@ def _coerce(value: str) -> object:
         return value
 
 
-_NO_MATCH = object()
+class _ValidatedSeed:
+    """Recorre la rama real del espacio y normaliza todos sus parámetros."""
+
+    def __init__(self, values, model_type, n_rows):
+        self.values = values
+        self.model_type = model_type
+        self.n_rows = n_rows
+        self.params = {}
+
+    def suggest_categorical(self, name, choices):
+        raw = self.values.get(name)
+        value = next((c for c in choices if str(c) == str(raw) or c == raw), choices[0])
+        self.params[name] = value
+        return value
+
+    def suggest_float(self, name, low, high, *, log=False):
+        from src.step_04_train.search_spaces import LEAF_FRACTION, caps_for_n, leaves_bounds
+
+        raw = self.values.get(name)
+        if name == LEAF_FRACTION and raw is None:
+            leaves = self.values.get(_LEAVES_KEY.get(self.model_type))
+            if leaves is not None:
+                _, cap, _ = caps_for_n(self.n_rows)
+                lo, hi = leaves_bounds(self.model_type, self.params[_DEPTH_KEY], cap)
+                try:
+                    raw = (float(leaves) - lo) / (hi - lo) if hi > lo else 0.0
+                except (TypeError, ValueError):
+                    raw = None
+        default = math.sqrt(low * high) if log else (low + high) / 2
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = default
+        if not math.isfinite(value):
+            value = default
+        value = max(low, min(high, value))
+        self.params[name] = value
+        return value
+
+    def suggest_int(self, name, low, high, *, log=False):
+        value = int(round(self.suggest_float(name, low, high, log=log)))
+        self.params[name] = value
+        return value
 
 
-def _space_distributions(model_type: str) -> dict:
-    """`{param: distribucion}` del search space vigente, sondeando el propio
-    `suggest_full_params` (asi los tipos nunca se desincronizan del espacio)."""
-    import optuna
-
+def _clip_to_grid(params: dict, model_type: str, n_rows: int | None = None) -> dict:
+    """Normaliza contra la rama y los límites efectivos, incluida capacidad por n."""
     from src.step_04_train.search_spaces import suggest_full_params
 
-    verbosity = optuna.logging.get_verbosity()
-    optuna.logging.set_verbosity(optuna.logging.WARNING)
-    try:
-        trial = optuna.create_study().ask()
-        suggest_full_params(trial, model_type)
-        return dict(trial.distributions)
-    finally:
-        optuna.logging.set_verbosity(verbosity)
-
-
-def _match_choice(choices: tuple, raw: str, value: object) -> object:
-    """La opcion categorica del param, por texto ('percentile') o por valor
-    (un campeon reconciliado guardo `float(True)`='1.0'). Sin match: _NO_MATCH."""
-    for choice in choices:
-        if str(choice) == raw:
-            return choice
-    if isinstance(value, (bool, int, float)):
-        for choice in choices:
-            if isinstance(choice, (bool, int, float)) and choice == value:
-                return choice
-    return _NO_MATCH
-
-
-def _coerce_space(space: dict[str, str], model_type: str) -> dict[str, object]:
-    """Params del Registry (strings) -> tipos del search space vigente.
-
-    `_coerce` sola no distingue un '1.0' bool de un float, y Optuna devuelve la
-    categorica sembrada TAL CUAL (LightGBM aborta ese trial: 'extra_trees ...
-    got "1.0"'). Lo que no matcha una categorica se descarta (siembra parcial
-    es valida); si el sondeo del espacio falla, cae a `_coerce`.
-    """
-    typed: dict[str, object] = {k: _coerce(v) for k, v in space.items()}
-    try:
-        from optuna.distributions import (
-            CategoricalDistribution,
-            FloatDistribution,
-            IntDistribution,
-        )
-
-        dists = _space_distributions(model_type)
-    except Exception:
-        return typed
-
-    out: dict[str, object] = {}
-    for key, value in typed.items():
-        dist = dists.get(key)
-        if isinstance(dist, CategoricalDistribution):
-            choice = _match_choice(dist.choices, space[key], value)
-            if choice is not _NO_MATCH:
-                out[key] = choice
-        elif isinstance(dist, IntDistribution) and isinstance(value, (int, float)):
-            out[key] = int(value)
-        elif isinstance(dist, FloatDistribution) and isinstance(value, (int, float)):
-            out[key] = float(value)
-        else:
-            out[key] = value
-    return out
-
-
-def _clip_to_grid(params: dict[str, object], model_type: str) -> dict[str, object]:
-    """Recorta depth y hojas a la grilla VIGENTE (lazy import para leer el
-    valor actual de los env de search_spaces, no uno horneado)."""
-    from src.step_04_train.search_spaces import (
-        TREE_MAX_DEPTH,
-        TREE_MAX_LEAVES,
-        leaves_bounds,
-    )
-
-    p = dict(params)
-    depth = TREE_MAX_DEPTH
-    if _DEPTH_KEY in p:
-        depth = max(
-            3,
-            min(int(float(cast(SupportsFloat | str, p[_DEPTH_KEY]))), TREE_MAX_DEPTH),
-        )
-        p[_DEPTH_KEY] = depth
-
-    leaves_key = _LEAVES_KEY.get(model_type)
-    if leaves_key and leaves_key in p:
-        lo, hi = leaves_bounds(model_type, depth, TREE_MAX_LEAVES)
-        leaves = int(float(cast(SupportsFloat | str, p[leaves_key])))
-        p[leaves_key] = max(lo, min(leaves, hi))
-    return p
+    trial = _ValidatedSeed(params, model_type, n_rows)
+    suggest_full_params(cast(Any, trial), model_type, n_rows=n_rows)
+    return trial.params
 
 
 def _is_same_backend(space_params: dict, model_type: str) -> bool:
@@ -215,7 +174,9 @@ def _prev_champion_overfit(metrics: dict) -> bool:
     return (abs(float(gap)) / float(mae_test)) > config.CHAMPION_MAX_GAP_REL
 
 
-def build_warm_start_params(variety: str | None, model_type: str, logger) -> dict | None:
+def build_warm_start_params(
+    variety: str | None, model_type: str, logger, n_rows: int | None = None
+) -> dict | None:
     """Params del campeon registrado para sembrar Optuna, o None (arranque frio).
 
     Orquesta: guard -> fetch (MLflow) -> mismo backend -> coerce + clip. Nunca
@@ -246,12 +207,15 @@ def build_warm_start_params(variety: str | None, model_type: str, logger) -> dic
             )
             return None
 
-        seed = _clip_to_grid(_coerce_space(space, model_type), model_type)
-        dropped = len(space) - len(seed)
+        seed = _clip_to_grid({k: _coerce(v) for k, v in space.items()}, model_type, n_rows)
+        from src.step_04_train.search_spaces import materialize_params
+
+        actual = materialize_params(seed, model_type, n_rows)
+        dropped = len(set(space) - set(actual))
         logger.info(
             f"{tag} ON | siembra desde {model_name} v{version} (run={run_id[:8]}) | "
             f"{len(seed)} params (depth={seed.get(_DEPTH_KEY)}, "
-            f"leaves={seed.get(_LEAVES_KEY.get(model_type, ''))})"
+            f"leaves={actual.get(_LEAVES_KEY.get(model_type, ''))})"
             + (f" | {dropped} descartados (fuera del espacio vigente)" if dropped else "")
         )
         return seed
